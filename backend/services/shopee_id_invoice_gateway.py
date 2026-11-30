@@ -10,7 +10,7 @@ import time
 from typing import Any
 from urllib.parse import urlsplit
 
-from backend.core.ziniao_browser import ZiniaoBrowserError
+from backend.core.ziniao_browser import ZiniaoBrowserError, ZiniaoClickInterceptedError, ZiniaoPageNavigatingError
 from backend.services.shopee_id_income_report import (
     INCOME_REPORT_FOLDER,
     INCOME_REPORT_LABEL,
@@ -20,6 +20,7 @@ from backend.services.shopee_id_income_report import (
     MY_REPORTS_INCOME_URL,
     export_monthly_income_report,
     validate_empty_income_evidence,
+    _is_my_reports_income_url,
     _navigate_url,
 )
 
@@ -346,8 +347,10 @@ PAGE_STATE = r"""(() => {
   };
 
   const passwordInputs = [...document.querySelectorAll('input[type="password"]')].filter(visible);
+  const passwordDialog = passwordInputs.length === 1 && passwordInputs[0].closest('[role="dialog"],.eds-modal,.eds-dialog');
   const verifyButtons = [...document.querySelectorAll('button.eds-button--primary.action')].filter(
-    e => visible(e) && /^(?:verify|verifikasi)$/i.test(clean(e.innerText || e.textContent))
+    e => visible(e) && (!passwordDialog || passwordDialog.contains(e)) &&
+      /^(?:verify|verifikasi)$/i.test(clean(e.innerText || e.textContent))
   );
   let verifySelector = '';
   if (verifyButtons.length === 1) {
@@ -501,8 +504,8 @@ class ShopeeIdInvoiceGateway:
         income_generation_timeout: float | None = None,
         max_history_pages: int = MAX_HISTORY_PAGES,
         progress: Any = None,
-        autofill_timeout: float = 5.0,
-        verify_wait_timeout: float = 8.0,
+        autofill_timeout: float = 120.0,
+        verify_wait_timeout: float = 60.0,
         max_verify_attempts: int = 3,
         poll_interval: float = 0.25,
         client_prepared: bool = False,
@@ -583,55 +586,81 @@ class ShopeeIdInvoiceGateway:
         if not dialog.get("password_visible"):
             return False
 
-        # Wait briefly for ZiNiao autofill without reading the secret value.
-        autofill_deadline = time.monotonic() + max(self.autofill_timeout, 0.0)
-        while not dialog.get("password_filled"):
-            if dialog.get("password_count", 0) > 1:
-                raise ValueError("页面存在多个密码输入框，无法唯一确认 Shopee 密码验证弹窗")
-            if time.monotonic() >= autofill_deadline:
-                raise ValueError("Shopee 密码验证弹窗未检测到紫鸟自动填充密码，请检查账号自动填充或手动验证后重试")
-            time.sleep(min(self.poll_interval, max(0.0, autofill_deadline - time.monotonic())))
-            state = self._raw_state(store_id, require_invoice_fields=False)
-            dialog = state.get("password_dialog") or {}
-            if not dialog.get("password_visible"):
+        if self.progress:
+            self.progress(f"正在等待紫鸟自动填充密码（最多 {self.autofill_timeout:g} 秒），可在本店窗口完成验证")
+        deadline = time.monotonic() + self.autofill_timeout
+        saw_fill = False
+        observing_submission = False
+        absent_last_poll = False
+        intercepted = 0
+        while True:
+            if self.stop_event is not None and self.stop_event.is_set():
+                raise ValueError("本批次已暂停，结束等待密码验证")
+            url = str(state.get("url") or "")
+            path = urlsplit(url).path.rstrip("/")
+            if not (_is_my_reports_income_url(url) or path in {"/portal/finance/income", "/portal/finance/income/invoice"}):
+                raise ValueError("当前页面已离开 Shopee 印尼账单页面，请核对店铺登录状态")
+            visible = bool(dialog.get("password_visible"))
+            if not visible and absent_last_poll:
                 return True
-
-        for _attempt in range(self.max_verify_attempts):
-            state = self._raw_state(store_id, require_invoice_fields=False)
-            dialog = state.get("password_dialog") or {}
-            if not dialog.get("password_visible"):
-                return True
-            if not dialog.get("password_filled"):
-                raise ValueError("Shopee 密码验证弹窗密码未填充，无法自动点击 Verify")
-            if (
-                dialog.get("verify_count") != 1
-                or dialog.get("verify_disabled")
-                or not dialog.get("verify_selector")
-            ):
-                raise ValueError("无法唯一定位可用的 Shopee 密码验证 Verify 按钮")
-            self.browser.click(store_id, dialog["verify_selector"])
-            wait_deadline = time.monotonic() + max(self.verify_wait_timeout, 0.0)
+            absent_last_poll = not visible
+            if dialog.get("password_count", 0) > 1 or dialog.get("verify_count", 0) > 1:
+                raise ValueError("Shopee 密码验证控件不唯一，请在店铺内核对")
+            if dialog.get("password_filled") and not saw_fill:
+                saw_fill = True
+                deadline = max(deadline, time.monotonic() + self.verify_wait_timeout)
+            ready = (visible and dialog.get("password_count") == 1 and dialog.get("password_filled")
+                     and dialog.get("verify_count") == 1 and not dialog.get("verify_disabled")
+                     and dialog.get("verify_selector"))
+            if ready and not observing_submission and intercepted < self.max_verify_attempts:
+                try:
+                    self.browser.click(store_id, dialog["verify_selector"])
+                except ZiniaoClickInterceptedError:
+                    # WebDriver explicitly confirmed no click was dispatched.
+                    intercepted += 1
+                except ZiniaoBrowserError as exc:
+                    if exc.auth or self.auth_failed:
+                        raise
+                    # The extension or operator may already have submitted. Observe
+                    # the outcome without dispatching a second credential request.
+                    observing_submission = True
+                else:
+                    observing_submission = True
+                if observing_submission:
+                    deadline = time.monotonic() + self.verify_wait_timeout
+                    if self.progress:
+                        self.progress(f"正在等待 Shopee 确认验证结果（最多 {self.verify_wait_timeout:g} 秒）")
             while True:
-                state = self._raw_state(store_id, require_invoice_fields=False)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if observing_submission:
+                        raise ValueError("等待 Shopee 确认验证结果超时，密码弹窗仍未确认关闭")
+                    if saw_fill:
+                        raise ValueError("已检测到密码填充，等待 Shopee 验证按钮可点击超时")
+                    raise ValueError(f"等待紫鸟自动填充密码超过 {self.autofill_timeout:g} 秒，请核对该店自动填充后重试")
+                time.sleep(min(self.poll_interval, remaining))
+                try:
+                    state = self._raw_state(store_id, require_invoice_fields=False)
+                except ZiniaoPageNavigatingError:
+                    continue
                 dialog = state.get("password_dialog") or {}
-                if not dialog.get("password_visible"):
-                    return True
-                if time.monotonic() >= wait_deadline:
-                    break
-                time.sleep(min(self.poll_interval, max(0.0, wait_deadline - time.monotonic())))
-
-        raise ValueError("Shopee 密码验证弹窗在点击 Verify 后未关闭，请在紫鸟窗口手动验证后重试")
+                break
 
     def _ensure_invoice_page(self, store_id: str) -> dict[str, Any]:
         deadline = time.monotonic() + max(self.timeout, 0.0)
         clicked_more = False
+        verified = False
         while True:
             state = self._raw_state(store_id)
             dialog = state.get("password_dialog") or {}
             if dialog.get("password_visible"):
+                if verified:
+                    raise ValueError("进入税票页时 Shopee 再次要求密码验证，请核对店铺")
+                started = time.monotonic()
                 self._complete_password_verification(store_id)
-                state = self._raw_state(store_id)
-                dialog = state.get("password_dialog") or {}
+                deadline += time.monotonic() - started
+                verified = True
+                continue
             path = urlsplit(str(state.get("url") or "")).path.rstrip("/")
             if (
                 path == "/portal/finance/income"
@@ -730,12 +759,18 @@ class ShopeeIdInvoiceGateway:
     ) -> dict[str, Any]:
         deadline = time.monotonic() + max(self.timeout, 0.0)
         previous_signature: tuple[Any, ...] | None = None
+        verified = False
         last_issue = f"等待 {target_month} 税票列表加载稳定超时"
         while True:
             state = self._raw_state(store_id)
             dialog = state.get("password_dialog") or {}
             if dialog.get("password_visible"):
+                if verified:
+                    raise ValueError("读取税票月份时 Shopee 再次要求密码验证，请核对店铺")
+                started = time.monotonic()
                 self._complete_password_verification(store_id)
+                deadline += time.monotonic() - started
+                verified = True
                 previous_signature = None
                 continue
             self._validate_layout_guards(state)
@@ -845,6 +880,8 @@ class ShopeeIdInvoiceGateway:
         if dialog.get("password_visible"):
             self._complete_password_verification(store_id)
             state = self._raw_state(store_id)
+            if (state.get("password_dialog") or {}).get("password_visible"):
+                raise ValueError("税票下载前 Shopee 再次要求密码验证，请核对店铺")
         if state.get("busy"):
             state = self._wait_settled_month_state(store_id, target_month)
         self._validate_layout_guards(state)

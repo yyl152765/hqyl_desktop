@@ -41,7 +41,7 @@
 
 ## 当前版本
 
-当前源码版本为 **1.0.19**。修复从旧版本覆盖更新时残留 `_internal\pytz` 等旧依赖目录导致启动报 `ImportError: Can't determine version for pytz` 的问题：安装器升级前自动备份本机 `ads_database.json` 与 `erp_sku_database.json` 并清理旧 `_internal` 目录，安装后自动还原配置；同时在启动阶段增加残缺命名空间包容错保护。
+当前源码版本为 **1.0.20**。Shopee 印尼账单批次会保留当前店铺窗口，等待紫鸟延迟填入密码、Verify 按钮启用及平台确认。更新后可用原紫鸟账号在原批次点击「重试失败 / 继续中断」。
 
 ## 目录结构
 

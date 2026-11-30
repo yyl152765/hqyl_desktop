@@ -224,6 +224,14 @@ def send_over_limit_notification(): return OVER_LIMIT_RECIPIENTS.get("x", ["fixt
         ):
             self.assertIn(token, installer)
 
+        recovery = installer.split("function PrepareToInstall(", 1)[1].split("procedure CurStepChanged(", 1)[0]
+        self.assertLess(recovery.index("RestoreMissingConfigs(StaleDir, InternalDir)"), recovery.index("DelTree(StaleDir"))
+        after_move = recovery.split("RenameFile(InternalDir, StaleDir)", 1)[1]
+        self.assertNotIn("DelTree(", after_move)
+        self.assertIn("(CurStep = ssDone) and ConfigRestored", installer)
+        self.assertIn("RenameFile(ActiveStaleDir, InternalDir)", installer)
+        self.assertIn("function GetCustomSetupExitCode", installer)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -117,6 +117,85 @@ class IncomeReportTests(unittest.TestCase):
                      "Income.released.id.20260101_20261231.xlsx", "Income.released.id.20261001_20261031 (1).xlsx"]:
             self.assertFalse(income.is_matching_monthly_income_filename(name, "2026-10"), name)
 
+    def test_slow_verification_keeps_history_and_released_render_time(self):
+        for history in (True, False):
+            with self.subTest(history=history):
+                browser = ReportBrowser()
+                if not history:
+                    browser.navigate(income.month_date_bounds("2026-10")["income_url"])
+                ready = browser.evaluate("synthetic", income.INCOME_PAGE_STATE)
+                dialog = {**ready, "password_dialog": {"password_visible": True}}
+                now = 0.0
+
+                def advance(seconds):
+                    nonlocal now
+                    now += seconds
+
+                verify = Mock(side_effect=lambda: advance(120))
+                with patch.object(browser, "evaluate", side_effect=[dialog, ready, ready]), \
+                        patch.object(income.time, "monotonic", side_effect=lambda: now), \
+                        patch.object(income.time, "sleep", side_effect=advance):
+                    opts = dict(timeout=1, poll_interval=.1, verify_password=verify)
+                    if history:
+                        result = income._wait_settled_history_page(
+                            browser, "synthetic", expected_page=1, previous_rows_sig=None, **opts)
+                    else:
+                        result = income._wait_income_export_page_ready(browser, "synthetic", "2026-10", **opts)
+                self.assertEqual(result, ready)
+                verify.assert_called_once_with()
+
+    def test_reappearing_dialog_in_history_wait_and_download_recheck_stops_without_double_submission(self):
+        browser = ReportBrowser()
+        state = browser.evaluate("synthetic", income.INCOME_PAGE_STATE)
+        state["password_dialog"] = {"password_visible": True}
+        for recheck in (False, True):
+            with self.subTest(recheck=recheck), patch.object(browser, "evaluate", side_effect=[state, state]):
+                verify = Mock()
+                with self.assertRaisesRegex(ValueError, "再次要求密码验证"):
+                    if recheck:
+                        income._revalidate_history_download_before_click(
+                            browser, "synthetic", "2026-10", 1, history_row(), verify)
+                    else:
+                        income._wait_settled_history_page(browser, "synthetic", expected_page=1,
+                            previous_rows_sig=None, timeout=.1, poll_interval=.01, verify_password=verify)
+                verify.assert_called_once_with()
+                self.assertEqual(browser.clicks, [])
+
+    def test_post_export_verification_discards_stale_result_and_waits_for_fresh_ack(self):
+        browser = ReportBrowser([[]])
+        original_read = browser.evaluate
+        fresh_reads = 0
+        elapsed = 0.0
+        monotonic = income.time.monotonic
+
+        def verify():
+            nonlocal elapsed
+            elapsed += 120.0
+
+        def read(store_id, script):
+            nonlocal fresh_reads
+            state = original_read(store_id, script)
+            page = state["income_page"]
+            page.update(transaction_table_count=1, transaction_body_present=True,
+                        transaction_row_count=0, transaction_empty_text="No Data")
+            if browser.generated:
+                if not elapsed:
+                    # The matching popover item below the password overlay is stale.
+                    state["password_dialog"] = {"password_visible": True}
+                else:
+                    page["exporter_container"]["items"] = []
+                    fresh_reads += 1
+                    if fresh_reads >= 2:
+                        page["export_notices"] = [income.NO_DOWNLOAD_DATA_NOTICE]
+            return state
+
+        with patch.object(browser, "evaluate", side_effect=read), \
+                patch.object(income.time, "monotonic", side_effect=lambda: monotonic() + elapsed):
+            result = self.run_export(browser, verify_password=verify)
+        self.assertTrue(result["no_data"])
+        self.assertEqual(fresh_reads, 2)
+        self.assertEqual(browser.clicks, ["#export"])
+
     def test_page_navigation_retries_only_transient_connection_failure(self):
         browser = ReportBrowser()
         browser.driver.get.side_effect = [RuntimeError("net::ERR_CONNECTION_CLOSED"), None]

@@ -430,6 +430,46 @@ class ShopeeIdInvoiceGatewayTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "2026-09.*与所选 2026-10 不一致"):
             gateway.export(self.store, "2026-10", self.root / "stale_month")
 
+    def test_delayed_fill_button_and_server_response_keep_same_window(self) -> None:
+        clock = Mock()
+        clock.monotonic.return_value = 0.0
+        clock.sleep.side_effect = lambda seconds: setattr(clock.monotonic, "return_value",
+                                                         clock.monotonic() + seconds)
+        browser = FakeWebDriverBrowser(self.store, password_visible=True, verify_clicks_needed=99)
+        evaluate = browser.evaluate
+        def sample(store_id, script):
+            result = evaluate(store_id, script)
+            elapsed = clock.monotonic()
+            result["password_dialog"].update(password_filled=elapsed >= 119,
+                                             verify_disabled=elapsed < 124,
+                                             password_visible=elapsed < 140 and elapsed != 132)
+            return result
+        browser.evaluate = sample
+        gateway = ShopeeIdInvoiceGateway(browser.profile, browser=browser, poll_interval=1)
+        gateway.preflight([self.store])
+        with patch("backend.services.shopee_id_invoice_gateway.time", clock), gateway.store_session(self.store):
+            self.assertTrue(gateway._complete_password_verification(self.store["store_id"]))
+            self.assertEqual(browser.closed_stores, [])
+            self.assertEqual(clock.monotonic(), 141)
+        self.assertEqual(browser.verify_clicks, 1)
+        self.assertEqual(browser.closed_stores, [self.store["store_id"]])
+
+    def test_manual_verification_during_autofill_wait_needs_no_click(self) -> None:
+        browser = FakeWebDriverBrowser(self.store, password_visible=True, password_filled=False)
+        gateway = ShopeeIdInvoiceGateway(browser.profile, browser=browser)
+        with patch("backend.services.shopee_id_invoice_gateway.time.sleep",
+                   side_effect=lambda _: setattr(browser, "password_visible", False)):
+            self.assertTrue(gateway._complete_password_verification(self.store["store_id"]))
+        self.assertEqual(browser.verify_clicks, 0)
+
+    def test_verify_is_not_resubmitted_if_confirmation_never_arrives(self) -> None:
+        browser = FakeWebDriverBrowser(self.store, password_visible=True, verify_clicks_needed=2)
+        gateway = ShopeeIdInvoiceGateway(browser.profile, browser=browser, verify_wait_timeout=.03, poll_interval=.01)
+        with self.assertRaisesRegex(ValueError, "等待 Shopee 确认验证结果超时"):
+            gateway._complete_password_verification(self.store["store_id"])
+        self.assertEqual(browser.verify_clicks, 1)
+        self.assertEqual(browser.download_call_count, 0)
+
     def test_unfilled_password_and_captcha_challenge_fail_without_clicking_verify(self) -> None:
         unfilled_browser = FakeWebDriverBrowser(
             self.store, password_visible=True, password_filled=False

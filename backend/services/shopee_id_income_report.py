@@ -822,6 +822,28 @@ def _classify_popover_item_status(item: dict[str, Any]) -> str:
     return status_text.casefold() or "unknown"
 
 
+class _IncomePageWait:
+    """Keep one finance verification separate from the page's rendering timeout."""
+
+    def __init__(self, timeout: float, verify_password: Callable[[], bool] | None):
+        self.deadline = time.monotonic() + max(float(timeout), 0.0)
+        self.verify_password = verify_password
+        self.verification_attempted = False
+
+    def handle_password_dialog(self, state: dict[str, Any]) -> bool:
+        if not (state.get("password_dialog") or {}).get("password_visible"):
+            return False
+        if self.verification_attempted:
+            raise ValueError("收入报表页面再次要求密码验证，请在该店窗口确认后重试")
+        if not callable(self.verify_password):
+            raise ValueError("页面弹出 Shopee 密码验证弹窗，但未提供自动验证处理器")
+        self.verification_attempted = True
+        started = time.monotonic()
+        self.verify_password()
+        self.deadline += time.monotonic() - started
+        return True
+
+
 def _wait_settled_history_page(
     browser: Any,
     store_id: str,
@@ -832,19 +854,15 @@ def _wait_settled_history_page(
     poll_interval: float,
     verify_password: Callable[[], bool] | None,
 ) -> dict[str, Any]:
-    deadline = time.monotonic() + max(float(timeout), 0.0)
+    wait = _IncomePageWait(timeout, verify_password)
     settled_sig: tuple[Any, ...] | None = None
     last_issue = f"等待收入报表历史第 {expected_page} 页加载稳定超时"
 
     while True:
         state = _raw_income_state(browser, store_id)
-        dialog = state.get("password_dialog") or {}
-        if dialog.get("password_visible"):
-            if callable(verify_password):
-                verify_password()
-                settled_sig = None
-                continue
-            raise ValueError("页面弹出 Shopee 密码验证弹窗，但未提供自动验证处理器")
+        if wait.handle_password_dialog(state):
+            settled_sig = None
+            continue
 
         url = str(state.get("url") or "")
         path = urlsplit(url).path.rstrip("/")
@@ -912,9 +930,9 @@ def _wait_settled_history_page(
                         return state
                     settled_sig = current_sig
 
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= wait.deadline:
             raise ValueError(last_issue)
-        time.sleep(min(max(float(poll_interval), 0.01), max(0.0, deadline - time.monotonic())))
+        time.sleep(min(max(float(poll_interval), 0.01), max(0.0, wait.deadline - time.monotonic())))
 
 
 def _revalidate_history_download_before_click(
@@ -933,6 +951,8 @@ def _revalidate_history_download_before_click(
             raise ValueError("下载前弹出 Shopee 密码验证弹窗，但未提供自动验证处理器")
         verify_password()
         state = _raw_income_state(browser, store_id)
+        if (state.get("password_dialog") or {}).get("password_visible"):
+            raise ValueError("收入报表下载前再次要求密码验证，请在该店窗口确认后重试")
     if state.get("busy"):
         raise ValueError("下载前复核失败：收入报表历史页面正在加载中")
     if not _is_my_reports_income_url(str(state.get("url") or "")):
@@ -1077,17 +1097,13 @@ def _wait_income_export_page_ready(
     verify_password: Callable[[], bool] | None,
 ) -> dict[str, Any]:
     bounds = month_date_bounds(target_month)
-    deadline = time.monotonic() + max(float(timeout), 0.0)
+    wait = _IncomePageWait(timeout, verify_password)
     settled_sig: tuple[Any, ...] | None = None
     last_issue = f"等待 Shopee 印尼 Income > Released（{bounds['display_dmy_range']}）页面就绪超时"
 
     while True:
         state = _raw_income_state(browser, store_id)
-        dialog = state.get("password_dialog") or {}
-        if dialog.get("password_visible"):
-            if not callable(verify_password):
-                raise ValueError("Income 页面弹出 Shopee 密码验证弹窗，但未提供自动验证处理器")
-            verify_password()
+        if wait.handle_password_dialog(state):
             settled_sig = None
             continue
 
@@ -1151,9 +1167,9 @@ def _wait_income_export_page_ready(
                 return state
             settled_sig = current_sig
 
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= wait.deadline:
             raise ValueError(last_issue)
-        time.sleep(min(max(float(poll_interval), 0.01), max(0.0, deadline - time.monotonic())))
+        time.sleep(min(max(float(poll_interval), 0.01), max(0.0, wait.deadline - time.monotonic())))
 
 
 NO_DOWNLOAD_DATA_NOTICE = "No data is available for download."
@@ -1259,13 +1275,11 @@ def export_monthly_income_report(
         browser.click(store_id, ready["income_page"]["export_button_selector"])
         # Allow the asynchronous export request to acknowledge before leaving the page.
         # An uncertain click/response must never lead to a second Export.
-        acknowledgement_deadline = time.monotonic() + min(max(timeout, 0.0), 15.0)
+        acknowledgement = _IncomePageWait(min(timeout, 15.0), verify_password)
         while True:
             state = _raw_income_state(browser, store_id)
-            if (state.get("password_dialog") or {}).get("password_visible"):
-                if not callable(verify_password):
-                    raise ValueError("导出后需要 Shopee 密码验证，请验证后重试历史下载")
-                verify_password()
+            if acknowledgement.handle_password_dialog(state):
+                continue
             items = ((state.get("income_page") or {}).get("exporter_container") or {}).get("items") or []
             if any(is_matching_monthly_income_filename(item.get("name"), target_month) for item in items):
                 break
@@ -1288,9 +1302,9 @@ def export_monthly_income_report(
                         "transaction_empty_text": state["income_page"]["transaction_empty_text"],
                     },
                 }
-            if time.monotonic() >= acknowledgement_deadline:
+            if time.monotonic() >= acknowledgement.deadline:
                 break
-            time.sleep(min(max(poll_interval, 0.01), max(acknowledgement_deadline - time.monotonic(), 0.0)))
+            time.sleep(min(max(poll_interval, 0.01), max(acknowledgement.deadline - time.monotonic(), 0.0)))
     return _wait_history_row_ready_and_download(
         browser, store_id, target_month, page, target_dir,
         generation_timeout=generation_timeout, download_timeout=download_timeout,
