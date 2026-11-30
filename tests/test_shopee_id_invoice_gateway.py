@@ -643,6 +643,46 @@ class ShopeeIdInvoiceGatewayTests(unittest.TestCase):
             "tr.eds-table__row:nth-child(1) .download-row > .eds-popover:nth-child(2) button",
         )
 
+    def test_download_pdf_survives_crdownload_rename_race_and_transient_permission_error(self) -> None:
+        download_dir = self.root / "pdf_race"
+        expected_name = "Invoice_race.pdf"
+        crdownload_name = expected_name + ".crdownload"
+
+        def write_crdownload(_sel: str, folder: Path, _idx: int) -> None:
+            (folder / crdownload_name).write_bytes(b"partial")
+
+        browser = FakeWebDriverBrowser(self.store, download_generator=write_crdownload)
+        orig_stat = Path.stat
+        cr_stat_calls = 0
+        pdf_stat_calls = 0
+
+        def racing_stat(path_self: Path, *args, **kwargs):
+            nonlocal cr_stat_calls, pdf_stat_calls
+            if path_self.name == crdownload_name and path_self.parent == download_dir.resolve():
+                cr_stat_calls += 1
+                if cr_stat_calls == 2:
+                    path_self.unlink()
+                    (download_dir / expected_name).write_bytes(valid_pdf_bytes("race"))
+                    raise FileNotFoundError(2, "No such file or directory", str(path_self))
+            if path_self.name == expected_name and path_self.parent == download_dir.resolve():
+                pdf_stat_calls += 1
+                if pdf_stat_calls == 2:
+                    raise PermissionError(13, "Sharing violation", str(path_self))
+            return orig_stat(path_self, *args, **kwargs)
+
+        with patch.object(Path, "stat", racing_stat):
+            verified = download_pdf(
+                browser,
+                "101",
+                "tr.eds-table__row:nth-child(1) .download-row > .eds-popover:nth-child(1) button",
+                download_dir,
+                timeout=2.0,
+                poll_interval=0.01,
+            )
+        self.assertEqual(verified["filename"], expected_name)
+        self.assertGreaterEqual(cr_stat_calls, 2)
+        self.assertGreaterEqual(pdf_stat_calls, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

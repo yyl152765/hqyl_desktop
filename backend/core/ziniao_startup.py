@@ -82,6 +82,45 @@ def _owned_listeners(backend, selected, port):
     return listeners
 
 
+def _verify_port_listeners(backend, client: str, port: int) -> bool:
+    listeners = backend.listener_pids(port)
+    if not listeners:
+        return False
+    sid, session = backend.current()
+    by_pid = {item.pid: item for item in backend.snapshot()}
+    port_error = f'自动化端口 {port} 被其他程序占用或归属无法确认，请关闭占用程序后重试'
+    for pid in listeners:
+        listener = by_pid.get(pid)
+        if (
+            listener is None
+            or not listener.exe
+            or not listener.created
+            or listener.sid != sid
+            or listener.session != session
+            or not backend.alive(listener)
+        ):
+            raise ZiniaoStartupError(port_error)
+        cur = listener
+        visited = set()
+        while True:
+            if _path(cur.exe) == client:
+                break
+            visited.add(cur.pid)
+            parent = by_pid.get(cur.ppid)
+            if (
+                parent is None
+                or parent.pid in visited
+                or not parent.exe
+                or not parent.created
+                or parent.sid != sid
+                or parent.session != session
+                or cur.created < parent.created
+            ):
+                raise ZiniaoStartupError(port_error)
+            cur = parent
+    return True
+
+
 def _reject_unverified_orphans(records, known, selected, current):
     """Do not report a clean restart after an ancestor exits during WM_CLOSE.
 
@@ -105,8 +144,7 @@ def ziniao_port_owned(client_path: str, *, port: int = 16851, _backend=None) -> 
     client = _client(client_path)
     backend = _backend or _WindowsProcesses()
     try:
-        selected = _select(backend.snapshot(), client, backend.current())
-        return bool(_owned_listeners(backend, selected, port))
+        return _verify_port_listeners(backend, client, port)
     except ZiniaoStartupError:
         raise
     except Exception:

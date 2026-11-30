@@ -397,9 +397,28 @@ def download_income_xlsx(
         deadline = time.monotonic() + max(float(timeout), 0.0)
         last_completed_size: dict[Path, int] = {}
         while True:
-            files = [path for path in directory.iterdir() if path.is_file()]
-            if any(path.stat().st_size > MAX_XLSX_BYTES for path in files):
+            files = []
+            transient_io = False
+            oversized = False
+            for path in directory.iterdir():
+                try:
+                    if not path.is_file():
+                        continue
+                    size = path.stat().st_size
+                except (FileNotFoundError, PermissionError):
+                    transient_io = True
+                    continue
+                if size > MAX_XLSX_BYTES:
+                    oversized = True
+                    break
+                files.append(path)
+            if oversized:
                 raise ValueError("下载的月度收入报表 XLSX 超过 64 MiB 大小限制")
+            if transient_io:
+                if time.monotonic() >= deadline:
+                    raise ValueError("等待月度收入报表 XLSX 下载完成超时")
+                time.sleep(min(max(float(poll_interval), 0.01), max(0.0, deadline - time.monotonic())))
+                continue
             pending = [
                 path
                 for path in files
@@ -410,16 +429,20 @@ def download_income_xlsx(
                 raise ValueError("单次点击产生了多个下载文件，无法确认唯一月度收入报表 XLSX")
             if len(completed) == 1 and not pending:
                 source = completed[0]
-                current_size = source.stat().st_size
                 try:
+                    current_size = source.stat().st_size
                     verified = validate_income_xlsx(source, target_month)
+                except (FileNotFoundError, PermissionError):
+                    if time.monotonic() >= deadline:
+                        raise ValueError("等待月度收入报表 XLSX 下载完成超时") from None
                 except ValueError:
                     if time.monotonic() >= deadline or last_completed_size.get(source) == current_size:
                         raise
+                    last_completed_size[source] = current_size
                 else:
                     if last_completed_size.get(source) == current_size:
                         return verified
-                last_completed_size[source] = current_size
+                    last_completed_size[source] = current_size
             if time.monotonic() >= deadline:
                 raise ValueError("等待月度收入报表 XLSX 下载完成超时")
             time.sleep(min(max(float(poll_interval), 0.01), max(0.0, deadline - time.monotonic())))

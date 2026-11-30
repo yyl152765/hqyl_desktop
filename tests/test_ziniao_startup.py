@@ -195,6 +195,31 @@ class StartupTests(unittest.TestCase):
         with self.assertRaisesRegex(ZiniaoStartupError, '归属无法确认'):
             ziniao_port_owned(str(self.client), _backend=backend)
 
+    def test_port_ownership_ignores_unverifiable_unrelated_descendants(self):
+        unverifiable_child = replace(self.root, pid=11, ppid=10, exe='', created=0, sid='', name='chrome.exe')
+        backend = FakeProcesses([self.root, unverifiable_child])
+        backend.listeners = {10}
+        self.assertTrue(ziniao_port_owned(str(self.client), _backend=backend))
+        with self.assertRaises(ZiniaoStartupError):
+            self.prepare(backend)
+
+        verified_child = replace(self.root, pid=12, ppid=10, created=101,
+                                 exe=str(self.client.with_name('chrome.exe')), name='chrome.exe')
+        backend_child = FakeProcesses([self.root, unverifiable_child, verified_child])
+        backend_child.listeners = {12}
+        self.assertTrue(ziniao_port_owned(str(self.client), _backend=backend_child))
+
+        for bad_listener in (
+            replace(verified_child, created=50),
+            replace(verified_child, session=8),
+            replace(verified_child, exe='', created=0, sid=''),
+        ):
+            with self.subTest(bad_listener=bad_listener):
+                bad_backend = FakeProcesses([self.root, bad_listener])
+                bad_backend.listeners = {12}
+                with self.assertRaisesRegex(ZiniaoStartupError, '归属无法确认'):
+                    ziniao_port_owned(str(self.client), _backend=bad_backend)
+
     def test_occupied_port_after_cleanup_is_not_success(self):
         backend = FakeProcesses([self.root])
         backend.listener_pids = Mock(side_effect=[set(), {999}])

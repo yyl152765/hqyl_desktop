@@ -82,6 +82,34 @@ class NativeAccountBrowserTests(unittest.TestCase):
                 client._send_http({**REQUEST, 'action': 'getBrowserList'})
         http.post.assert_not_called()
 
+    def test_pre_request_port_check_failure_in_open_store_does_not_latch_cleanup_failed(self):
+        from backend.core.ziniao_startup import ZiniaoStartupError
+        client, runtime, driver, store = self.opened()
+        client._native_runtime = True
+        runtime.client_path = 'C:/fixture/ziniao.exe'
+        opened_payload = dict(runtime.open_store.return_value)
+
+        def start_via_http(identity):
+            runtime.send_http({'action': 'startBrowser', 'browserId': identity})
+            return dict(opened_payload)
+
+        runtime.open_store.side_effect = start_via_http
+        for port_check in (ZiniaoStartupError('无法核验紫鸟子进程，已停止自动重启'), False):
+            with self.subTest(port_check=port_check):
+                side_effect = port_check if isinstance(port_check, Exception) else None
+                return_value = None if isinstance(port_check, Exception) else port_check
+                with patch('backend.core.ziniao_browser.ziniao_port_owned',
+                           side_effect=side_effect, return_value=return_value):
+                    with self.assertRaises(ZiniaoBrowserError):
+                        client.open_store(store)
+                client.http.post.assert_not_called()
+                self.assertFalse(client.cleanup_failed)
+
+        with patch('backend.core.ziniao_browser.ziniao_port_owned', return_value=True):
+            client.open_store(store)
+        self.assertEqual(client.http.post.call_count, 1)
+        self.assertIn(store['store_id'], client._opened)
+
     def test_login_failure_latches_and_never_echoes_response(self):
         client, runtime, http = self.make()
         http.post.return_value.json.return_value = {'statusCode':-10003,'err':REQUEST['password']}
@@ -380,6 +408,36 @@ class NativeAccountBrowserTests(unittest.TestCase):
             with self.assertRaises(ZiniaoClickInterceptedError):
                 client.click('123', '#export')
         element.click.assert_not_called()
+
+    def test_click_reports_sanitized_blocker_and_rescrolls_when_offscreen(self):
+        from backend.core.ziniao_browser import ZiniaoClickInterceptedError
+        client, runtime, driver, store = self.opened()
+        client.open_store(store)
+        element = Mock()
+        driver.find_elements.return_value = [element]
+        driver.execute_script.return_value = {
+            'connected': True, 'clear': False, 'reason': 'obscured',
+            'x': 50, 'y': 60, 'hit_tag': 'div',
+            'hit_id': 'mask<secret>', 'hit_class': 'overlay.secret$token',
+        }
+        with patch('backend.core.ziniao_browser.time.monotonic', side_effect=[0, 4]):
+            with self.assertRaises(ZiniaoClickInterceptedError) as captured:
+                client.click('123', '#export')
+        self.assertIn('div#masksecret.overlay.secrettoken', str(captured.exception))
+        self.assertNotIn('<', str(captured.exception))
+        self.assertNotIn('$', str(captured.exception))
+
+        driver.execute_script.reset_mock()
+        driver.execute_script.side_effect = [
+            {'connected': True, 'clear': False, 'reason': 'offscreen', 'offscreen': True},
+            {'connected': True, 'clear': True, 'reason': 'clear', 'x': 50, 'y': 60},
+            {'connected': True, 'clear': True, 'reason': 'clear', 'x': 50, 'y': 60},
+        ]
+        with patch('backend.core.ziniao_browser.time.sleep'):
+            client.click('123', '#export')
+        element.click.assert_called_once()
+        self.assertEqual([call.args[1:] for call in driver.execute_script.call_args_list],
+                         [(element, True), (element, True), (element, False)])
 
     def test_disconnected_original_element_is_not_replaced_or_clicked(self):
         client,runtime,driver,store = self.opened()

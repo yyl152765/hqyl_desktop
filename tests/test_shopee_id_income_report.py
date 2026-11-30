@@ -238,3 +238,41 @@ class IncomeReportTests(unittest.TestCase):
                 self.assertTrue(json.loads(page.evaluate(income.INCOME_PAGE_STATE))["busy"])
             finally:
                 browser.close()
+
+    def test_download_income_xlsx_survives_crdownload_rename_race_and_transient_permission_error(self):
+        download_dir = self.root / "race_download"
+        expected_name = history_row()["report_name"]
+        crdownload_name = expected_name + ".crdownload"
+
+        class RaceBrowser(ReportBrowser):
+            def click(self, store_id, selector):
+                self.clicks.append(selector)
+                (self.download_dir / crdownload_name).write_bytes(b"partial")
+
+        browser = RaceBrowser()
+        orig_stat = Path.stat
+        cr_stat_calls = 0
+        xlsx_stat_calls = 0
+
+        def racing_stat(path_self, *args, **kwargs):
+            nonlocal cr_stat_calls, xlsx_stat_calls
+            if path_self.name == crdownload_name and path_self.parent == download_dir.resolve():
+                cr_stat_calls += 1
+                if cr_stat_calls == 2:
+                    path_self.unlink()
+                    income_file(download_dir, "2026-10")
+                    raise FileNotFoundError(2, "No such file or directory", str(path_self))
+            if path_self.name == expected_name and path_self.parent == download_dir.resolve():
+                xlsx_stat_calls += 1
+                if xlsx_stat_calls == 2:
+                    raise PermissionError(13, "Sharing violation", str(path_self))
+            return orig_stat(path_self, *args, **kwargs)
+
+        with patch.object(Path, "stat", racing_stat):
+            verified = income.download_income_xlsx(
+                browser, "synthetic", "#download-1", download_dir,
+                target_month="2026-10", timeout=2.0, poll_interval=0.01,
+            )
+        self.assertEqual(verified["filename"], expected_name)
+        self.assertGreaterEqual(cr_stat_calls, 2)
+        self.assertGreaterEqual(xlsx_stat_calls, 2)

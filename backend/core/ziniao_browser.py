@@ -21,9 +21,10 @@ from backend.core.ziniao_startup import ZiniaoStartupError, prepare_ziniao_clien
 
 
 class ZiniaoBrowserError(RuntimeError):
-    def __init__(self, message: str, *, auth: bool = False):
+    def __init__(self, message: str, *, auth: bool = False, before_request: bool = False):
         super().__init__(message)
         self.auth = auth
+        self.before_request = before_request
 
 
 class ZiniaoClickInterceptedError(ZiniaoBrowserError):
@@ -78,16 +79,22 @@ const element=arguments[0];
 if(!element || !element.isConnected) return {connected:false};
 if(arguments[1]) element.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
 const rect=element.getClientRects()[0];
-if(!rect) return {connected:true,clear:false};
+if(!rect) return {connected:true,clear:false,reason:'no_rect'};
 // Match WebDriver's in-view centre, including targets clipped by the viewport.
 const left=Math.max(0,Math.min(rect.x,rect.x+rect.width));
 const right=Math.min(innerWidth,Math.max(rect.x,rect.x+rect.width));
 const top=Math.max(0,Math.min(rect.y,rect.y+rect.height));
 const bottom=Math.min(innerHeight,Math.max(rect.y,rect.y+rect.height));
-if(right<=left || bottom<=top) return {connected:true,clear:false};
+if(right<=left || bottom<=top) return {connected:true,clear:false,reason:'offscreen',offscreen:true};
 const x=Math.floor((left+right)/2),y=Math.floor((top+bottom)/2);
 const hit=document.elementFromPoint(x,y);
-return {connected:true,clear:Boolean(hit && (hit===element || element.contains(hit))),x,y};
+const clear=Boolean(hit && (hit===element || element.contains(hit)));
+if(clear) return {connected:true,clear:true,reason:'clear',x,y};
+const safeToken=v=>String(v||'').replace(/[^A-Za-z0-9_-]/g,'').slice(0,40);
+const hitTag=hit&&hit.tagName?safeToken(hit.tagName.toLowerCase()):'';
+const hitId=hit&&hit.id?safeToken(hit.id):'';
+const hitClass=hit&&hit.classList?[...hit.classList].map(safeToken).filter(Boolean).slice(0,3).join('.'):'';
+return {connected:true,clear:false,reason:'obscured',x,y,hit_tag:hitTag,hit_id:hitId,hit_class:hitClass};
 '''
 
 
@@ -164,9 +171,9 @@ class ZiniaoBrowser:
         if self._native_runtime:
             try:
                 if not ziniao_port_owned(self.browser.client_path):
-                    raise ZiniaoTransportError('紫鸟自动化接口尚未监听，请检查客户端运行状态')
+                    raise ZiniaoTransportError('紫鸟自动化接口尚未监听，请检查客户端运行状态', before_request=True)
             except ZiniaoStartupError as error:
-                raise ZiniaoBrowserError(str(error)) from None
+                raise ZiniaoBrowserError(str(error), before_request=True) from None
         try:
             response = self.http.post('http://127.0.0.1:16851', json=data,
                                       timeout=min(timeout, 120), allow_redirects=False)
@@ -352,7 +359,9 @@ class ZiniaoBrowser:
             self.targets[identity] = driver.current_window_handle
         except Exception as opening_error:
             driver_detail = _driver_os_error_detail(opening_error, opened) if phase == '驱动连接' else ''
-            if identity not in self._opened:
+            if identity not in self._opened and not (
+                phase == '请求启动' and getattr(opening_error, 'before_request', False)
+            ):
                 # A lost or mismatched start response cannot prove that no
                 # window opened. Stop the batch rather than open another.
                 self.cleanup_failed = True
@@ -419,23 +428,26 @@ class ZiniaoBrowser:
             deadline = time.monotonic() + 3
             previous_center = None
             scrolled = False
+            last_state: dict[str, Any] = {}
             while True:
                 operable = element.is_displayed() and element.is_enabled()
                 if operable:
                     state = driver.execute_script(_CLICK_TARGET_STATE, element, not scrolled)
-                    scrolled = True
                     if not isinstance(state, dict) or state.get('connected') is not True:
                         raise ZiniaoBrowserError('页面控件已变化，尚未执行点击，请重试该店铺')
+                    last_state = state
+                    scrolled = False if state.get('offscreen') is True else True
                     center = (state.get('x'), state.get('y')) if state.get('clear') is True else None
                     if center is not None and center == previous_center:
                         break
                     previous_center = center
                 else:
                     previous_center = None
+                    last_state = {}
                 if time.monotonic() >= deadline:
                     if not operable:
                         raise ZiniaoBrowserError('页面控件尚不可操作，请重试该店铺')
-                    raise ZiniaoClickInterceptedError('页面控件被遮挡或仍在移动，尚未执行点击')
+                    raise ZiniaoClickInterceptedError(self._click_interception_message(last_state))
                 time.sleep(.1)
             # Exactly one dispatch. Errors after this point never retry here.
             element.click()
@@ -445,6 +457,28 @@ class ZiniaoBrowser:
             raise
         except Exception:
             raise ZiniaoBrowserError('紫鸟页面控件操作失败，请检查遮挡弹窗或页面变化') from None
+
+    @staticmethod
+    def _click_interception_message(state: dict[str, Any]) -> str:
+        if state.get('clear') is True:
+            return '页面控件仍在移动，尚未执行点击'
+        if state.get('offscreen') is True or state.get('reason') == 'offscreen':
+            return '页面控件不在可视区域内，尚未执行点击'
+        if state.get('reason') == 'obscured':
+            tag = re.sub(r'[^A-Za-z0-9_-]', '', str(state.get('hit_tag') or ''))[:40]
+            hit_id = re.sub(r'[^A-Za-z0-9_-]', '', str(state.get('hit_id') or ''))[:40]
+            classes = [
+                token
+                for token in (
+                    re.sub(r'[^A-Za-z0-9_-]', '', part)[:40]
+                    for part in str(state.get('hit_class') or '').split('.')
+                )
+                if token
+            ][:3]
+            blocker = tag + (f'#{hit_id}' if hit_id else '') + ('.' + '.'.join(classes) if classes else '')
+            if blocker:
+                return f'页面控件被遮挡（{blocker}），尚未执行点击'
+        return '页面控件被遮挡或仍在移动，尚未执行点击'
 
     def detach_store(self, identity: str):
         driver = self.drivers.pop(identity, None)

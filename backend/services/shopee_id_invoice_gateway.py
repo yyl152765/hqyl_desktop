@@ -248,9 +248,28 @@ def download_pdf(
         deadline = time.monotonic() + max(float(timeout), 0.0)
         last_completed_size: dict[Path, int] = {}
         while True:
-            files = [path for path in directory.iterdir() if path.is_file()]
-            if any(path.stat().st_size > MAX_PDF_BYTES for path in files):
+            files = []
+            transient_io = False
+            oversized = False
+            for path in directory.iterdir():
+                try:
+                    if not path.is_file():
+                        continue
+                    size = path.stat().st_size
+                except (FileNotFoundError, PermissionError):
+                    transient_io = True
+                    continue
+                if size > MAX_PDF_BYTES:
+                    oversized = True
+                    break
+                files.append(path)
+            if oversized:
                 raise ValueError("下载的税票 PDF 超过 64 MiB 大小限制")
+            if transient_io:
+                if time.monotonic() >= deadline:
+                    raise ValueError("等待税票 PDF 下载完成超时")
+                time.sleep(min(max(float(poll_interval), 0.01), max(0.0, deadline - time.monotonic())))
+                continue
             pending = [
                 path
                 for path in files
@@ -263,16 +282,20 @@ def download_pdf(
                 source = completed[0]
                 if source.suffix.casefold() != ".pdf":
                     raise ValueError(f"下载文件不是 PDF 格式：{source.name}")
-                current_size = source.stat().st_size
                 try:
+                    current_size = source.stat().st_size
                     verified = validate_pdf(source)
+                except (FileNotFoundError, PermissionError):
+                    if time.monotonic() >= deadline:
+                        raise ValueError("等待税票 PDF 下载完成超时") from None
                 except ValueError:
                     if time.monotonic() >= deadline or last_completed_size.get(source) == current_size:
                         raise
+                    last_completed_size[source] = current_size
                 else:
                     if last_completed_size.get(source) == current_size:
                         return verified
-                last_completed_size[source] = current_size
+                    last_completed_size[source] = current_size
             if time.monotonic() >= deadline:
                 raise ValueError("等待税票 PDF 下载完成超时")
             time.sleep(min(max(float(poll_interval), 0.01), max(0.0, deadline - time.monotonic())))
@@ -987,6 +1010,8 @@ class ShopeeIdInvoiceGateway:
                 }
                 downloaded_files.append(income_entry)
 
+            if callable(self.progress):
+                self.progress(f"收入报表已确认，正在打开税票页并选择 {month}")
             self._navigate_to_invoice_page(store_id)
             settled_state, chosen_option = self._select_month(store_id, month)
             selected_text = (settled_state.get("month_selector") or {}).get("selected_text", "")
@@ -1029,6 +1054,8 @@ class ShopeeIdInvoiceGateway:
                     })
 
             expected_row_count = len(rows)
+            if callable(self.progress):
+                self.progress(f"已定位 {month} 税票 {expected_row_count} 行，开始下载 PDF")
             for row in rows:
                 row_index = int(row["row_index"])
                 row_files: dict[str, str] = {}
