@@ -6,7 +6,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from backend.core.ziniao_browser import (
-    ZiniaoBrowser, ZiniaoBrowserError, ZiniaoPageNavigatingError, ZiniaoTransportError, account_profile,
+    ZiniaoBrowser, ZiniaoBrowserError, ZiniaoClickNotDispatchedError, ZiniaoPageNavigatingError,
+    ZiniaoTransportError, account_profile,
 )
 from backend.core.ziniao_ip_check import ZiniaoIPCheckError
 
@@ -331,7 +332,7 @@ class NativeAccountBrowserTests(unittest.TestCase):
             client.evaluate('123','JSON.stringify({})')
         self.assertNotIn(REQUEST['password'],str(captured.exception))
         driver.find_elements.return_value=[Mock(),Mock()]
-        with self.assertRaises(ZiniaoBrowserError):
+        with self.assertRaises(ZiniaoClickNotDispatchedError):
             client.click('123','button')
         for element in driver.find_elements.return_value:
             element.click.assert_not_called()
@@ -363,7 +364,7 @@ class NativeAccountBrowserTests(unittest.TestCase):
         element.is_displayed.return_value = False
         driver.find_elements.return_value = [element]
         with patch('backend.core.ziniao_browser.time.monotonic',side_effect=[0,4]):
-            with self.assertRaisesRegex(ZiniaoBrowserError,'不可操作'):
+            with self.assertRaisesRegex(ZiniaoClickNotDispatchedError,'不可操作'):
                 client.click('123','#close')
         element.click.assert_not_called()
 
@@ -445,10 +446,30 @@ class NativeAccountBrowserTests(unittest.TestCase):
         element = Mock()
         driver.find_elements.return_value = [element]
         driver.execute_script.return_value = {'connected':False}
-        with self.assertRaisesRegex(ZiniaoBrowserError, '控件已变化'):
+        with self.assertRaisesRegex(ZiniaoClickNotDispatchedError, '控件已变化'):
             client.click('123', '#export')
         driver.find_elements.assert_called_once()
         element.click.assert_not_called()
+
+    def test_verified_click_requires_boolean_true_for_the_same_element_before_dispatch(self):
+        client, runtime, driver, store = self.opened()
+        client.open_store(store)
+        element = Mock()
+        driver.find_elements.return_value = [element]
+        stable = {'connected': True, 'clear': True, 'x': 50, 'y': 60}
+        predicate = 'return arguments[0].matches("button.action");'
+        with patch('backend.core.ziniao_browser.time.sleep'):
+            for result in (False, None, 1, RuntimeError(REQUEST['password'])):
+                with self.subTest(result=type(result).__name__):
+                    driver.execute_script.side_effect = [stable, stable, result]
+                    with self.assertRaises(ZiniaoClickNotDispatchedError) as captured:
+                        client.click_verified('123', 'button.action', predicate)
+                    self.assertNotIn(REQUEST['password'], str(captured.exception))
+                    driver.execute_script.assert_called_with(predicate, element)
+                    element.click.assert_not_called()
+            driver.execute_script.side_effect = [stable, stable, True]
+            client.click_verified('123', 'button.action', predicate)
+            element.click.assert_called_once()
 
     def test_uncertain_result_after_click_never_repeats_dispatch(self):
         client,runtime,driver,store = self.opened()
@@ -461,8 +482,7 @@ class NativeAccountBrowserTests(unittest.TestCase):
                 client.click('123', '#export')
         element.click.assert_called_once()
         self.assertNotIn('private-secret', str(captured.exception))
-        from backend.core.ziniao_browser import ZiniaoClickInterceptedError
-        self.assertNotIsInstance(captured.exception, ZiniaoClickInterceptedError)
+        self.assertNotIsInstance(captured.exception, ZiniaoClickNotDispatchedError)
 
     def test_click_interception_is_distinct_from_uncertain_driver_failure(self):
         from selenium.common.exceptions import ElementClickInterceptedException
@@ -774,20 +794,32 @@ class NativeClickDomTests(unittest.TestCase):
         driver = Mock()
         driver.find_elements.return_value = [element]
 
-        def execute(script, target, scroll):
+        def execute(script, target, *extra):
             self.assertIs(target, element)
-            return page.evaluate('''([script,element,scroll]) =>
-                (new Function(script)).apply(null,[element,scroll])''', [script, handle, scroll])
+            return page.evaluate('''([script,...args]) =>
+                (new Function(script)).apply(null,args)''', [script, handle, *extra])
 
         driver.execute_script.side_effect = execute
-        client = Mock()
-        client._driver.return_value = driver
+        client = ZiniaoBrowser(REQUEST, browser=Mock(), http=Mock())
+        client.drivers['fixture'] = driver
+        client.targets['fixture'] = driver.current_window_handle
         return client, driver, element, page
+
+    def test_verified_click_rechecks_target_in_dom_before_native_dispatch(self):
+        client, driver, element, page = self.fixture()
+        page.locator('#mask').evaluate('el => el.remove()')
+        guard = 'return arguments[0] === document.querySelector("button[data-ready]");'
+        with self.assertRaises(ZiniaoClickNotDispatchedError):
+            client.click_verified('fixture', '#export', guard)
+        self.assertIsNone(page.evaluate('window.dispatches'))
+        page.locator('#export').evaluate('el => el.setAttribute("data-ready", "")')
+        client.click_verified('fixture', '#export', guard)
+        self.assertEqual(page.evaluate('window.dispatches'), 1)
 
     def test_transparent_transition_mask_disappears_and_dispatches_once(self):
         client,driver,element,page = self.fixture()
         page.evaluate("setTimeout(()=>document.querySelector('#mask').remove(),240)")
-        ZiniaoBrowser.click(client, 'fixture', '#export')
+        client.click('fixture', '#export')
         element.click.assert_called_once()
         driver.find_elements.assert_called_once()
         self.assertEqual(page.evaluate('window.dispatches'), 1)
@@ -798,7 +830,7 @@ class NativeClickDomTests(unittest.TestCase):
         client,driver,element,page = self.fixture()
         # Keep the real clock: Playwright's asyncio transport also uses it.
         with self.assertRaises(ZiniaoClickInterceptedError):
-            ZiniaoBrowser.click(client, 'fixture', '#export')
+            client.click('fixture', '#export')
         element.click.assert_not_called()
         self.assertIsNone(page.evaluate('window.dispatches'))
         self.assertEqual(page.locator('#mask').count(), 1)

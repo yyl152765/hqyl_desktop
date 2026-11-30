@@ -27,7 +27,11 @@ class ZiniaoBrowserError(RuntimeError):
         self.before_request = before_request
 
 
-class ZiniaoClickInterceptedError(ZiniaoBrowserError):
+class ZiniaoClickNotDispatchedError(ZiniaoBrowserError):
+    """No native click reached the element."""
+
+
+class ZiniaoClickInterceptedError(ZiniaoClickNotDispatchedError):
     """Selenium confirmed that an overlay prevented the click from occurring."""
 
 
@@ -415,11 +419,20 @@ class ZiniaoBrowser:
             raise ZiniaoBrowserError('读取紫鸟店铺页面失败，请检查页面、登录状态或人工验证') from None
 
     def click(self, identity: str, selector: str):
+        self._click(identity, selector, None)
+
+    def click_verified(self, identity: str, selector: str, validation_script: str):
+        """Require the caller's read-only predicate to accept the exact element before clicking."""
+        if not isinstance(validation_script, str) or not validation_script.strip():
+            raise ZiniaoClickNotDispatchedError('缺少点击前的控件校验')
+        self._click(identity, selector, validation_script)
+
+    def _click(self, identity: str, selector: str, validation_script: str | None):
         try:
             driver = self._driver(identity)
             elements = driver.find_elements('css selector', selector)
             if len(elements) != 1:
-                raise ZiniaoBrowserError('无法唯一定位可操作的页面控件，请重试该店铺')
+                raise ZiniaoClickNotDispatchedError('无法唯一定位可操作的页面控件，请重试该店铺')
             element = elements[0]
             # Visible/enabled controls may still be moving under an animation
             # mask. Observe only this exact element, without dismissing unknown
@@ -434,7 +447,7 @@ class ZiniaoBrowser:
                 if operable:
                     state = driver.execute_script(_CLICK_TARGET_STATE, element, not scrolled)
                     if not isinstance(state, dict) or state.get('connected') is not True:
-                        raise ZiniaoBrowserError('页面控件已变化，尚未执行点击，请重试该店铺')
+                        raise ZiniaoClickNotDispatchedError('页面控件已变化，尚未执行点击，请重试该店铺')
                     last_state = state
                     scrolled = False if state.get('offscreen') is True else True
                     center = (state.get('x'), state.get('y')) if state.get('clear') is True else None
@@ -446,10 +459,21 @@ class ZiniaoBrowser:
                     last_state = {}
                 if time.monotonic() >= deadline:
                     if not operable:
-                        raise ZiniaoBrowserError('页面控件尚不可操作，请重试该店铺')
+                        raise ZiniaoClickNotDispatchedError('页面控件尚不可操作，请重试该店铺')
                     raise ZiniaoClickInterceptedError(self._click_interception_message(last_state))
                 time.sleep(.1)
-            # Exactly one dispatch. Errors after this point never retry here.
+            if validation_script is not None and driver.execute_script(validation_script, element) is not True:
+                raise ZiniaoClickNotDispatchedError('点击前控件校验未通过，尚未执行点击')
+        except ZiniaoClickNotDispatchedError:
+            raise
+        except ZiniaoBrowserError as error:
+            if error.auth:
+                raise
+            raise ZiniaoClickNotDispatchedError(str(error)) from None
+        except Exception:
+            raise ZiniaoClickNotDispatchedError('点击前检查页面控件失败，尚未执行点击') from None
+
+        try:
             element.click()
         except ElementClickInterceptedException:
             raise ZiniaoClickInterceptedError('页面控件被弹窗遮挡，尚未执行点击') from None

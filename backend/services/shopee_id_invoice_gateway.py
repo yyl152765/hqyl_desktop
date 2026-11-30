@@ -10,7 +10,8 @@ import time
 from typing import Any
 from urllib.parse import urlsplit
 
-from backend.core.ziniao_browser import ZiniaoBrowserError, ZiniaoClickInterceptedError, ZiniaoPageNavigatingError
+from backend.core.ziniao_browser import ZiniaoBrowserError, ZiniaoClickNotDispatchedError, ZiniaoPageNavigatingError
+from backend.services.shopee_id_finance_verification import FINANCE_PASSWORD_STATE_JS, VERIFY_CLICK_GUARD_JS
 from backend.services.shopee_id_income_report import (
     INCOME_REPORT_FOLDER,
     INCOME_REPORT_LABEL,
@@ -346,28 +347,9 @@ PAGE_STATE = r"""(() => {
     return parts.join(' > ');
   };
 
-  const passwordInputs = [...document.querySelectorAll('input[type="password"]')].filter(visible);
-  const passwordDialog = passwordInputs.length === 1 && passwordInputs[0].closest('[role="dialog"],.eds-modal,.eds-dialog');
-  const verifyButtons = [...document.querySelectorAll('button.eds-button--primary.action')].filter(
-    e => visible(e) && (!passwordDialog || passwordDialog.contains(e)) &&
-      /^(?:verify|verifikasi)$/i.test(clean(e.innerText || e.textContent))
-  );
-  let verifySelector = '';
-  if (verifyButtons.length === 1) {
-    if (document.querySelectorAll('button.eds-button--primary.action').length === 1) {
-      verifySelector = 'button.eds-button--primary.action';
-    } else {
-      verifySelector = uniquePath(verifyButtons[0]);
-    }
-  }
+""" + FINANCE_PASSWORD_STATE_JS + r"""
+  const verification = readFinanceVerification(uniquePath);
 
-  const challengeDialogs = [...document.querySelectorAll('[role="dialog"],.eds-modal,.eds-dialog,iframe[src*="captcha"]')].filter(visible);
-  const challenge = challengeDialogs.some(e => {
-    if (e.tagName === 'IFRAME') return true;
-    if (e.querySelector('input[type="password"]')) return false;
-    const text = clean(e.innerText || e.textContent);
-    return /captcha|验证码|安全验证|滑块|otp|verification\s*code|kode\s*verifikasi|verifikasi\s*keamanan/i.test(text);
-  });
 
   const moreButtons = [...document.querySelectorAll('[data-section="my_tax_invoice"] .more-btn')].filter(visible);
   let moreSelector = '';
@@ -463,17 +445,10 @@ PAGE_STATE = r"""(() => {
     url: location.href,
     title: document.title,
     login_page: loginPage,
-    challenge,
+    challenge: verification.challenge,
     busy,
     more_button_selector: moreSelector,
-    password_dialog: {
-      password_visible: passwordInputs.length > 0,
-      password_count: passwordInputs.length,
-      password_filled: passwordInputs.length === 1 && Boolean(passwordInputs[0].value && passwordInputs[0].value.length > 0),
-      verify_count: verifyButtons.length,
-      verify_disabled: verifyButtons.length === 1 ? isDisabled(verifyButtons[0]) : true,
-      verify_selector: verifySelector,
-    },
+    password_dialog: verification.snapshot,
     month_selector: {
       count: selectors.length,
       selector: monthSelector,
@@ -525,6 +500,8 @@ class ShopeeIdInvoiceGateway:
         self.max_history_pages = max(int(max_history_pages), 1)
         self.autofill_timeout = autofill_timeout
         self.verify_wait_timeout = verify_wait_timeout
+        # Retain the constructor setting as the maximum number of backoff steps.
+        # Actual submissions are limited to one; undispatched attempts use the deadline.
         self.max_verify_attempts = max(int(max_verify_attempts), 1)
         self.poll_interval = max(float(poll_interval), 0.01)
         self.client_prepared = client_prepared
@@ -592,7 +569,9 @@ class ShopeeIdInvoiceGateway:
         saw_fill = False
         observing_submission = False
         absent_last_poll = False
-        intercepted = 0
+        undispatched = 0
+        next_click_at = 0.0
+        last_wait_reason = ""
         while True:
             if self.stop_event is not None and self.stop_event.is_set():
                 raise ValueError("本批次已暂停，结束等待密码验证")
@@ -612,31 +591,51 @@ class ShopeeIdInvoiceGateway:
             ready = (visible and dialog.get("password_count") == 1 and dialog.get("password_filled")
                      and dialog.get("verify_count") == 1 and not dialog.get("verify_disabled")
                      and dialog.get("verify_selector"))
-            if ready and not observing_submission and intercepted < self.max_verify_attempts:
+            if visible and dialog.get("password_filled") and not observing_submission:
+                if not dialog.get("scope_found", True):
+                    wait_reason = "已填充密码，正在等待识别该密码框所属的验证窗口"
+                elif not dialog.get("verify_count") or not dialog.get("verify_selector"):
+                    wait_reason = "已填充密码，正在等待该验证窗口的 Verify 按钮出现"
+                elif dialog.get("verify_disabled"):
+                    wait_reason = "已填充密码，正在等待 Verify 按钮启用"
+                else:
+                    wait_reason = ""
+                if wait_reason and wait_reason != last_wait_reason and self.progress:
+                    self.progress(wait_reason)
+                last_wait_reason = wait_reason
+            if ready and not observing_submission and next_click_at <= time.monotonic() < deadline:
                 try:
-                    self.browser.click(store_id, dialog["verify_selector"])
-                except ZiniaoClickInterceptedError:
-                    # WebDriver explicitly confirmed no click was dispatched.
-                    intercepted += 1
+                    self.browser.click_verified(store_id, dialog["verify_selector"], VERIFY_CLICK_GUARD_JS)
+                except ZiniaoClickNotDispatchedError:
+                    undispatched += 1
+                    delay = min(3.0, self.poll_interval * (1 + min(undispatched, self.max_verify_attempts)))
+                    next_click_at = time.monotonic() + delay
+                    if undispatched == 1 and self.progress:
+                        self.progress("Verify 点击前检查未通过，尚未提交，等待控件稳定后重新定位")
                 except ZiniaoBrowserError as exc:
                     if exc.auth or self.auth_failed:
                         raise
                     # The extension or operator may already have submitted. Observe
                     # the outcome without dispatching a second credential request.
                     observing_submission = True
+                    if self.progress:
+                        self.progress("Verify 点击结果未确认，正在观察本店验证窗口")
                 else:
                     observing_submission = True
+                    if self.progress:
+                        self.progress(f"已点击 Verify，正在等待 Shopee 确认验证结果（最多 {self.verify_wait_timeout:g} 秒）")
                 if observing_submission:
                     deadline = time.monotonic() + self.verify_wait_timeout
-                    if self.progress:
-                        self.progress(f"正在等待 Shopee 确认验证结果（最多 {self.verify_wait_timeout:g} 秒）")
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     if observing_submission:
                         raise ValueError("等待 Shopee 确认验证结果超时，密码弹窗仍未确认关闭")
                     if saw_fill:
-                        raise ValueError("已检测到密码填充，等待 Shopee 验证按钮可点击超时")
+                        if not last_wait_reason and undispatched:
+                            last_wait_reason = f"点击前检查 {undispatched} 次未通过，尚未提交"
+                        detail = f"（{last_wait_reason}）" if last_wait_reason else ""
+                        raise ValueError(f"已检测到密码填充，等待 Shopee 验证按钮可点击超时{detail}")
                     raise ValueError(f"等待紫鸟自动填充密码超过 {self.autofill_timeout:g} 秒，请核对该店自动填充后重试")
                 time.sleep(min(self.poll_interval, remaining))
                 try:

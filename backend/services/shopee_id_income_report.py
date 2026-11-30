@@ -13,6 +13,8 @@ import zipfile
 
 from openpyxl import load_workbook
 
+from backend.services.shopee_id_finance_verification import FINANCE_PASSWORD_STATE_JS
+
 
 SHOPEE_ID_HOST = "seller.shopee.co.id"
 INCOME_URL = "https://seller.shopee.co.id/portal/finance/income"
@@ -497,24 +499,9 @@ INCOME_PAGE_STATE = r"""(() => {
     return parts.join(' > ');
   };
 
-  const passwordInputs = [...document.querySelectorAll('input[type="password"]')].filter(visible);
-  const verifyButtons = [...document.querySelectorAll('button.eds-button--primary.action')].filter(
-    e => visible(e) && /^(?:verify|verifikasi)$/i.test(clean(e.innerText || e.textContent))
-  );
-  let verifySelector = '';
-  if (verifyButtons.length === 1) {
-    verifySelector = document.querySelectorAll('button.eds-button--primary.action').length === 1
-      ? 'button.eds-button--primary.action'
-      : uniquePath(verifyButtons[0]);
-  }
+""" + FINANCE_PASSWORD_STATE_JS + r"""
+  const verification = readFinanceVerification(uniquePath);
 
-  const challengeDialogs = [...document.querySelectorAll('[role="dialog"],.eds-modal,.eds-dialog,iframe[src*="captcha"]')].filter(visible);
-  const challenge = challengeDialogs.some(e => {
-    if (e.tagName === 'IFRAME') return true;
-    if (e.querySelector('input[type="password"]')) return false;
-    const text = clean(e.innerText || e.textContent);
-    return /captcha|验证码|安全验证|滑块|otp|verification\s*code|kode\s*verifikasi|verifikasi\s*keamanan/i.test(text);
-  });
 
   // A report's Processing spinner is a row status, not a loading overlay.
   const busy = [...document.querySelectorAll('.eds-loading,.eds-spin,.eds-table__loading,[aria-busy="true"],.loading-mask')]
@@ -667,16 +654,9 @@ INCOME_PAGE_STATE = r"""(() => {
     url: location.href,
     title: document.title,
     login_page: loginPage,
-    challenge,
+    challenge: verification.challenge,
     busy,
-    password_dialog: {
-      password_visible: passwordInputs.length > 0,
-      password_count: passwordInputs.length,
-      password_filled: passwordInputs.length === 1 && Boolean(passwordInputs[0].value && passwordInputs[0].value.length > 0),
-      verify_count: verifyButtons.length,
-      verify_disabled: verifyButtons.length === 1 ? isDisabled(verifyButtons[0]) : true,
-      verify_selector: verifySelector,
-    },
+    password_dialog: verification.snapshot,
     history_grid: {
       grid_count: gridTables.length,
       header_columns: headerColumns,

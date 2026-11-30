@@ -7,7 +7,9 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 from tests.shopee_id_fixtures import income_file
-from backend.services.shopee_id_income_report import validate_income_xlsx
+from backend.core.ziniao_browser import ZiniaoBrowserError, ZiniaoClickNotDispatchedError
+from backend.services.shopee_id_income_report import INCOME_PAGE_STATE, validate_income_xlsx
+from backend.services.shopee_id_finance_verification import VERIFY_CLICK_GUARD_JS
 
 from backend.services.shopee_id_invoice_gateway import (
     INVOICE_URL,
@@ -203,6 +205,10 @@ class FakeWebDriverBrowser:
             "no_receipt_found": no_receipt,
             "rows": rows,
         }
+
+    def click_verified(self, store_id, selector, validation_script):
+        assert validation_script == VERIFY_CLICK_GUARD_JS
+        self.click(store_id, selector)
 
     def click(self, _store_id: str, selector: str) -> None:
         self.clicks.append(selector)
@@ -470,6 +476,74 @@ class ShopeeIdInvoiceGatewayTests(unittest.TestCase):
         self.assertEqual(browser.verify_clicks, 1)
         self.assertEqual(browser.download_call_count, 0)
 
+    def test_preclick_drift_uses_new_snapshot_but_uncertain_dispatch_is_never_retried(self):
+        for known_undispatched in (True, False):
+            with self.subTest(known_undispatched=known_undispatched):
+                browser = FakeWebDriverBrowser(self.store, password_visible=True)
+                progress = []
+                gateway = ShopeeIdInvoiceGateway(browser.profile, browser=browser, verify_wait_timeout=.03,
+                                                  poll_interval=.01, progress=progress.append)
+                calls = []
+                read = browser.evaluate
+
+                def snapshot(store, script):
+                    state = read(store, script)
+                    state["password_dialog"]["verify_selector"] = "#new" if calls else "#old"
+                    return state
+
+                def guarded_click(store, selector, script):
+                    self.assertEqual(script, VERIFY_CLICK_GUARD_JS)
+                    calls.append(selector)
+                    if len(calls) == 1:
+                        if known_undispatched:
+                            raise ZiniaoClickNotDispatchedError("按钮位置改变")
+                        raise ZiniaoBrowserError("未收到点击回执")
+                    browser.password_visible = False
+
+                with patch.object(browser, "evaluate", side_effect=snapshot), \
+                        patch.object(browser, "click_verified", side_effect=guarded_click):
+                    if known_undispatched:
+                        self.assertTrue(gateway._complete_password_verification(self.store["store_id"]))
+                        self.assertEqual(calls, ["#old", "#new"])
+                    else:
+                        with self.assertRaisesRegex(ValueError, "确认验证结果超时"):
+                            gateway._complete_password_verification(self.store["store_id"])
+                        self.assertEqual(calls, ["#old"])
+                        self.assertFalse(any("已点击 Verify" in line for line in progress))
+
+    def test_pre_dispatch_retries_outlast_three_checks_and_end_at_original_deadline(self):
+        for clears in (True, False):
+            with self.subTest(clears=clears):
+                clock = Mock()
+                clock.monotonic.return_value = 0.0
+                clock.sleep.side_effect = lambda seconds: setattr(clock.monotonic, "return_value",
+                                                                 clock.monotonic() + seconds)
+                browser = FakeWebDriverBrowser(self.store, password_visible=True)
+                gateway = ShopeeIdInvoiceGateway(browser.profile, browser=browser, max_verify_attempts=3,
+                    autofill_timeout=1, verify_wait_timeout=.5, poll_interval=.05)
+                prechecks = []
+                original_click = browser.click_verified
+
+                def guarded_click(*args):
+                    prechecks.append(clock.monotonic())
+                    if not clears or len(prechecks) < 4:
+                        raise ZiniaoClickNotDispatchedError("仍有遮挡")
+                    original_click(*args)
+
+                with patch.object(browser, "click_verified", side_effect=guarded_click), \
+                        patch("backend.services.shopee_id_invoice_gateway.time", clock):
+                    if clears:
+                        self.assertTrue(gateway._complete_password_verification(self.store["store_id"]))
+                        self.assertEqual(len(prechecks), 4)
+                        self.assertEqual(browser.verify_clicks, 1)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "尚未提交"):
+                            gateway._complete_password_verification(self.store["store_id"])
+                        self.assertAlmostEqual(clock.monotonic(), 1)
+                        self.assertGreater(len(prechecks), 3)
+                        self.assertLess(prechecks[-1], 1)
+                        self.assertEqual(browser.verify_clicks, 0)
+
     def test_unfilled_password_and_captcha_challenge_fail_without_clicking_verify(self) -> None:
         unfilled_browser = FakeWebDriverBrowser(
             self.store, password_visible=True, password_filled=False
@@ -662,10 +736,10 @@ class ShopeeIdInvoiceGatewayTests(unittest.TestCase):
         self.assertNotIn("autofilled-secret-never-read", raw)
         self.assertTrue(state["password_dialog"]["password_visible"])
         self.assertTrue(state["password_dialog"]["password_filled"])
-        self.assertEqual(state["password_dialog"]["verify_selector"], "button.eds-button--primary.action")
+        self.assertEqual(page.locator(state["password_dialog"]["verify_selector"]).inner_text(), "Verify")
         page.locator("button.action").evaluate("e => e.textContent = 'Verifikasi'")
         translated = json.loads(page.evaluate(PAGE_STATE))
-        self.assertEqual(translated["password_dialog"]["verify_selector"], "button.eds-button--primary.action")
+        self.assertEqual(page.locator(translated["password_dialog"]["verify_selector"]).inner_text(), "Verifikasi")
         page.locator("button.action").evaluate("e => e.textContent = 'Verify With Phone Number'")
         self.assertFalse(json.loads(page.evaluate(PAGE_STATE))["password_dialog"]["verify_selector"])
         self.assertEqual(state["month_selector"]["selected_text"], "October 2026")
@@ -682,6 +756,107 @@ class ShopeeIdInvoiceGatewayTests(unittest.TestCase):
             actions[1]["selector"],
             "tr.eds-table__row:nth-child(1) .download-row > .eds-popover:nth-child(2) button",
         )
+
+    def test_shared_password_scope_sibling_footer_and_native_click_guard(self):
+        if sync_playwright is None:
+            self.skipTest("Playwright is optional for synthetic DOM evaluation")
+        with sync_playwright() as runtime:
+            edge = Path("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")
+            browser = runtime.chromium.launch(headless=True, executable_path=str(edge) if edge.is_file() else None)
+            try:
+                page = browser.new_page()
+                # The URL is intercepted locally. Both snapshots see only this synthetic DOM.
+                page.route("**/*", lambda route: route.fulfill(content_type="text/html", body="""
+                    <aside><button id="elsewhere">Verify</button></aside>
+                    <div role="dialog">
+                      <section class="eds-dialog"><input type="password"></section>
+                      <footer>
+                        <a id="phone" href="#phone">Verify With Phone Number</a>
+                        <div role="button" id="submit" aria-label="Verifikasi" aria-disabled="true"
+                          style="min-height:12px;width:60px"></div>
+                      </footer>
+                    </div>"""))
+                page.goto(INVOICE_URL)
+                guarded = "(el) => {" + VERIFY_CLICK_GUARD_JS.replace("arguments[0]", "el") + "}"
+
+                def dialog():
+                    results = [json.loads(page.evaluate(script))["password_dialog"] for script in
+                               (PAGE_STATE, INCOME_PAGE_STATE)]
+                    self.assertEqual(results[0], results[1])
+                    return results[0]
+
+                self.assertEqual(dialog()["verify_selector"], "#submit")
+                self.assertFalse(dialog()["password_filled"])
+                self.assertFalse(page.locator("#submit").evaluate(guarded))
+                page.locator('input[type="password"]').fill("synthetic")
+                self.assertTrue(dialog()["verify_disabled"])
+                page.locator("#submit").evaluate("el => el.setAttribute('aria-disabled', 'false')")
+                self.assertTrue(page.locator("#submit").evaluate(guarded))
+                for selector in ("#phone", "#elsewhere"):
+                    self.assertFalse(page.locator(selector).evaluate(guarded))
+                page.locator("#submit").evaluate("el => {el.textContent='Verify With Phone Number';}")
+                self.assertEqual(dialog()["verify_count"], 0)
+                self.assertFalse(page.locator("#submit").evaluate(guarded))
+
+                # The alternative markup uses plain containers and a separate footer.
+                # The visible account-safety sentence identifies the local component.
+                page.set_content("""
+                    <nav><button>Verify</button></nav>
+                    <section><div id="prompt">To protect your account safety, please enter your
+                    Login Password for verification.</div><div><input type="password"></div>
+                    <footer><button>Cancel</button><button id="submit">Verify</button>
+                    <a href="#phone">Verify With Phone Number</a></footer></section>""")
+                self.assertEqual(dialog()["verify_selector"], "#submit")
+                self.assertFalse(dialog()["password_filled"])
+                # Model a password manager that marks autofill before JS can see a value.
+                page.locator('input[type="password"]').evaluate("""el => {
+                  const matches = el.matches.bind(el);
+                  el.matches = selector => selector === ':-webkit-autofill' || matches(selector);
+                  Object.defineProperty(el, 'value', {get() { throw Error('unavailable'); }});
+                }""")
+                self.assertTrue(dialog()["password_filled"])
+                self.assertTrue(page.locator("#submit").evaluate(guarded))
+                page.locator("#prompt").evaluate("el => el.textContent='Verify With Phone Number'")
+                self.assertFalse(dialog()["scope_found"])
+                self.assertFalse(page.locator("#submit").evaluate(guarded))
+                # Full-page layout and navigation do not associate independent controls.
+                page.set_content("""
+                    <main><nav><button id="elsewhere">Verify</button></nav>
+                    <section>To protect your account safety, please enter your Login Password for verification.
+                    <input type="password" value="synthetic"></section></main>""")
+                self.assertEqual(dialog()["verify_count"], 0)
+                self.assertFalse(page.locator("#elsewhere").evaluate(guarded))
+
+                page.set_content("""
+                    <div class="shopee-security-session">
+                      <p>To protect your account safety, please enter your Login Password for verification.</p>
+                      <form><input id="pw" type="password" placeholder="Password">
+                        <button type="button">Cancel</button>
+                        <button type="button" id="confirm" class="eds-button--primary action">Verify</button>
+                      </form>
+                      <a class="change-verify-method" href="#phone">Verify With Phone Number</a>
+                    </div>""")
+                field = page.locator("#pw")
+                button = page.locator("#confirm")
+                field.focus()
+                # Focus alone on an empty, enabled field is insufficient.
+                self.assertTrue(field.evaluate("el => el.matches(':placeholder-shown')"))
+                self.assertFalse(dialog()["password_filled"])
+                self.assertFalse(button.evaluate(guarded))
+                field.evaluate("el => el.removeAttribute('placeholder')")
+                self.assertFalse(field.evaluate("el => el.matches(':placeholder-shown')"))
+                self.assertFalse(dialog()["password_filled"])
+                self.assertFalse(button.evaluate(guarded))
+                field.evaluate("el => el.placeholder = 'Password'")
+                field.fill("synthetic-only")
+                self.assertFalse(field.evaluate("el => el.matches(':placeholder-shown') || el.matches(':-webkit-autofill')"))
+                # The UI can show bullets while private input access is unavailable.
+                field.evaluate("el => Object.defineProperty(el, 'value', {get() {throw Error('unavailable')}})")
+                self.assertTrue(dialog()["password_filled"])
+                self.assertTrue(button.evaluate(guarded))
+                self.assertFalse(page.locator(".change-verify-method").evaluate(guarded))
+            finally:
+                browser.close()
 
     def test_download_pdf_survives_crdownload_rename_race_and_transient_permission_error(self) -> None:
         download_dir = self.root / "pdf_race"
