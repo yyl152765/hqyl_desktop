@@ -15,6 +15,10 @@ ROOT = project_root()
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from launcher.runtime_guard import install_stale_namespace_guard
+
+install_stale_namespace_guard()
+
 from backend.app_bridge import AppBridge
 from backend.build_profile import current_profile
 

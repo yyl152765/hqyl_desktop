@@ -1,5 +1,5 @@
 #define MyAppName "寰球云联自动化平台"
-#define MyAppVersion "1.0.18"
+#define MyAppVersion "1.0.19"
 #define MyAppPublisher "HQYL"
 #define MyAppExeName "HQYLAutomation.exe"
 
@@ -12,6 +12,7 @@ DefaultDirName={localappdata}\Programs\HQYLAutomation
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
+CloseApplications=yes
 OutputDir=..\release
 OutputBaseFilename=HQYLAutomationSetup_{#MyAppVersion}
 SetupIconFile=HQYLAutomation.ico
@@ -73,9 +74,121 @@ const
     '您也可以手动下载安装 WebView2 Runtime 后重新运行本安装程序：'#13#10 +
     'https://developer.microsoft.com/microsoft-edge/webview2/';
 
+  StaleInternalDirName = '_internal.stale_upgrade';
+  PreservedBackupSubDir = 'hqyl_preserved_resources';
+
 var
   DownloadPage: TDownloadWizardPage;
   NeedWebView2: Boolean;
+  PreservedBackedUp: array[0..1] of Boolean;
+  ActiveStaleDir: String;
+
+function GetPreservedRelPath(Index: Integer): String;
+begin
+  case Index of
+    0: Result := 'backend\resources\ads_database.json';
+    1: Result := 'backend\resources\erp_sku_database.json';
+  else
+    Result := '';
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  AppDir: String;
+  InternalDir: String;
+  StaleDir: String;
+  BackupRoot: String;
+  RelPath: String;
+  SrcFile: String;
+  DstFile: String;
+  I: Integer;
+begin
+  Result := '';
+  ActiveStaleDir := '';
+  for I := 0 to 1 do
+    PreservedBackedUp[I] := False;
+
+  AppDir := ExpandConstant('{app}');
+  InternalDir := AddBackslash(AppDir) + '_internal';
+  StaleDir := AddBackslash(AppDir) + StaleInternalDirName;
+  BackupRoot := AddBackslash(ExpandConstant('{tmp}')) + PreservedBackupSubDir;
+
+  if DirExists(StaleDir) then
+    DelTree(StaleDir, True, True, True);
+
+  if not DirExists(InternalDir) then
+    Exit;
+
+  for I := 0 to 1 do
+  begin
+    RelPath := GetPreservedRelPath(I);
+    SrcFile := AddBackslash(InternalDir) + RelPath;
+    if FileExists(SrcFile) then
+    begin
+      DstFile := AddBackslash(BackupRoot) + RelPath;
+      if not ForceDirectories(ExtractFileDir(DstFile)) then
+      begin
+        Result := '无法备份现有本地数据库配置（' + ExtractFileName(SrcFile) + '），已取消安装以避免配置丢失。';
+        Exit;
+      end;
+      if not FileCopy(SrcFile, DstFile, False) then
+      begin
+        Result := '无法备份现有本地数据库配置（' + ExtractFileName(SrcFile) + '），已取消安装以避免配置丢失。';
+        Exit;
+      end;
+      PreservedBackedUp[I] := True;
+    end;
+  end;
+
+  if DirExists(StaleDir) then
+    StaleDir := StaleDir + '_' + GetDateTimeString('yyyymmddhhnnss', #0, #0);
+
+  if not RenameFile(InternalDir, StaleDir) then
+  begin
+    Result := '无法清理旧版本运行目录（_internal 正被占用），请先完全退出“寰球云联自动化平台”后再重新运行安装程序。';
+    Exit;
+  end;
+
+  ActiveStaleDir := StaleDir;
+  DelTree(StaleDir, True, True, True);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  AppDir: String;
+  InternalDir: String;
+  BackupRoot: String;
+  RelPath: String;
+  SrcFile: String;
+  DstFile: String;
+  I: Integer;
+begin
+  if CurStep <> ssPostInstall then
+    Exit;
+
+  AppDir := ExpandConstant('{app}');
+  InternalDir := AddBackslash(AppDir) + '_internal';
+  BackupRoot := AddBackslash(ExpandConstant('{tmp}')) + PreservedBackupSubDir;
+
+  for I := 0 to 1 do
+  begin
+    if PreservedBackedUp[I] then
+    begin
+      RelPath := GetPreservedRelPath(I);
+      SrcFile := AddBackslash(BackupRoot) + RelPath;
+      DstFile := AddBackslash(InternalDir) + RelPath;
+      if FileExists(SrcFile) and (not FileExists(DstFile)) then
+      begin
+        ForceDirectories(ExtractFileDir(DstFile));
+        FileCopy(SrcFile, DstFile, False);
+      end;
+    end;
+  end;
+
+  if (ActiveStaleDir <> '') and DirExists(ActiveStaleDir) then
+    DelTree(ActiveStaleDir, True, True, True);
+end;
 
 // ---- registry helpers ---------------------------------------------------
 

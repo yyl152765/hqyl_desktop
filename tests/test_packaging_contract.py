@@ -210,6 +210,20 @@ def send_over_limit_notification(): return OVER_LIMIT_RECIPIENTS.get("x", ["fixt
         with self.assertRaisesRegex(RuntimeError, "locations changed"):
             sanitize_source("main/shopee/ads_recharge_guard.py", b'GUARD_DB_CONFIG = {}')
 
+    def test_installer_cleans_stale_internal_and_preserves_local_database_configs(self):
+        installer = (PROJECT_ROOT / "packaging" / "hqyl_automation.iss").read_text(encoding="utf-8")
+
+        for token in (
+            "CloseApplications=yes",
+            "PrepareToInstall",
+            "CurStepChanged",
+            "RenameFile",
+            "DelTree",
+            r"backend\resources\ads_database.json",
+            r"backend\resources\erp_sku_database.json",
+        ):
+            self.assertIn(token, installer)
+
 
 if __name__ == "__main__":
     unittest.main()

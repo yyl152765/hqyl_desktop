@@ -41,7 +41,7 @@
 
 ## 当前版本
 
-当前源码版本为 **1.0.18**。修复紫鸟多店并发运行时端口归属核验误报“无法核验紫鸟子进程”并误触发全局停批的问题，容错收入报表 Excel 与税票 PDF 下载重命名瞬态 `FileNotFoundError` / `PermissionError`，并增强页面点击离屏重滚、遮挡元素诊断及税票阶段日志。
+当前源码版本为 **1.0.19**。修复从旧版本覆盖更新时残留 `_internal\pytz` 等旧依赖目录导致启动报 `ImportError: Can't determine version for pytz` 的问题：安装器升级前自动备份本机 `ads_database.json` 与 `erp_sku_database.json` 并清理旧 `_internal` 目录，安装后自动还原配置；同时在启动阶段增加残缺命名空间包容错保护。
 
 ## 目录结构
 
