@@ -86,6 +86,17 @@ class TaskManagerTests(unittest.TestCase):
                 self.assertEqual(snapshot["result"], result)
                 self.assertEqual(snapshot["error"], "")
 
+    def test_completed_run_with_unavailable_files_preserves_supplement(self) -> None:
+        manager = TaskManager()
+        result = {"execution_complete": True, "is_complete": False, "status": "complete_with_unavailable",
+                  "can_retry": False, "can_supplement": True}
+        task = manager.start("印尼月度税票", lambda progress: result, tool="shopee_id_monthly_invoice")
+        snapshot = self.wait_finished(manager, task["id"])
+        self.assertEqual(snapshot["status"], "success")
+        self.assertEqual(snapshot["error"], "")
+        self.assertEqual(snapshot["result"], result)
+        self.assertIn("任务完成", snapshot["logs"])
+
     def test_incomplete_result_without_message_has_actionable_failure(self) -> None:
         manager = TaskManager()
         started = manager.start("SKU 对标", lambda progress: {"is_complete": False})

@@ -92,7 +92,8 @@ class TaskManager:
                 task = self._tasks[task_id]
                 task.result = result
                 task.finished_at = _now_text()
-                if isinstance(result, dict) and result.get("is_complete") is False:
+                # A run can finish successfully while some requested files are unavailable.
+                if isinstance(result, dict) and result.get("execution_complete", result.get("is_complete")) is False:
                     task.status = "failed"
                     task.error = str(result.get("completion_message") or "结果不完整，仍有查询失败项")
                     task.logs.append(task.error)

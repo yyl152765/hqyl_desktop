@@ -8,11 +8,12 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
+from backend.core.ziniao_browser import ZiniaoBrowserError
 from backend.services import shopee_id_monthly_invoice as service
 from backend.services.shopee_id_income_report import month_date_bounds, NO_DOWNLOAD_DATA_NOTICE
 from backend.services.shopee_id_invoice_gateway import ShopeeIdInvoiceGateway
 from tests.shopee_id_fixtures import income_file
-from tests.test_shopee_id_monthly_invoice import FakeInvoiceGateway
+from tests.test_shopee_id_monthly_invoice import FakeInvoiceGateway, make_valid_pdf
 
 
 def stores(count):
@@ -26,6 +27,38 @@ def empty_month(month):
         "income_no_data": {"month": month, "date_range": month_date_bounds(month)["date_range_param"],
             "history_checked": True, "reason": "export_no_data", "export_notice": NO_DOWNLOAD_DATA_NOTICE,
             "transaction_row_count": 0, "transaction_empty_text": "No Data"}}}
+
+
+LEGACY_CLOSE_ERROR = "店铺未确认关闭（关闭请求），已暂停后续店铺。请关闭该店窗口后重试"
+
+
+def invoices_without_tax(store, month, folder):
+    files = [income_file(folder / "Income_Report", month)]
+    missing = []
+    for row in (1, 2):
+        files.append({**make_valid_pdf(folder / f"master_{row}.pdf"),
+                      "row_index": row, "invoice_type": "master_invoice"})
+        missing.append({"row_index": row, "invoice_type": "tax_invoice",
+                        "reason": "not_provided", "observed_actions": ["Master Invoice"]})
+    return {"row_count": 2, "files": files, "evidence": {"unavailable_documents": missing}}
+
+
+def session_factory(catalog, export, close, browsers):
+    @contextmanager
+    def factory():
+        browser = Mock(profile="fixture", auth_failed=False, cleanup_failed=False)
+        browser.list_stores.return_value = catalog
+        browser.close_store.side_effect = lambda store_id: close(browser, store_id)
+        browsers.append(browser)
+        gateway = ShopeeIdInvoiceGateway("fixture", browser=browser, client_prepared=True)
+        with patch.object(gateway, "_export", side_effect=export):
+            yield gateway
+    return factory
+
+
+def unconfirmed_close(browser, store_id):
+    browser.cleanup_failed = True
+    raise ZiniaoBrowserError(LEGACY_CLOSE_ERROR)
 
 
 class SchedulingTests(unittest.TestCase):
@@ -188,22 +221,163 @@ class SchedulingTests(unittest.TestCase):
         self.assertTrue(second["is_complete"])
         self.assertEqual(calls, ["2026-02"])
 
-    def test_closure_failure_stops_queue_and_retains_completed_month_files(self):
-        manifest = service.create_batch(self.root, "fixture", "2026-01", stores(3), max_workers=1)
-        class Worker(FakeInvoiceGateway):
-            @contextmanager
-            def store_session(worker, store):
-                yield
-                worker.halted = True
-                worker.halt_reason = "synthetic closure unconfirmed"
-                raise ValueError(worker.halt_reason)
-        gateway = Worker("fixture", {"1": lambda s, m, d: {
-            "row_count": 0, "files": [income_file(d, m)], "evidence": {"empty_text": "No receipt found"}}})
-        result = service.run_batch(manifest, gateway)
-        self.assertEqual(gateway.exported_stores, ["1"])
+    def test_final_unconfirmed_close_preserves_four_stores_with_unavailable_tax(self):
+        catalog = stores(4)
+        manifest = service.create_batch(self.root, "fixture", "2026-01", catalog, max_workers=4)
+        closed_first_three = threading.Barrier(4, timeout=10)
+
+        def close(browser, store_id):
+            closed_first_three.wait()
+            if store_id == "4":
+                unconfirmed_close(browser, store_id)
+
+        factory = session_factory(catalog, invoices_without_tax, close, [])
+        result = service.run_batch(manifest, FakeInvoiceGateway("fixture", {}), gateway_factory=factory)
+        self.assertTrue(result["execution_complete"], result["completion_message"])
         self.assertFalse(result["is_complete"])
-        self.assertEqual(result["failed_count"], 3)
-        self.assertTrue(Path(result["output_files"][0]).is_file())
+        self.assertEqual(result["status"], "complete_with_unavailable")
+        self.assertFalse(result["can_retry"])
+        self.assertTrue(result["can_supplement"])
+        self.assertEqual((result["unavailable_count"], result["failed_count"]), (4, 0))
+        self.assertEqual((result["income_report_count"], result["pdf_count"]), (4, 8))
+        self.assertTrue(all(Path(path).is_file() for path in result["output_files"]))
+        self.assertEqual(service.load_batch(manifest)["cleanup_warnings"], [catalog[3]["store_name"]])
+        self.assertIn(catalog[3]["store_name"], result["completion_message"])
+        self.assertIn("补查税票", result["completion_message"])
+        self.assertNotIn("暂停后续店铺", result["completion_message"])
+
+    def test_healthy_worker_drains_queue_after_peer_has_unconfirmed_close(self):
+        catalog = stores(5)
+        manifest = service.create_batch(self.root, "fixture", "2026-01", catalog, max_workers=2)
+        first_wave = threading.Barrier(2, timeout=10)
+        browsers = []
+
+        def close(browser, store_id):
+            if store_id in {"1", "2"}:
+                first_wave.wait()
+            if store_id == "1":
+                unconfirmed_close(browser, store_id)
+
+        factory = session_factory(catalog, lambda s, m, d: empty_month(m), close, browsers)
+        result = service.run_batch(manifest, FakeInvoiceGateway("fixture", {}), gateway_factory=factory)
+        self.assertTrue(result["execution_complete"], result["completion_message"])
+        self.assertTrue(result["is_complete"])
+        self.assertEqual(result["empty_month_count"], 5)
+        self.assertEqual(len(browsers), 2)
+        for browser in browsers:
+            opened = [c.args[0]["store_id"] for c in browser.open_store.call_args_list]
+            self.assertEqual(opened, ["1"] if browser.cleanup_failed else ["2", "3", "4", "5"])
+
+    def test_unconfirmed_close_in_every_slot_leaves_only_unopened_stores_retryable(self):
+        catalog = stores(5)
+        manifest = service.create_batch(self.root, "fixture", "2026-01", catalog, max_workers=2)
+        browsers = []
+        factory = session_factory(catalog, lambda s, m, d: empty_month(m), unconfirmed_close, browsers)
+        result = service.run_batch(manifest, FakeInvoiceGateway("fixture", {}), gateway_factory=factory)
+        self.assertFalse(result["execution_complete"])
+        self.assertEqual(result["empty_month_count"], 2)
+        self.assertTrue(all(b.open_store.call_count == 1 for b in browsers))
+        self.assertTrue(result["can_retry"])
+        retried = FakeInvoiceGateway("fixture", {i: lambda s, m, d: empty_month(m) for i in ("3", "4", "5")})
+        result = service.run_batch(manifest, retried)
+        self.assertEqual(retried.exported_stores, ["3", "4", "5"])
+        self.assertTrue(result["execution_complete"])
+
+    def test_close_auth_error_stops_all_slots(self):
+        catalog = stores(5)
+        manifest = service.create_batch(self.root, "fixture", "2026-01", catalog, max_workers=2)
+        browsers = []
+
+        def close(browser, store_id):
+            browser.cleanup_failed = browser.auth_failed = True
+            raise ZiniaoBrowserError("紫鸟认证失效", auth=True)
+
+        factory = session_factory(catalog, lambda s, m, d: empty_month(m), close, browsers)
+        result = service.run_batch(manifest, FakeInvoiceGateway("fixture", {}), gateway_factory=factory)
+        self.assertFalse(result["execution_complete"])
+        self.assertTrue(result["can_retry"])
+        self.assertLessEqual(sum(b.open_store.call_count for b in browsers), 2)
+        self.assertFalse(service.load_batch(manifest).get("cleanup_warnings"))
+
+    def test_unconfirmed_close_keeps_actual_download_failure_retryable(self):
+        catalog = stores(1)
+        manifest = service.create_batch(self.root, "fixture", "2026-01", catalog)
+        export = Mock(side_effect=ValueError("收入报表下载失败"))
+        factory = session_factory(catalog, export, unconfirmed_close, [])
+        result = service.run_batch(manifest, FakeInvoiceGateway("fixture", {}), gateway_factory=factory)
+        self.assertFalse(result["execution_complete"])
+        self.assertTrue(result["can_retry"])
+        self.assertEqual(result["stores"][0]["error"], "收入报表下载失败")
+        self.assertEqual(result["failed_count"], 1)
+
+    def test_retry_recovers_only_verified_legacy_close_results(self):
+        catalog = stores(3)
+        manifest = service.create_batch(self.root, "fixture", "2026-01", catalog)
+        gateway = FakeInvoiceGateway("fixture", {s["store_id"]: invoices_without_tax for s in catalog})
+        result = service.run_batch(manifest, gateway)
+        record = service.load_batch(manifest)
+        record.update(status="incomplete", error=LEGACY_CLOSE_ERROR)
+        for store in record["stores"]:
+            store.update(status="failed", error=LEGACY_CLOSE_ERROR)
+        # One close-only record lost a file; another failed for an unrelated reason.
+        Path(result["stores"][1]["files"][0]["path"]).write_bytes(b"corrupt")
+        record["stores"][2]["error"] = "获取收入报表失败"
+        service.write_json(manifest, record)
+        gateway.exported_stores.clear()
+        recovered = service.run_batch(manifest, gateway)
+        self.assertEqual(gateway.exported_stores, ["2", "3"])
+        self.assertEqual(recovered["stores"][0]["files"], result["stores"][0]["files"])
+        self.assertEqual([s["attempts"] for s in recovered["stores"]], [1, 2, 2])
+        self.assertTrue(recovered["execution_complete"])
+        self.assertEqual(recovered["unavailable_count"], 3)
+
+    def test_legacy_close_requires_own_attempt_files_and_last_saved_log(self):
+        catalog = stores(7)
+        # Two stable IDs share a display name. Their unindexed finish lines are ambiguous.
+        catalog[6]["store_name"] = catalog[5]["store_name"]
+        manifest = service.create_batch(self.root, "fixture", "2026-01", catalog)
+        gateway = FakeInvoiceGateway("fixture", {s["store_id"]: invoices_without_tax for s in catalog})
+        service.run_batch(manifest, gateway)
+        record = service.load_batch(manifest)
+        for store in record["stores"]:
+            store.update(status="failed", error=LEGACY_CLOSE_ERROR)
+        # Other stores' files and leftovers from another attempt can hash correctly.
+        record["stores"][1]["files"][0] = record["stores"][0]["files"][0].copy()
+        file_entry = record["stores"][2]["files"][0]
+        original = manifest.parent / file_entry["path"]
+        previous = Path(str(original).replace("attempt_1", "attempt_9"))
+        previous.parent.mkdir(parents=True)
+        previous.write_bytes(original.read_bytes())
+        file_entry["path"] = str(previous.relative_to(manifest.parent))
+        # The old code could replace a real download failure with the close error.
+        log_path = manifest.parent / "logs" / "run.log"
+        lines = log_path.read_text("utf-8").splitlines()
+        lines = [line for line in lines if f"{catalog[4]['store_name']} [2026-01]：已保存" not in line]
+        lines.append(f"2026-11-30T10:15:00 {catalog[3]['store_name']} [2026-01]：失败 — 下载中断")
+        log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        service.write_json(manifest, record)
+
+        gateway.exported_stores.clear()
+        result = service.run_batch(manifest, gateway)
+        self.assertTrue(result["execution_complete"])
+        self.assertEqual(gateway.exported_stores, ["2", "3", "4", "5", "6", "7"])
+
+    def test_legacy_close_recovers_empty_month_only_with_latest_attempt_receipt(self):
+        catalog = stores(2)
+        manifest = service.create_batch(self.root, "fixture", "2026-01", catalog)
+        gateway = FakeInvoiceGateway("fixture", {s["store_id"]: lambda s, m, d: empty_month(m) for s in catalog})
+        service.run_batch(manifest, gateway)
+        record = service.load_batch(manifest)
+        for store in record["stores"]:
+            store.update(status="failed", error=LEGACY_CLOSE_ERROR)
+        # Attempt 2 started in the manifest but never reached its end in the log.
+        record["stores"][1]["attempts"] = 2
+        (manifest.parent / "invoices" / f"002_{catalog[1]['store_name']}" / "2026-01" / "attempt_2").mkdir()
+        service.write_json(manifest, record)
+        gateway.exported_stores.clear()
+        result = service.run_batch(manifest, gateway)
+        self.assertTrue(result["is_complete"])
+        self.assertEqual(gateway.exported_stores, ["2"])
 
     def test_manifest_rejects_duplicate_month_and_conflicting_identity(self):
         manifest = service.create_batch(self.root, "fixture", "2026-01", stores(1), months=["2026-01", "2026-02"])

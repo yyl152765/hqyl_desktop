@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import date, datetime, timedelta
@@ -20,6 +21,7 @@ from backend.atomic_json import write_json
 from backend.services.shopee_id_invoice_gateway import (
     InvoiceExportError,
     REQUIRED_ACTIONS,
+    StoreCloseUnconfirmed,
     safe_slug,
     validate_pdf,
     parse_month_label,
@@ -585,16 +587,18 @@ def public_result(path: str | Path, record: dict[str, Any] | None = None) -> dic
     tax_count = sum(int(store.get("tax_invoice_count") or 0) for store in stores)
     income_count = sum(int(store.get("income_report_count") or 0) for store in stores)
     file_count = sum(int(store.get("file_count") or 0) for store in stores)
-    complete = (record.get("status") == "complete" and success_count + empty_month_count == len(stores))
-    if complete:
+    complete = record.get("status") == "complete" and success_count + empty_month_count == len(stores)
+    available_saved = (record.get("status") == "complete_with_unavailable"
+                       and unavailable_count > 0 and completed_count == len(stores))
+    if complete or available_saved:
         try:
             for store in stores:
                 _validate_completeness(store.get("files") or [], int(store.get("row_count") or 0),
                                        store.get("evidence") or {}, store.get("month", record["month"]))
-                if store["status"] == "empty_month" and store.get("files"):
-                    raise ValueError("无账单店铺存在文件")
+                if store["status"] != _saved_status(store.get("files") or [], store.get("evidence") or {}):
+                    raise ValueError("店铺状态与已保存文件及税票证据不一致")
         except (ValueError, TypeError, KeyError):
-            complete = False
+            complete = available_saved = False
 
     if complete:
         message = f"全部 {completed_count} 个店铺月份已处理：收入 Excel {income_count} 份，账单和税票 PDF {master_count + tax_count} 份"
@@ -602,6 +606,9 @@ def public_result(path: str | Path, record: dict[str, Any] | None = None) -> dic
             message += f"（{empty_month_count} 家当月无账单，已跳过）"
         if no_data_count:
             message += f"（其中 {no_data_count} 家当月无税票，收入 Excel 已保存）"
+    elif available_saved:
+        message = (f"全部 {completed_count} 个店铺月份已处理：收入 Excel {income_count} 份，"
+                   f"账单和税票 PDF {master_count + tax_count} 份；其中 {unavailable_count} 个店铺月份可稍后补查税票")
     elif record.get("status") in {"pending", "running"}:
         message = f"正在下载：已处理 {completed_count}/{len(stores)} 个店铺月份"
     else:
@@ -609,6 +616,9 @@ def public_result(path: str | Path, record: dict[str, Any] | None = None) -> dic
             record.get("error")
             or f"已处理 {completed_count}/{len(stores)} 个店铺月份（完整 {success_count}，当月无账单 {empty_month_count}，平台未提供税票 {unavailable_count}，失败 {failed_count}）；失败重试与补查税票可分别执行"
         )
+
+    if record.get("cleanup_warnings"):
+        message += "。窗口关闭待确认：" + "、".join(record["cleanup_warnings"])
 
     return {
         "run_id": record["run_id"],
@@ -638,6 +648,7 @@ def public_result(path: str | Path, record: dict[str, Any] | None = None) -> dic
         "income_report_count": income_count,
         "pdf_count": master_count + tax_count,
         "is_complete": complete,
+        "execution_complete": complete or available_saved,
         "completion_message": message,
         "can_retry": any(s["status"] in RETRYABLE for s in stores) and record.get("status") != "running",
         "can_supplement": unavailable_count > 0 and record.get("status") != "running",
@@ -761,13 +772,80 @@ def _file_counts(files: list[dict[str, Any]]) -> dict[str, int]:
     }
 
 
+def _saved_status(files: list[dict], evidence: dict) -> str:
+    if not files:
+        return "empty_month"
+    return "unavailable" if evidence.get("unavailable_documents") else "success"
+
+
+def _legacy_saved_indexes(batch_root: Path, stores: list[dict]) -> set[int]:
+    """Identify last-attempt receipts that legacy session cleanup may have overwritten."""
+    labels = [f"{s['store_name']} [{s['month']}]" for s in stores]
+    frequencies = Counter(labels)
+    candidates = {
+        label: index for index, (label, store) in enumerate(zip(labels, stores), 1)
+        if frequencies[label] == 1 and store["status"] == "failed"
+        and str(store.get("error") or "").startswith("店铺未确认关闭（")
+        and store.get("row_count") is not None
+        and type(store.get("attempts")) is int and store["attempts"] > 0
+    }
+    if not candidates:
+        return set()
+    starts = Counter()
+    last_event = {}
+    event_pattern = re.compile(r"\S+ (?:\[(\d+)/(\d+)\] )?(.+ \[\d{4}-\d{2}\])：(.*)")
+    try:
+        with (batch_root / "logs" / "run.log").open(encoding="utf-8") as stream:
+            for line in stream:
+                event = event_pattern.fullmatch(line.rstrip("\r\n"))
+                if not event:
+                    continue
+                ordinal, total, label, message = event.groups()
+                if label not in candidates:
+                    continue
+                if (ordinal == str(candidates[label]) and total == str(len(stores))
+                        and message == "开始下载收入账单与税票"):
+                    starts[label] += 1
+                last_event[label] = message
+    except (OSError, UnicodeError):
+        return set()
+
+    saved = set()
+    for label, index in candidates.items():
+        store = stores[index - 1]
+        if starts[label] != store["attempts"]:
+            continue
+        attempt_dir = (batch_root / "invoices" / f"{index:03d}_{safe_slug(store['store_name'], 24)}"
+                       / store["month"] / f"attempt_{store['attempts']}")
+        files = store.get("files") or []
+        if not attempt_dir.is_dir() or any(
+            not (batch_root / entry["path"]).resolve().is_relative_to(attempt_dir) for entry in files
+        ):
+            continue
+        evidence = store.get("evidence")
+        if not isinstance(evidence, dict):
+            continue
+        counts = Counter(str(entry.get("invoice_type")) for entry in files)
+        pdf_count = counts["master_invoice"] + counts["tax_invoice"]
+        expected = (f"已保存收入 Excel {counts[INCOME_REPORT_TYPE]} 份、PDF {pdf_count} 份"
+                    if files else "当月无账单，已跳过")
+        missing = evidence.get("unavailable_documents") or []
+        if isinstance(missing, list) and missing:
+            expected += f"；平台未提供 {len(missing)} 份 Tax Invoice，已保存可用文件；可稍后补查税票"
+        if last_event.get(label) == expected:
+            saved.add(index)
+    return saved
+
+
 def run_batch(
     path: str | Path,
-    gateway: Any,
+    gateway: Any = None,
     progress: Callable[[str], None] | None = None,
     *,
     retry_mode: str = "failed",
+    profile: str | None = None,
     gateway_factory: Callable | None = None,
+    prepare_workers: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Schedule whole stores; months within a store always share one worker.
 
@@ -777,9 +855,11 @@ def run_batch(
     """
     if retry_mode not in {"failed", "supplement"}:
         raise ValueError("重试范围无效")
+    if gateway is None and not (profile and gateway_factory):
+        raise ValueError("缺少本次所选紫鸟账号或浏览器会话")
     manifest_path = Path(path).resolve()
     with batch_lock(manifest_path):
-        record = load_batch(manifest_path, gateway.profile)
+        record = load_batch(manifest_path, gateway.profile if gateway is not None else profile)
         backup_names = {LEGACY_SCHEMA: "manifest.tax_only_v1.json", PREVIOUS_SCHEMA: "manifest.v2.json",
                         V3_SCHEMA: "manifest.v3.json", V4_SCHEMA: "manifest.v4.json"}
         if record.get("migrated_from") in backup_names:
@@ -817,20 +897,28 @@ def run_batch(
                 record["error"] = stop_reason
 
         with state_lock:
-            for store in record["stores"]:
-                if retry_mode == "failed" and store["status"] in {"success", "empty_month"}:
+            legacy_saved = _legacy_saved_indexes(manifest_path.parent, record["stores"]) if retry_mode == "failed" else set()
+            for index, store in enumerate(record["stores"], 1):
+                legacy_close_failure = index in legacy_saved
+                if retry_mode == "failed" and (store["status"] in {"success", "empty_month"} or legacy_close_failure):
                     try:
                         _verify_saved_store_files(manifest_path.parent, store, store["month"])
                     except Exception as exc:
                         store.update(status="failed", error=f"历史文件无法复用：{exc}")
                     else:
-                        store.update(**_file_counts(store.get("files") or []))
+                        files = store.get("files") or []
+                        store.update(**_file_counts(files))
+                        if legacy_close_failure:
+                            missing = len(store["evidence"].get("unavailable_documents") or [])
+                            store.update(status=_saved_status(files, store["evidence"]),
+                                         error=f"平台未提供 {missing} 份 Tax Invoice，可稍后补查税票" if missing else "")
+                            log(f"{store['store_name']} [{store['month']}]：已复核上次关窗前保存的结果，无需重新下载")
                 elif retry_mode == "failed" and store["status"] == "no_data":
                     store.update(status="failed", error="尚未确认整月收入 Excel，请重试补下载")
             selected = [(index, store) for index, store in enumerate(record["stores"], 1)
                         if (store["status"] == "unavailable" if retry_mode == "supplement"
                             else store["status"] in RETRYABLE)]
-            record.update(status="running", error="")
+            record.update(status="running", error="", cleanup_warnings=[])
             save()
 
         grouped: dict[str, list[tuple[int, dict]]] = {}
@@ -869,7 +957,7 @@ def run_batch(
                 _validate_completeness(files, row_count, evidence, month)
                 missing = len(evidence.get("unavailable_documents") or [])
                 update = dict(
-                    status=("empty_month" if not files else "unavailable" if missing else "success"),
+                    status=_saved_status(files, evidence),
                     row_count=row_count, **_file_counts(files), files=files,
                     rows=[{key: int(row.get(key) or 0) if key == "row_index" else str(row.get(key) or "")
                            for key in ("row_index", "description", "amount", "date")}
@@ -877,7 +965,7 @@ def run_batch(
                     evidence=evidence,
                     error=f"平台未提供 {missing} 份 Tax Invoice，已保存可用文件；可稍后补查税票" if missing else "",
                 )
-                log(f"{prefix}：" + ("当月无账单，已跳过" if not files else
+                outcome = (f"{prefix}：" + ("当月无账单，已跳过" if not files else
                     f"已保存收入 Excel {update['income_report_count']} 份、PDF {update['master_invoice_count'] + update['tax_invoice_count']} 份")
                     + (f"；{update['error']}" if missing else ""))
             except Exception as exc:
@@ -904,10 +992,11 @@ def run_batch(
                     except Exception:
                         continue
                 update = dict(status="failed", **_file_counts(partial), files=partial, error=str(exc))
-                log(f"{prefix}：失败 — {exc}")
+                outcome = f"{prefix}：失败 — {exc}"
             with state_lock:
                 store.update(update)
                 save()
+            log(outcome)
             if getattr(local_gateway, "auth_failed", False) or getattr(local_gateway, "halted", False) is True:
                 halt(getattr(local_gateway, "halt_reason", "紫鸟会话已停止，请恢复后重试"))
 
@@ -927,6 +1016,7 @@ def run_batch(
                             return
                         active_store = active_group[0][1]
                         session = getattr(local_gateway, "store_session", None)
+                        processed = set()
                         try:
                             with session(active_store) if callable(session) else nullcontext():
                                 for index, store in active_group:
@@ -934,14 +1024,20 @@ def run_batch(
                                         break
                                     active_store = store
                                     execute_month(local_gateway, index, store)
+                                    processed.add(index)
+                        except StoreCloseUnconfirmed as exc:
+                            with state_lock:
+                                record["cleanup_warnings"].append(active_store["store_name"])
+                                save()
+                            log(f"{active_store['store_name']}：{exc}")
+                            # Do not replace this worker: its window may still count towards max_workers.
+                            return
                         except Exception as exc:
-                            # Includes open/close errors; previously downloaded files stay recorded.
                             if stop_event.is_set():
                                 halt(str(exc))
                             with state_lock:
-                                active_store.update(status="failed", error=str(exc))
-                                for _, store in active_group:
-                                    if store is not active_store and store["status"] not in TERMINAL:
+                                for index, store in active_group:
+                                    if index not in processed:
                                         store.update(status="failed", error=str(exc))
                                 save()
                             log(f"{active_store['store_name']}：店铺会话失败 — {exc}")
@@ -953,6 +1049,8 @@ def run_batch(
                 log(stop_reason)
 
         if worker_count:
+            if prepare_workers is not None:
+                prepare_workers()
             with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="shopee-id") as pool:
                 futures = [pool.submit(worker) for _ in range(worker_count)]
                 for future in futures:
@@ -962,13 +1060,20 @@ def run_batch(
                         # Join every worker before the final manifest is written.
                         halt(f"任务状态记录失败：{exc}")
         with state_lock:
+            if not queue.empty() and not stop_event.is_set():
+                halt("剩余店铺尚未处理，所有并发窗口均待确认关闭，请关闭残留窗口后继续本批次")
             if stop_event.is_set():
                 for _, store in selected:
                     if store["status"] not in TERMINAL and store["status"] != "failed":
                         store.update(status="failed", error=stop_reason)
             complete = all(store["status"] in TERMINAL for store in record["stores"])
-            record["status"] = (("complete_with_unavailable" if any(s["status"] == "unavailable" for s in record["stores"])
-                                 else "complete") if complete and not stop_event.is_set() else "incomplete")
+            if stop_event.is_set() and queue.qsize() == len(grouped):
+                record["status"] = "failed"  # Workers could not start the first store.
+            elif stop_event.is_set() or not complete:
+                record["status"] = "incomplete"
+            else:
+                record["status"] = ("complete_with_unavailable" if any(s["status"] == "unavailable" for s in record["stores"])
+                                    else "complete")
             save()
             result = public_result(manifest_path, record)
         log(result["completion_message"])

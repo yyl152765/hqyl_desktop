@@ -364,7 +364,7 @@ class ZiniaoBrowser:
                 # credentials or exception messages from either failure.
                 raise ZiniaoBrowserError(
                     f'打开店铺失败：{phase}阶段（{type(opening_error).__name__}）{driver_detail}；'
-                    '随后店铺未确认关闭，已暂停后续店铺。请关闭该店窗口后重试',
+                    '随后店铺未确认关闭，此会话已暂停开店。请检查该店窗口',
                     auth=bool(getattr(opening_error, 'auth', False)
                               or getattr(cleanup_error, 'auth', False) or self.auth_failed),
                 ) from None
@@ -477,18 +477,23 @@ class ZiniaoBrowser:
             handle, port = opened
             try:
                 result = self.browser.close_store(handle)
-            except ZiniaoTransportError:
-                # stopBrowser can complete after its eight-second HTTP timeout.
-                # Never repeat the request or assume it succeeded: confirm the
-                # exact debug port recorded for this owned store has closed.
+            except Exception as error:
+                if getattr(error, 'auth', False):
+                    self.auth_failed = True
+                # The SDK may fail to return a usable response even if the
+                # store has closed. Do not dispatch a second stop request.
                 result = None
-            if self.auth_failed or (result is not None and
-                    (not isinstance(result, dict) or str(result.get('statusCode')) != '0')):
+            status = str(result.get('statusCode')) if isinstance(result, dict) else ''
+            if status == '-10003':
+                self.auth_failed = True
+            if self.auth_failed:
                 raise ValueError()
             if not 1 <= port <= 65535:
                 phase = '店铺端口无效'
                 raise ValueError()
-            phase = '等待店铺窗口退出'
+            # A nonzero response can arrive after the window has already
+            # exited. Only this store's recorded port can confirm closure.
+            phase = '等待店铺窗口退出' if status == '0' else '等待店铺窗口退出，关闭请求未确认'
             deadline = time.monotonic() + 15
             while self._port_open(port):
                 if time.monotonic() >= deadline:
@@ -498,7 +503,7 @@ class ZiniaoBrowser:
         except Exception as error:
             self.cleanup_failed = True
             raise ZiniaoBrowserError(
-                f'店铺未确认关闭（{phase}），已暂停后续店铺。请关闭该店窗口后重试',
+                f'店铺未确认关闭（{phase}），此会话已暂停开店。请检查该店窗口',
                 auth=self.auth_failed or bool(getattr(error, 'auth', False)),
             ) from None
         finally:

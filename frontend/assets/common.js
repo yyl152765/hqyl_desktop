@@ -525,8 +525,7 @@ const HQYL = (() => {
     } else if (task.status === "failed") {
       if (task.result && state.page && typeof state.page.applyResult === "function") state.page.applyResult(task.result);
       const incomplete = task.result && task.result.is_complete === false;
-      const unavailable = task.tool === "shopee_id_monthly_invoice" && task.result?.status === "complete_with_unavailable";
-      setBadge(unavailable ? "pending" : "failed", unavailable ? "待补税票" : incomplete ? "结果不完整" : "失败");
+      setBadge("failed", incomplete ? "结果不完整" : "失败");
       if ($("statusText")) $("statusText").textContent = incomplete ? (task.result.completion_message || "结果不完整，请处理失败项后继续补查") : "任务失败";
       if (task.error && box && !box.textContent.includes(task.error)) appendLog(task.error);
     }
@@ -539,9 +538,13 @@ const HQYL = (() => {
     if (task.status === "running" || task.status === "pending") {
       summary.textContent = `${task.name || "后台任务"}运行中`;
     } else if (task.status === "success") {
-      summary.textContent = task.result && task.result.success === false
-        ? `${task.name || "最近任务"}完成但存在失败项`
-        : `${task.name || "最近任务"}已完成`;
+      if (task.tool === "shopee_id_monthly_invoice" && task.result?.status === "complete_with_unavailable") {
+        summary.textContent = `${task.name || "最近任务"}已完成，可补查税票`;
+      } else {
+        summary.textContent = task.result && task.result.success === false
+          ? `${task.name || "最近任务"}完成但存在失败项`
+          : `${task.name || "最近任务"}已完成`;
+      }
     } else if (task.status === "failed") {
       summary.textContent = `${task.name || "最近任务"}${task.result && task.result.is_complete === false ? "结果不完整" : "执行失败"}`;
     }
@@ -851,7 +854,7 @@ const HQYL = (() => {
       return { ...defaults, ...saved };
     };
     return {
-      async get_app_info() { return { ok: true, app: { name: "寰球云联自动化平台", version: "1.0.16" }, date_range: { start_date: "2026-06-01", end_date: "2026-06-23" }, settings: { output_dir: "C:\\Users\\Demo\\Desktop", vietnam_last_manifest_path: previewVietnamManifest ? previewManifestPath : "", rows_per_page: 500, update_manifest_url: "", captcha_username: "preview-user", captcha_password_configured: true, dingtalk: { app_key_configured: true, app_key_masked: "din****key", app_secret_configured: true, user_count: 1, operator_names: ["王小妹"] }, sales_group_ids: ["preview-group"], income_expense_category_ids: [], income_expense_warehouse_keys: [] }, account_state: accountState(), group_sales_report: { groups: [{ id: "preview-group", name: "示例小组" }] }, warehouse_sales_export: { month_range: { start_month: "2026-06", end_month: "2026-11" }, categories: [], warehouses: [], output_dir: previewScopedDirs("warehouse_sales_export").output_dir }, mabang_income_expense_report: { date_range: { start_date: "2026-07-01", end_date: "2026-07-31" }, categories: [{ id: "1038955", name: "lazada菲律宾", mabang_name: "lazada菲律宾" }], warehouses: [{ key: "1091307", name: "实速通", warehouse_ids: ["1091307"], mabang_names: ["莫斯科五号仓-实速通"], note: "" }, { key: "1100204", name: "印尼雅仓海外仓", warehouse_ids: ["1100204"], mabang_names: ["ID8803-雅仓海外仓"], note: "" }, { key: "1100500", name: "菲律宾雅仓海外仓", warehouse_ids: ["1100500"], mabang_names: ["PH8807-雅仓海外仓"], note: "" }, { key: "1096191", name: "马来雅仓海外仓", warehouse_ids: ["1096191"], mabang_names: ["MY8805-雅仓海外仓"], note: "" }] } }; },
+      async get_app_info() { return { ok: true, app: { name: "寰球云联自动化平台", version: "1.0.17" }, date_range: { start_date: "2026-06-01", end_date: "2026-06-23" }, settings: { output_dir: "C:\\Users\\Demo\\Desktop", vietnam_last_manifest_path: previewVietnamManifest ? previewManifestPath : "", rows_per_page: 500, update_manifest_url: "", captcha_username: "preview-user", captcha_password_configured: true, dingtalk: { app_key_configured: true, app_key_masked: "din****key", app_secret_configured: true, user_count: 1, operator_names: ["王小妹"] }, sales_group_ids: ["preview-group"], income_expense_category_ids: [], income_expense_warehouse_keys: [] }, account_state: accountState(), group_sales_report: { groups: [{ id: "preview-group", name: "示例小组" }] }, warehouse_sales_export: { month_range: { start_month: "2026-06", end_month: "2026-11" }, categories: [], warehouses: [], output_dir: previewScopedDirs("warehouse_sales_export").output_dir }, mabang_income_expense_report: { date_range: { start_date: "2026-07-01", end_date: "2026-07-31" }, categories: [{ id: "1038955", name: "lazada菲律宾", mabang_name: "lazada菲律宾" }], warehouses: [{ key: "1091307", name: "实速通", warehouse_ids: ["1091307"], mabang_names: ["莫斯科五号仓-实速通"], note: "" }, { key: "1100204", name: "印尼雅仓海外仓", warehouse_ids: ["1100204"], mabang_names: ["ID8803-雅仓海外仓"], note: "" }, { key: "1100500", name: "菲律宾雅仓海外仓", warehouse_ids: ["1100500"], mabang_names: ["PH8807-雅仓海外仓"], note: "" }, { key: "1096191", name: "马来雅仓海外仓", warehouse_ids: ["1096191"], mabang_names: ["MY8805-雅仓海外仓"], note: "" }] } }; },
       async get_latest_task_status(tool) { return tasks[tool] || { ok: false, empty: true }; },
       async get_task_status(id) { return Object.values(tasks).find((task) => task.id === id) || { ok: false, error: "任务不存在" }; },
       async get_lazada_campaign_download_info() {

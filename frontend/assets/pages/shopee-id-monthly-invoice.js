@@ -173,7 +173,8 @@
     $("noDataCount").textContent = `无账单 ${result.empty_month_count || 0} · 待补税票 ${result.unavailable_count || 0} · 失败 ${result.failed_count || 0}`;
     $("recordCount").textContent = Number(result.file_count || 0).toLocaleString();
     $("invoiceBreakdown").textContent = `收入 Excel ${result.income_report_count || 0} · Master ${result.master_invoice_count || 0} · Tax ${result.tax_invoice_count || 0}`;
-    $("outputFile").textContent = result.is_complete ? "下载已完成" : (result.file_count ? "部分已保存" : "未完成");
+    const onlyUnavailable = result.status === "complete_with_unavailable" && result.execution_complete !== false;
+    $("outputFile").textContent = onlyUnavailable ? "可用文件已保存" : result.is_complete ? "下载已完成" : (result.file_count ? "部分已保存" : "未完成");
     $("batchLabel").textContent = result.run_id || "尚无批次";
     $("resultMessage").textContent =
       result.status === "running"
@@ -183,9 +184,8 @@
           : (result.completion_message || "批次已结束");
 
     if (!running && result.status !== "running") {
-      const onlyUnavailable = result.status === "complete_with_unavailable";
-      $("taskBadge").className = `status-pill ${result.is_complete ? "success" : onlyUnavailable ? "pending" : "failed"}`;
-      $("taskBadge").textContent = result.is_complete ? "已完成" : onlyUnavailable ? "待补税票" : "结果不完整";
+      $("taskBadge").className = `status-pill ${result.is_complete || onlyUnavailable ? "success" : "failed"}`;
+      $("taskBadge").textContent = onlyUnavailable ? "已完成，可补查税票" : result.is_complete ? "已完成" : "结果不完整";
       $("statusText").textContent = result.is_complete ? "文件已校验，无账单店铺已跳过" : onlyUnavailable ? "可用文件已保存，可稍后补查税票" : "可处理失败项后重试";
     }
 

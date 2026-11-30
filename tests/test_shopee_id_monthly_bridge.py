@@ -139,6 +139,25 @@ class ShopeeIdMonthlyBridgeTests(TestCase):
         self.browser.list_stores.assert_not_called()
         self.assertEqual(len(load_batch(context["manifest_path"])["stores"]), 212)
 
+    def test_retry_recovers_saved_invoices_without_starting_ziniao(self):
+        from tests.test_shopee_id_batch_scheduling import LEGACY_CLOSE_ERROR, invoices_without_tax
+        from tests.test_shopee_id_monthly_invoice import FakeInvoiceGateway
+
+        service = app_bridge.shopee_id_monthly_invoice
+        store = self.browser.list_stores.return_value[0]
+        path = service.create_batch(self.root, self.profile, "2026-01", [store])
+        service.run_batch(path, FakeInvoiceGateway(self.profile, {store["store_id"]: invoices_without_tax}))
+        record = load_batch(path)
+        record.update(status="incomplete", error=LEGACY_CLOSE_ERROR)
+        record["stores"][0].update(status="failed", error=LEGACY_CLOSE_ERROR)
+        service.write_json(path, record)
+
+        self.assertTrue(self.bridge.retry_shopee_id_monthly_invoice({"manifest_path": str(path)})["ok"])
+        result = self.bridge.tasks.start.call_args.args[1](lambda _: None)
+        self.assertTrue(result["execution_complete"], result["completion_message"])
+        self.assertEqual(result["unavailable_count"], 1)
+        self.factory.assert_not_called()
+
     def test_all_mode_empty_account_stops_before_batch_or_store_export(self):
         self.browser.list_stores.return_value = []
         payload = {"account_id": self.account.id, "store_scope": "all_indonesia", "month": "2026-10"}
@@ -467,6 +486,16 @@ vm.runInThisContext(fs.readFileSync(process.argv[1], 'utf8'));
   await new Promise(r => setTimeout(r, 0));
   assert.equal(sentRetry.retry_mode, 'supplement');
   assert.equal(sentRetry.manifest_path, 'D:/m/manifest.json');
+  page.applyResult({
+    manifest_path: 'D:/m/manifest.json', profile: 'p1', status: 'complete_with_unavailable',
+    is_complete: false, execution_complete: true, can_supplement: true, can_retry: false,
+    store_count: 4, completed_count: 4, unavailable_count: 4, file_count: 12
+  });
+  assert.equal(e('taskBadge').className, 'status-pill success');
+  assert.equal(e('taskBadge').textContent, '已完成，可补查税票');
+  assert.equal(e('outputFile').textContent, '可用文件已保存');
+  assert.equal(e('retryBtn').disabled, true);
+  assert.equal(e('supplementBtn').disabled, false);
   e('invoiceMonth').value = '2026-01';
   e('invoiceEndMonth').value = '2026-06';
   e('invoiceEndMonth').listeners.input();

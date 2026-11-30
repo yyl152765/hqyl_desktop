@@ -116,6 +116,10 @@ _EXACT_OPTION_MONTH_RE = re.compile(
 _EXACT_ISO_MONTH_RE = re.compile(r"^\s*(?P<year>20\d{2})[-/](?P<month>0[1-9]|1[0-2])\s*$")
 
 
+class StoreCloseUnconfirmed(RuntimeError):
+    """Keep this worker's window slot reserved after a store session ends."""
+
+
 class InvoiceExportError(ValueError):
     """Export error preserving any validated PDFs already downloaded for the store."""
 
@@ -513,6 +517,8 @@ class ShopeeIdInvoiceGateway:
 
     @property
     def halt_reason(self) -> str:
+        if self.auth_failed:
+            return "紫鸟认证已失效，请恢复后重试"
         if getattr(self.browser, "cleanup_failed", False) is True:
             return "上一店铺未确认关闭，已暂停后续店铺，请关闭窗口后重试"
         return "紫鸟认证已失效，请恢复后重试"
@@ -897,28 +903,29 @@ class ShopeeIdInvoiceGateway:
         store_id = self._validate_store(store)
         if self._session_store_id is not None:
             raise ValueError("店铺会话不能嵌套")
+        # open_store owns cleanup when startup itself fails.
+        with self.launch_lock if self.launch_lock is not None else nullcontext():
+            if self.stop_event is not None and self.stop_event.is_set():
+                raise ValueError("批次已暂停，未打开后续店铺")
+            try:
+                self.browser.open_store(store, url=MY_REPORTS_INCOME_URL)
+            except Exception:
+                if self.halted and self.stop_event is not None:
+                    self.stop_event.set()
+                raise
+        self._session_store_id = store_id
         try:
-            # Only startup is serialized; independent stores download in parallel.
-            with self.launch_lock if self.launch_lock is not None else nullcontext():
-                if self.stop_event is not None and self.stop_event.is_set():
-                    raise ValueError("批次已暂停，未打开后续店铺")
-                try:
-                    self.browser.open_store(store, url=MY_REPORTS_INCOME_URL)
-                except Exception:
-                    if self.halted and self.stop_event is not None:
-                        self.stop_event.set()
-                    raise
-            self._session_store_id = store_id
             yield
         finally:
             self._session_store_id = None
             try:
-                if getattr(self.browser, "cleanup_failed", False) is not True:
-                    self.browser.close_store(store_id)
-            except Exception:
-                if self.stop_event is not None:
-                    self.stop_event.set()
-                raise
+                self.browser.close_store(store_id)
+            except Exception as exc:
+                if self.auth_failed or getattr(exc, "auth", False):
+                    if self.stop_event is not None:
+                        self.stop_event.set()
+                    raise ZiniaoBrowserError("关窗时紫鸟认证已失效，请恢复后重试", auth=True) from exc
+                raise StoreCloseUnconfirmed("紫鸟未确认该店窗口已关闭，已保留此窗口名额") from exc
 
     def _export(self, store: dict[str, Any], month: str, store_dir: Path) -> dict[str, Any]:
         store_id = self._validate_store(store)

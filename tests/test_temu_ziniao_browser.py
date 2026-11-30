@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import unittest
 from unittest.mock import Mock, patch
@@ -422,19 +423,26 @@ class NativeAccountBrowserTests(unittest.TestCase):
         client,runtime,driver,store = self.opened()
         client.open_store(store)
         runtime.close_store.return_value={'statusCode':1}
-        with self.assertRaisesRegex(ZiniaoBrowserError,'暂停'):
+        with self.port_stays_open(client), self.assertRaisesRegex(ZiniaoBrowserError,'暂停'):
             client.close_store('123')
         self.assertTrue(client.cleanup_failed)
         with self.assertRaisesRegex(ZiniaoBrowserError,'停止'):
             client.open_store(store)
         self.assertEqual(runtime.open_store.call_count,1)
 
+    @contextmanager
+    def port_stays_open(self, client):
+        with patch.object(client, '_port_open', return_value=True), patch(
+            'backend.core.ziniao_browser.time.monotonic', side_effect=[0, 16]
+        ):
+            yield
+
     def test_open_and_close_failure_preserves_safe_phase_and_keeps_cleanup_latched(self):
         client,runtime,driver,store = self.opened()
         opening_secret = 'opening-secret https://example.invalid/?token=secret-token'
         runtime.get_driver.side_effect = RuntimeError(opening_secret)
         runtime.close_store.return_value = {'statusCode':1,'err':'closing-secret'}
-        with self.assertRaises(ZiniaoBrowserError) as captured:
+        with self.port_stays_open(client), self.assertRaises(ZiniaoBrowserError) as captured:
             client.open_store(store)
         message = str(captured.exception)
         self.assertIn('驱动连接阶段（RuntimeError）',message)
@@ -465,7 +473,7 @@ class NativeAccountBrowserTests(unittest.TestCase):
                 client.auth_failed = latched_auth
                 runtime.get_driver.side_effect = ZiniaoBrowserError(REQUEST['password'],auth=original_auth)
                 runtime.close_store.side_effect = RuntimeError('closing-secret '+ROW['browserOauth'])
-                with self.assertRaises(ZiniaoBrowserError) as captured:
+                with self.port_stays_open(client), self.assertRaises(ZiniaoBrowserError) as captured:
                     client.open_store(store)
                 self.assertTrue(captured.exception.auth)
                 self.assertIn('驱动连接阶段（ZiniaoBrowserError）',str(captured.exception))
@@ -545,7 +553,7 @@ class NativeAccountBrowserTests(unittest.TestCase):
         error.winerror = 193
         runtime.get_driver.side_effect = error
         runtime.close_store.return_value = {'statusCode': 1}
-        with self.assertRaises(ZiniaoBrowserError) as captured:
+        with self.port_stays_open(client), self.assertRaises(ZiniaoBrowserError) as captured:
             client.open_store(store)
         message = str(captured.exception)
         self.assertIn('WinError 193', message)
@@ -608,6 +616,34 @@ class NativeAccountBrowserTests(unittest.TestCase):
         self.assertEqual(http.post.call_args.kwargs['timeout'], 8)
         client._port_open.assert_called_once_with(9222)
         self.assertFalse(client.cleanup_failed)
+
+    def test_uncertain_stop_response_uses_owned_port_to_confirm_closure_once(self):
+        for outcome in ({'statusCode': 1}, RuntimeError('private SDK error')):
+            with self.subTest(outcome=type(outcome).__name__):
+                client, runtime, driver, store = self.opened()
+                client.open_store(store)
+                runtime.close_store.side_effect = [outcome]
+                client._port_open.side_effect = [True, False]
+                with patch('backend.core.ziniao_browser.time.sleep'):
+                    client.close_store('123')
+                client.close_store('123')
+                runtime.close_store.assert_called_once_with(ROW['browserOauth'])
+                self.assertEqual(client._port_open.call_args_list, [unittest.mock.call(9222)] * 2)
+                self.assertFalse(client.cleanup_failed)
+                self.assertFalse(client._opened)
+                driver.service.stop.assert_called_once()
+
+    def test_stop_auth_failure_from_sdk_is_latched_even_if_port_is_closed(self):
+        for outcome in ({'statusCode': '-10003'}, ZiniaoBrowserError('private SDK error', auth=True)):
+            with self.subTest(outcome=type(outcome).__name__):
+                client, runtime, _, store = self.opened()
+                client.open_store(store)
+                runtime.close_store.side_effect = [outcome]
+                with self.assertRaises(ZiniaoBrowserError) as captured:
+                    client.close_store('123')
+                self.assertTrue(captured.exception.auth)
+                self.assertTrue(client.auth_failed)
+                client._port_open.assert_not_called()
 
     def test_no_stop_response_without_closed_port_still_halts_batch(self):
         client,runtime,driver,store = self.opened()

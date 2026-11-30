@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 import json
 import os
@@ -200,7 +200,7 @@ from backend.update_service import (
 )
 
 
-APP_VERSION = "1.0.16"
+APP_VERSION = "1.0.17"
 APP_NAME = "寰球云联自动化平台"
 
 
@@ -2541,11 +2541,17 @@ class AppBridge:
         def runner(progress):
             nonlocal path
             try:
-                with ZiniaoBrowser(request) as browser:
-                    # Acquire the exclusive TaskManager slot before restarting
-                    # a normal-mode client or accessing any account's stores.
-                    browser.prepare_task(progress=progress)
+                with ExitStack() as sessions:
+                    def prepare_client():
+                        browser = sessions.enter_context(ZiniaoBrowser(request))
+                        browser.prepare_task(progress=progress)
+                        return browser
+
+                    # A retry may finish entirely from the saved files.
+                    prepare_workers = prepare_client
                     if path is None:
+                        browser = prepare_client()
+                        prepare_workers = None
                         matched = shopee_id_monthly_invoice.select_stores(
                             options, browser.list_stores()
                         )
@@ -2573,15 +2579,19 @@ class AppBridge:
                     def worker_gateway():
                         # Independent maps, drivers and HTTP sessions; only the
                         # coordinator above may restart the shared V6 client.
-                        with ZiniaoBrowser(request) as worker_browser:
-                            yield ShopeeIdInvoiceGateway(profile, browser=worker_browser, client_prepared=True)
+                        try:
+                            with ZiniaoBrowser(request) as worker_browser:
+                                yield ShopeeIdInvoiceGateway(profile, browser=worker_browser, client_prepared=True)
+                        except Exception as exc:
+                            raise ValueError(redact(exc)) from None
 
                     return shopee_id_monthly_invoice.run_batch(
                         path,
-                        ShopeeIdInvoiceGateway(profile, browser=browser),
-                        progress,
+                        progress=progress,
+                        profile=profile,
                         retry_mode=retry_mode,
                         gateway_factory=worker_gateway,
+                        prepare_workers=prepare_workers,
                     )
             except Exception as exc:
                 if path is not None:
