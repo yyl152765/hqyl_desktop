@@ -40,6 +40,7 @@ from implement.shopee.ads_verified_collection import (
     prepare_verified_ads_budget, sync_verified_ads_inputs, write_ads_result,
 )
 from implement.shopee.ads_expense_date_range import select_previous_7_days_expense_range
+from implement.shopee.ads_recharge_principal import RechargePrincipalError, wait_for_recharge_principal
 from implement.shopee.ads_recharge_rules import (
     format_minimum_recharge_skip_message,
     is_recharge_amount_below_minimum,
@@ -269,18 +270,6 @@ RECHARGE_INPUT_FALLBACKS = [
     "//*[contains(@data-testid, 'topup-custom')]//input",
     "//input[@type='text' or @type='number']",
 ]
-"""校验金额"""
-VERIFY_AMOUNT = "//div[@data-testid='topup-product-price']"
-
-"""校验金额"""
-VERIFY_AMOUNT2 = "//div[contains(@class, 'product-price') and contains(@class, 'price-item')]/div[@class='value']"
-VERIFY_AMOUNT2_FALLBACKS = [
-    VERIFY_AMOUNT2,
-    "//div[contains(@class, 'product-price')]//*[contains(@class, 'value')]",
-    "//*[contains(@class, 'price-item')][.//*[contains(text(), 'Top-up') or contains(text(), '充值')]]//*[contains(@class, 'value')]",
-    "(//div[contains(@class, 'price-item')]//*[contains(@class, 'value')])[1]",
-]
-
 """Confirm"""
 CONFIRM_BTN = "//div[contains(@class, 'button-wrap')]//button[contains(@class, 'eds-button--primary')]"
 
@@ -298,7 +287,6 @@ PAYMENT_TOTAL = "//div[contains(@class, 'final-price') and contains(@class, 'pri
 PAYMENT_TOTAL_FALLBACKS = [
     PAYMENT_TOTAL,
     "//div[contains(@class, 'final-price')]//*[contains(@class, 'value')]",
-    "(//div[contains(@class, 'price-item')]//*[contains(@class, 'value')])[last()]",
 ]
 """信用卡支付方式"""
 CREDIT_CARD_LABELS = [
@@ -1178,38 +1166,26 @@ def recharge_ads(webdriver_util:WebdriverUtil,store_name,recharge_amount):
         return False, f"{store_name}:输入金额后未找到确认金额按钮。{page_context}"
     webdriver_util.move_to_click(enter_the_top_up)
     time.sleep(2)
-    """获取校验金额"""
-    verify_amount_content =webdriver_util.find_element(By.XPATH, VERIFY_AMOUNT).text
     try:
-        verify_amount = parse_shopee_money(verify_amount_content, SITE_CODE)
-    except ShopeeMoneyParseError:
-        return False, f"{store_name}: 付款确认金额格式无效，停止充值。"
-    verify_amount = int(verify_amount)
-    """校验金额是否相等"""
-    if verify_amount != recharge_amount:
-        return False, f"{store_name}:充值广告费用一次校验异常。"
+        wait_for_recharge_principal(webdriver_util.driver, SITE_CODE, recharge_amount)
+    except RechargePrincipalError as exc:
+        return False, f"{store_name}: 充值广告费用一次校验异常。{exc}"
     ppn_content = _get_optional_currency_text(webdriver_util.driver, PPN, default="-")
     submit_btn = webdriver_util.find_element(By.XPATH, RECHARGE_SUBMIT)
     webdriver_util.move_to_click(submit_btn)
     time.sleep(2)
-    """等待提交 """
-    verify_amount_content2 = _wait_for_visible_text_by_xpaths(webdriver_util.driver, VERIFY_AMOUNT2_FALLBACKS, timeout=25)
-    if not verify_amount_content2:
-        page_context = _short_page_context(webdriver_util.driver)
-        return False, f"{store_name}:未检测到付款确认页金额，可能确认页未加载或页面结构变化。{page_context}"
+    try:
+        verify_amount2 = wait_for_recharge_principal(
+            webdriver_util.driver, SITE_CODE, recharge_amount, checkout=True, timeout=25,
+        )
+    except RechargePrincipalError as exc:
+        return False, f"{store_name}: 充值广告费用二次校验异常。{exc}"
 
     payment_total_content = _wait_for_visible_text_by_xpaths(webdriver_util.driver, PAYMENT_TOTAL_FALLBACKS, timeout=10)
     if not payment_total_content:
         payment_total_content = "-"
     else:
         payment_total_content = _clean_currency_text(payment_total_content).strip()
-    try:
-        verify_amount2 = parse_shopee_money(verify_amount_content2, SITE_CODE)
-    except ShopeeMoneyParseError:
-        return False, f"{store_name}: 付款确认金额格式无效，停止充值。"
-    """校验金额是否相等2"""
-    if int(verify_amount2) != int(recharge_amount):
-        return False,f"{store_name}:充值广告费用二次校验异常。"
 
     payment_method_ok, payment_method_msg = _ensure_credit_card_payment_selected(webdriver_util, store_name)
     if not payment_method_ok:

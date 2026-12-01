@@ -1,6 +1,7 @@
 """Offline coverage of Thailand's extra Shopee card-payment confirmation."""
 
 from contextlib import ExitStack, nullcontext
+from decimal import Decimal
 import json
 from pathlib import Path
 import shutil
@@ -312,7 +313,8 @@ ConvertTo-Json -InputObject $matches -Compress
             for name, kwargs in (
                 ("close_alert", {}),
                 ("_wait_for_visible_element_by_xpaths", {"return_value": Button()}),
-                ("_wait_for_visible_text_by_xpaths", {"side_effect": ["500", "฿535.00"]}),
+                ("wait_for_recharge_principal", {"return_value": Decimal("500.00")}),
+                ("_wait_for_visible_text_by_xpaths", {"return_value": "฿535.00"}),
                 ("_get_optional_currency_text", {"return_value": "35"}),
                 ("_ensure_credit_card_payment_selected", {"return_value": (True, "")}),
                 ("_select_payment_card", {"return_value": (True, "")}),
