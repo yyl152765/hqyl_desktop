@@ -40,6 +40,7 @@ class TestLazadaAdsMonthlyBatch(unittest.TestCase):
 
     def test_run_batch_mock_two_stores(self):
         mock_cli = MagicMock()
+        mock_cli.cleanup_failed = False
         mock_cli.profile = "test-prof"
         mock_cli.identity_fingerprint.return_value = 'test-identity'
         mock_cli.ready.return_value = None
@@ -49,7 +50,7 @@ class TestLazadaAdsMonthlyBatch(unittest.TestCase):
         ]
         mock_cli.match_store.side_effect = lambda name, stores: next(s for s in stores if s["store_name"] == name)
 
-        service = LazadaAdsMonthlyService(cli=mock_cli)
+        service = LazadaAdsMonthlyService(browser=mock_cli)
 
         # Mock page adapter methods
         with patch("backend.services.lazada_ads_monthly.LazadaMonthlyPageAdapter") as mock_page_cls:
@@ -97,6 +98,7 @@ class TestLazadaAdsMonthlyBatch(unittest.TestCase):
 
     def test_batch_cancellation(self):
         mock_cli = MagicMock()
+        mock_cli.cleanup_failed = False
         mock_cli.profile = "test-prof"
         mock_cli.identity_fingerprint.return_value = 'test-identity'
         mock_cli.list_stores.return_value = [
@@ -105,7 +107,7 @@ class TestLazadaAdsMonthlyBatch(unittest.TestCase):
         ]
         mock_cli.match_store.side_effect = lambda name, stores: next(s for s in stores if s["store_name"] == name)
 
-        service = LazadaAdsMonthlyService(cli=mock_cli)
+        service = LazadaAdsMonthlyService(browser=mock_cli)
 
         # Cancel immediately
         res = service.run_batch(

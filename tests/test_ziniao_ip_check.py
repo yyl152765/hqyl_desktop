@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, PropertyMock, call, patch
+from urllib.parse import quote
 
 from selenium.common.exceptions import NoSuchWindowException, StaleElementReferenceException, TimeoutException, WebDriverException
 
@@ -9,6 +10,10 @@ from backend.core import ziniao_ip_check as ip_check
 
 
 URL = 'https://check.example.invalid/ip?store=private-store-token'
+EXTENSION_ORIGIN = 'chrome-extension://' + 'a' * 32
+EXTENSION_URL = EXTENSION_ORIGIN + '/index.html?store=private-store-token'
+REPAIR_URL = EXTENSION_ORIGIN + '/reload-loading.html'
+REDIRECT_REPAIR_URL = REPAIR_URL + '?redirect=' + quote(EXTENSION_URL, safe='')
 
 
 class Clock:
@@ -72,6 +77,171 @@ class ZiniaoIPCheckTests(unittest.TestCase):
             self.check()
         self.assertEqual(self.clock.now, 60)
         self.driver.get.assert_called_once_with(URL)
+        self.assert_wait_reset()
+
+    def test_original_tab_repair_waits_for_exact_detection_page_without_probing_repair(self):
+        self.driver.current_url = REPAIR_URL
+        def advance(duration):
+            self.clock.now += duration
+            if self.clock.now >= .5:
+                self.driver.current_url = EXTENSION_URL
+        self.clock.sleep = advance
+        def find(*_):
+            self.assertEqual(self.driver.current_url, EXTENSION_URL)
+            return [self.success]
+        self.driver.find_elements.side_effect = find
+        ip_check.ensure_ziniao_ip_check(self.driver, EXTENSION_URL, timeout=1)
+        self.assertEqual(self.clock.now, .5)
+        self.driver.find_elements.assert_called_once()
+        self.driver.get.assert_called_once_with(EXTENSION_URL)
+        self.driver.refresh.assert_not_called()
+        self.driver.close.assert_not_called()
+        self.driver.switch_to.window.assert_not_called()
+        self.success.click.assert_not_called()
+        self.assert_wait_reset()
+
+    def test_persistent_repair_never_probes_fake_success_or_extends_navigation_deadline(self):
+        self.driver.current_url = REPAIR_URL
+        self.driver.get.side_effect = lambda _: setattr(self.clock, 'now', .5)
+        with self.assertRaisesRegex(ip_check.ZiniaoIPCheckError, '等待超时'):
+            ip_check.ensure_ziniao_ip_check(self.driver, EXTENSION_URL, timeout=1)
+        self.assertEqual(self.clock.now, 1)
+        self.driver.find_elements.assert_not_called()
+        self.driver.get.assert_called_once_with(EXTENSION_URL)
+        self.driver.refresh.assert_not_called()
+        self.driver.close.assert_not_called()
+        self.assert_wait_reset()
+
+    def test_bound_redirect_repair_waits_then_requires_original_page_success(self):
+        self.driver.current_url = REDIRECT_REPAIR_URL
+        def advance(duration):
+            self.clock.now += duration
+            if self.clock.now >= .5:
+                self.driver.current_url = EXTENSION_URL
+        self.clock.sleep = advance
+        def find(*_):
+            self.assertEqual(self.driver.current_url, EXTENSION_URL)
+            return [self.success]
+        self.driver.find_elements.side_effect = find
+        ip_check.ensure_ziniao_ip_check(self.driver, EXTENSION_URL, timeout=1)
+        self.assertEqual(self.clock.now, .5)
+        self.driver.find_elements.assert_called_once()
+        self.driver.get.assert_called_once_with(EXTENSION_URL)
+        self.driver.refresh.assert_not_called()
+        self.driver.close.assert_not_called()
+        self.driver.switch_to.window.assert_not_called()
+        self.assert_wait_reset()
+
+    def test_bound_redirect_without_original_page_return_times_out_without_success_probe(self):
+        self.driver.current_url = REDIRECT_REPAIR_URL
+        self.driver.get.side_effect = lambda _: setattr(self.clock, 'now', .5)
+        with self.assertRaisesRegex(ip_check.ZiniaoIPCheckError, '等待超时'):
+            ip_check.ensure_ziniao_ip_check(self.driver, EXTENSION_URL, timeout=1)
+        self.assertEqual(self.clock.now, 1)
+        self.driver.find_elements.assert_not_called()
+        self.driver.get.assert_called_once_with(EXTENSION_URL)
+        self.assert_wait_reset()
+
+    def test_redirect_repair_requires_one_exact_original_target_without_fragment(self):
+        variants = [
+            REPAIR_URL + '?redirect=', REPAIR_URL + '?redirect',
+            REPAIR_URL + '?other=' + quote(EXTENSION_URL, safe=''),
+            REPAIR_URL + '?redirect=' + quote(EXTENSION_URL + '&wrong-store=true', safe=''),
+            REPAIR_URL + '?redirect=' + quote(EXTENSION_ORIGIN + '/index.html', safe=''),
+            REPAIR_URL + '?redirect=' + quote(EXTENSION_URL.replace('a' * 32, 'b' * 32), safe=''),
+            REPAIR_URL + '?redirect=' + quote(quote(EXTENSION_URL, safe=''), safe=''),
+            REPAIR_URL + '?redirect=%FF',
+            REDIRECT_REPAIR_URL + '&redirect=' + quote(EXTENSION_URL, safe=''),
+            REDIRECT_REPAIR_URL + '&extra=1', REDIRECT_REPAIR_URL + '&',
+            REDIRECT_REPAIR_URL + '#', REDIRECT_REPAIR_URL + '#finished',
+            REDIRECT_REPAIR_URL.replace('a' * 32, 'b' * 32, 1),
+            REDIRECT_REPAIR_URL.replace('/reload-loading.html?', '/reload-loading.html/?', 1),
+        ]
+        for index, changed in enumerate(variants):
+            with self.subTest(case=index):
+                self.driver.reset_mock()
+                self.driver.current_url = changed
+                with self.assertRaisesRegex(ip_check.ZiniaoIPCheckError, '页面或页签已变化') as caught:
+                    ip_check.ensure_ziniao_ip_check(self.driver, EXTENSION_URL)
+                self.assertNotIn('private-store-token', str(caught.exception))
+                self.driver.find_elements.assert_not_called()
+                self.driver.get.assert_called_once_with(EXTENSION_URL)
+                self.assert_wait_reset()
+
+    def test_bound_redirect_repair_does_not_authorize_a_new_tab(self):
+        self.driver.current_url = REDIRECT_REPAIR_URL
+        self.driver.get.side_effect = lambda _: setattr(self.driver, 'current_window_handle', 'repair-tab')
+        with self.assertRaisesRegex(ip_check.ZiniaoIPCheckError, '页面或页签已变化'):
+            ip_check.ensure_ziniao_ip_check(self.driver, EXTENSION_URL)
+        self.driver.find_elements.assert_not_called()
+        self.driver.switch_to.window.assert_not_called()
+        self.assert_wait_reset()
+
+    def test_repair_during_final_marker_guard_discards_old_success(self):
+        self.driver.current_url = EXTENSION_URL
+        def repair():
+            self.driver.current_url = REPAIR_URL
+            return True
+        def enabled():
+            if self.success.is_enabled.call_count == 1:
+                return repair()
+            return True
+        self.success.is_enabled.side_effect = enabled
+        def advance(duration):
+            self.clock.now += duration
+            self.driver.current_url = EXTENSION_URL
+        self.clock.sleep = advance
+        ip_check.ensure_ziniao_ip_check(self.driver, EXTENSION_URL, timeout=1)
+        self.assertEqual(self.clock.now, .25)
+        self.assertEqual(self.driver.find_elements.call_count, 2)
+        self.driver.get.assert_called_once_with(EXTENSION_URL)
+        self.assert_wait_reset()
+
+    def test_repair_allowance_rejects_other_origins_routes_queries_and_fragments(self):
+        variants = [
+            REPAIR_URL.replace('a' * 32, 'b' * 32),
+            REPAIR_URL.replace('chrome-extension:', 'https:'),
+            REPAIR_URL + '?', REPAIR_URL + '?store=private-store-token',
+            REPAIR_URL + '#', REPAIR_URL + '#finished',
+            REPAIR_URL + '/', EXTENSION_ORIGIN + '/other.html',
+            EXTENSION_URL + '&wrong-store=true',
+        ]
+        for changed in variants:
+            with self.subTest(url=changed.split('?')[0]):
+                self.driver.reset_mock()
+                self.driver.current_url = changed
+                with self.assertRaisesRegex(ip_check.ZiniaoIPCheckError, '页面或页签已变化') as caught:
+                    ip_check.ensure_ziniao_ip_check(self.driver, EXTENSION_URL)
+                self.assertNotIn('private-store-token', str(caught.exception))
+                self.driver.find_elements.assert_not_called()
+                self.assert_wait_reset()
+        self.driver.reset_mock()
+        self.driver.current_url = REPAIR_URL
+        with self.assertRaisesRegex(ip_check.ZiniaoIPCheckError, '页面或页签已变化'):
+            self.check()
+        self.driver.find_elements.assert_not_called()
+
+    def test_repair_on_a_different_tab_is_rejected(self):
+        self.driver.current_url = REPAIR_URL
+        self.driver.get.side_effect = lambda _: setattr(self.driver, 'current_window_handle', 'repair-tab')
+        with self.assertRaisesRegex(ip_check.ZiniaoIPCheckError, '页面或页签已变化'):
+            ip_check.ensure_ziniao_ip_check(self.driver, EXTENSION_URL)
+        self.driver.find_elements.assert_not_called()
+        self.driver.switch_to.window.assert_not_called()
+        self.assert_wait_reset()
+
+    def test_original_tab_disappearing_during_repair_is_rejected(self):
+        self.driver.current_url = REPAIR_URL
+        def advance(duration):
+            self.clock.now += duration
+            type(self.driver).current_window_handle = PropertyMock(
+                side_effect=NoSuchWindowException('private-store-token'))
+        self.clock.sleep = advance
+        with self.assertRaisesRegex(ip_check.ZiniaoIPCheckError, '结果核验异常（NoSuchWindowException）') as caught:
+            ip_check.ensure_ziniao_ip_check(self.driver, EXTENSION_URL)
+        self.assertNotIn('private-store-token', str(caught.exception))
+        self.driver.find_elements.assert_not_called()
+        self.driver.switch_to.window.assert_not_called()
         self.assert_wait_reset()
 
     def test_replaced_success_control_is_observed_again_without_navigation(self):

@@ -4,6 +4,7 @@ import threading
 import traceback
 import uuid
 from dataclasses import dataclass, field
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Callable
 
@@ -28,6 +29,22 @@ class TaskManager:
     def __init__(self) -> None:
         self._tasks: dict[str, TaskRecord] = {}
         self._lock = threading.RLock()
+        self._exclusive_operation = False
+
+    @contextmanager
+    def exclusive_operation(self):
+        """Reserve synchronous client access without blocking status snapshots."""
+        with self._lock:
+            if self._exclusive_operation or any(
+                task.status in {"pending", "running"} for task in self._tasks.values()
+            ):
+                raise ValueError("已有任务或店铺预览正在运行，请等待完成后重试")
+            self._exclusive_operation = True
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._exclusive_operation = False
 
     def start(
         self,
@@ -40,7 +57,7 @@ class TaskManager:
         task = TaskRecord(id=uuid.uuid4().hex, name=name, tool=str(tool or ""), context=context or {}, exclusive=exclusive)
         with self._lock:
             active = [item for item in self._tasks.values() if item.status in {"pending", "running"}]
-            if active and (exclusive or any(item.exclusive for item in active)):
+            if self._exclusive_operation or (active and (exclusive or any(item.exclusive for item in active))):
                 return {"ok": False, "error": "已有任务正在运行，请等待完成后再启动余额统计或其他流程"}
             self._tasks[task.id] = task
 

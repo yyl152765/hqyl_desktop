@@ -9,6 +9,21 @@ from backend.task_manager import TaskManager
 
 
 class TaskManagerTests(unittest.TestCase):
+    def test_synchronous_exclusive_operation_blocks_tasks_and_nested_reservations(self):
+        manager = TaskManager()
+        with self.assertRaisesRegex(RuntimeError, 'fixture'):
+            with manager.exclusive_operation():
+                self.assertFalse(manager.start('blocked', lambda _: {})['ok'])
+                with self.assertRaises(ValueError):
+                    with manager.exclusive_operation():
+                        self.fail('nested reservation allowed')
+                self.assertFalse(manager.start('still blocked', lambda _: {}, exclusive=True)['ok'])
+                self.assertTrue(manager.latest_snapshot().get('empty'))
+                raise RuntimeError('fixture')
+        accepted = manager.start('after release', lambda _: {})
+        self.assertTrue(accepted['ok'])
+        self.wait_finished(manager, accepted['id'])
+
     def test_exclusive_task_cannot_interrupt_existing_task_and_blocks_new_tasks(self):
         manager = TaskManager()
         gate = threading.Event()

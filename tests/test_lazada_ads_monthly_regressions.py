@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from backend.core.ziniao_cli import ZiniaoCliError
+from backend.core.ziniao_browser import ZiniaoBrowserError
 from backend.services.lazada_ads_monthly import calculate_month_dates
 from backend.services.lazada_ads_monthly_cli import ZiniaoMonthlyCli
 from backend.services.lazada_ads_monthly_download import DownloadError, _parse_decimal, parse_coupon_file, wait_for_download
@@ -58,9 +59,9 @@ class MonthlyRegressionTests(unittest.TestCase):
             with self.subTest(label=label):
                 verify_spend_label_currency(label, 'THB')
         for label in ('花费(USD)', '花费(未知)', '订单(THB)', '花费(泰铢) 20%'):
-            with self.subTest(label=label), self.assertRaises(ZiniaoCliError):
+            with self.subTest(label=label), self.assertRaises(ZiniaoBrowserError):
                 verify_spend_label_currency(label, 'THB')
-        with self.assertRaises(ZiniaoCliError):
+        with self.assertRaises(ZiniaoBrowserError):
             verify_spend_label_currency('花费(泰铢)', 'MYR')
 
     def test_non_amount_text_cannot_be_parsed_as_amount(self):

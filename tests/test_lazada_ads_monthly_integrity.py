@@ -7,9 +7,9 @@ from unittest.mock import MagicMock, patch
 
 from PIL import Image
 from openpyxl import load_workbook
-from backend.core.ziniao_cli import ZiniaoCliError
+from backend.core.ziniao_browser import ZiniaoBrowserError as ZiniaoCliError
 from backend.services.lazada_ads_monthly import LazadaAdsMonthlyService
-from backend.services.lazada_ads_monthly_cli import ZiniaoMonthlyCli
+from backend.services.lazada_ads_monthly_webdriver import ZiniaoMonthlyWebDriver as ZiniaoMonthlyCli
 from backend.services.lazada_ads_monthly_page import SITE_PROFILES, SpendResult
 from backend.services.lazada_ads_monthly_download import DownloadError, parse_coupon_file
 
@@ -35,16 +35,20 @@ class FixturePage:
             raise failure
         if not self.missing_image:
             Image.new('RGB',(80,60),'white').save(path)
+        self.evidence['ads'] = {'dates': [start, end]}
         return SpendResult(self.ads, None if self.rounded else Decimal(self.ads), 'rounded_display' if self.rounded else 'exact', self.currency)
 
     def collect_affiliate_spend(self, start, end, path):
         Image.new('RGB',(80,60),'white').save(path)
+        self.evidence['affiliate'] = {'dates': [start, end]}
         return SpendResult(self.affiliate,Decimal(self.affiliate),'exact',self.currency)
 
     def prepare_and_search_coupons(self, start, end, path):
         Image.new('RGB',(80,60),'white').save(path)
-        return {'is_empty':self.empty,'has_download':not self.empty,'filters_verified':True,'expected_count':0 if self.empty else 8,
-                'start_date':start,'end_date':end,'country':self.country,'currency':self.currency}
+        result = {'is_empty':self.empty,'has_download':not self.empty,'filters_verified':True,'expected_count':0 if self.empty else 8,
+                  'start_date':start,'end_date':end,'country':self.country,'currency':self.currency}
+        self.evidence['coupon'] = result
+        return result
 
     def capture_coupon_download_blob(self, path, timeout):
         path = path.with_suffix('.csv')
@@ -60,6 +64,7 @@ class BatchIntegrityTests(unittest.TestCase):
         self.root=Path(self.temp.name)
         self.cli=MagicMock(spec=ZiniaoMonthlyCli)
         self.cli.profile='test-profile'
+        self.cli.cleanup_failed=False
         self.cli.identity_fingerprint.return_value='test-fingerprint'
         self.cli.list_stores.return_value=[{'store_id':str(i),'store_name':f'Shop-{code}','platform_name':'Lazada','site':code} for i,code in enumerate(SITE_PROFILES,1)]
         self.cli.match_store.side_effect=lambda name,stores: next(s for s in stores if s['store_name']==name)
@@ -98,9 +103,9 @@ class BatchIntegrityTests(unittest.TestCase):
         self.assertFalse(result['is_complete'])
         self.assertIsNone(result['stores'][0]['actual_spend'])
 
-    def test_window_limit_stops_before_remaining_shops(self):
+    def test_uncertain_window_stops_before_remaining_shops(self):
         error = ZiniaoCliError('maximum three windows')
-        error.code = 'WINDOW_LIMIT'
+        self.cli.cleanup_failed = True
         self.cli.open_store.side_effect = error
         result = self.run_batch(['Shop-TH', 'Shop-MY'])
         self.assertEqual(result['status'], 'blocked')

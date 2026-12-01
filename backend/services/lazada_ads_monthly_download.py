@@ -9,6 +9,7 @@ Implements rules from specification 2.15 and 2.16:
 """
 from __future__ import annotations
 
+import calendar
 import csv
 import hashlib
 import io
@@ -203,6 +204,8 @@ class ParseAudit:
     max_date: str | None = None
     is_empty: bool = False
     audit_notes: list[str] = field(default_factory=list)
+    start_date: str | None = None
+    end_date: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -217,18 +220,43 @@ class ParseAudit:
             "max_date": self.max_date,
             "is_empty": self.is_empty,
             "audit_notes": self.audit_notes,
+            "start_date": self.start_date,
+            "end_date": self.end_date,
         }
+
+
+def _coupon_period(target_month, start_date, end_date) -> tuple[str, str]:
+    try:
+        if start_date is not None or end_date is not None:
+            if not all(isinstance(value, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', value)
+                       for value in (start_date, end_date)):
+                raise ValueError('开始日期和结束日期必须成对提供，格式为 YYYY-MM-DD')
+            start, end = date.fromisoformat(start_date), date.fromisoformat(end_date)
+            if start > end:
+                raise ValueError('开始日期不能晚于结束日期')
+        else:
+            if not isinstance(target_month, str) or not re.fullmatch(r'\d{4}-\d{2}', target_month):
+                raise ValueError('请提供有效的目标月份或起止日期')
+            year, month = map(int, target_month.split('-'))
+            start = date(year, month, 1)
+            end = date(year, month, calendar.monthrange(year, month)[1])
+    except ValueError as exc:
+        raise DownloadError(f'优惠券目标日期范围无效：{exc}', code='date_unverified') from exc
+    return start.isoformat(), end.isoformat()
 
 
 def parse_coupon_file(
     file_path: Path | str,
-    target_month: str,  # "YYYY-MM"
+    target_month: str | None = None,  # Legacy "YYYY-MM" calls remain supported.
     *, filters_verified: bool = False, expected_count: int | None = None, currency: str = '',
+    start_date: str | None = None, end_date: str | None = None,
 ) -> tuple[Decimal, ParseAudit]:
     """Parse downloaded coupon transaction history file and sum recharge Amount.
 
-    Target month: e.g. "2026-10", start "2026-10-01", end "2026-10-31".
+    Explicit endpoints take precedence over the compatibility month and are inclusive.
     """
+    legacy_month = target_month if start_date is None and end_date is None else None
+    start_date, end_date = _coupon_period(target_month, start_date, end_date)
     path = Path(file_path).resolve()
     if not path.is_file() or not _verify_readable(path):
         raise DownloadError(f"优惠券交易文件不存在: {path}", code="download_invalid")
@@ -237,9 +265,11 @@ def parse_coupon_file(
     suffix = path.suffix.lower()
 
     if suffix == ".xlsx":
-        result = _parse_coupon_xlsx(path, target_month, sha256_hash, filters_verified=filters_verified, currency=currency)
+        result = _parse_coupon_xlsx(path, legacy_month, sha256_hash, filters_verified=filters_verified, currency=currency,
+                                    start_date=start_date, end_date=end_date)
     elif suffix == ".csv":
-        result = _parse_coupon_csv(path, target_month, sha256_hash, filters_verified=filters_verified, currency=currency)
+        result = _parse_coupon_csv(path, legacy_month, sha256_hash, filters_verified=filters_verified, currency=currency,
+                                   start_date=start_date, end_date=end_date)
     else:
         raise DownloadError(f"不支持的优惠券文件类型: {suffix}", code="download_invalid")
     if expected_count is not None and result[1].detail_rows_count != expected_count:
@@ -295,11 +325,13 @@ def _extract_date_str(val: Any) -> str | None:
 def _parse_coupon_rows(
     headers: list[str],
     rows: list[list[Any]],
-    target_month: str,
+    target_month: str | None,
     file_name: str,
     sha256_hash: str,
     *, filters_verified: bool = False, currency: str = '',
+    start_date: str | None = None, end_date: str | None = None,
 ) -> tuple[Decimal, ParseAudit]:
+    start_date, end_date = _coupon_period(target_month, start_date, end_date)
     # Locate Amount column
     amount_col = _find_column_index(headers, ["Amount", "金额", "交易金额", "充值金额"])
     if amount_col is None:
@@ -352,9 +384,10 @@ def _parse_coupon_rows(
                 raise DownloadError(f"第 {row_idx} 行交易日期无法核实", code="date_unverified")
             if date_val:
                 dates_found.append(date_val)
-                if not date_val.startswith(target_month):
+                if not start_date <= date_val <= end_date:
+                    target = f'目标月份 {target_month}' if target_month else f'目标日期范围 {start_date} 至 {end_date}'
                     raise DownloadError(
-                        f"第 {row_idx} 行交易日期 {date_val} 不属于目标月份 {target_month}",
+                        f"第 {row_idx} 行交易日期 {date_val} 不属于{target}",
                         code="date_unverified",
                     )
 
@@ -395,6 +428,8 @@ def _parse_coupon_rows(
         max_date=max_date,
         is_empty=is_empty,
         audit_notes=audit_notes,
+        start_date=start_date,
+        end_date=end_date,
     )
     return total_amount, audit
 

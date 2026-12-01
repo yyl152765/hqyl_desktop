@@ -16,8 +16,8 @@ from typing import Any
 from urllib.parse import urlparse
 from backend.services.lazada_ads_monthly_download import _parse_decimal
 
-from backend.core.ziniao_cli import ZiniaoCliError
-from backend.services.lazada_ads_monthly_cli import ZiniaoMonthlyCli
+from backend.core.ziniao_browser import ZiniaoBrowserError, ZiniaoPageNavigatingError
+from backend.services.lazada_ads_monthly_webdriver import ZiniaoMonthlyWebDriver
 
 logger = logging.getLogger(__name__)
 
@@ -79,19 +79,18 @@ def detect_country_from_url_or_name(url: str, store_name: str) -> str:
     for code, prof in SITE_PROFILES.items():
         if prof["host"] == hostname:
             return code
-    name_upper = store_name.upper()
-    for code in ("PH", "MY", "TH", "ID", "VN", "SG"):
-        if re.search(rf'(?:^|[-_\s\[(]){code}(?=$|[-_\s\])]|\d)', name_upper):
-            return code
-    # Check Chinese aliases
+    # A trailing warehouse code can belong to another country; use the named
+    # country first and reject names that explicitly contain several countries.
     zh_map = {
         "菲律宾": "PH", "马来": "MY", "泰国": "TH",
         "印尼": "ID", "印度尼西亚": "ID", "越南": "VN", "新加坡": "SG"
     }
-    for zh, code in zh_map.items():
-        if zh in store_name:
-            return code
-    return ""
+    named = {code for zh, code in zh_map.items() if zh in store_name}
+    if named:
+        return next(iter(named)) if len(named) == 1 else ""
+    codes = {code for code in ("PH", "MY", "TH", "ID", "VN", "SG")
+             if re.search(rf'(?:^|[-_\s\[(]){code}(?=$|[-_\s\])]|\d)', store_name.upper())}
+    return next(iter(codes)) if len(codes) == 1 else ""
 
 
 @dataclass
@@ -126,19 +125,19 @@ def parse_spend_card_value(card_text: str, full_attr: str = "", currency_hint: s
 def verify_spend_label_currency(label: str, expected_currency: str) -> None:
     match = re.fullmatch(r'(?:Spend|花费|消耗|广告花费)(?:\s*[（(]([^()（）]+)[)）])?', label.strip())
     if not match:
-        raise ZiniaoCliError('无法核实 Spend 卡片标题')
+        raise ZiniaoBrowserError('无法核实 Spend 卡片标题')
     token = (match.group(1) or '').strip()
     if token:
         code = {'泰铢': 'THB'}.get(token, token.upper())
         if code != expected_currency:
-            raise ZiniaoCliError('Spend 币种与站点不一致或币种标识无法核实')
+            raise ZiniaoBrowserError('Spend 币种与站点不一致或币种标识无法核实')
 
 
 class LazadaMonthlyPageAdapter:
-    """Verified DOM reads and native CLI input/clicks; never infer success from an ACK."""
+    """Verified DOM reads and native WebDriver input/clicks; never infer success from an ACK."""
 
-    def __init__(self, cli: ZiniaoMonthlyCli, store_id: str, country: str):
-        self.cli, self.store_id = cli, store_id
+    def __init__(self, browser: ZiniaoMonthlyWebDriver, store_id: str, country: str):
+        self.browser, self.store_id = browser, store_id
         self.profile = get_site_profile(country)
         self.country = country
         self.evidence = {}
@@ -147,13 +146,10 @@ class LazadaMonthlyPageAdapter:
     def read(self, expression, *, retry=True):
         for attempt in range(3):
             try:
-                return self.cli.evaluate(self.store_id, f'JSON.stringify({expression})')
-            except ZiniaoCliError as exc:
-                code = getattr(exc,'code','')
-                if not retry or exc.auth or code not in ('CDP_ERROR','TARGET_NOT_FOUND') or attempt == 2:
+                return self.browser.evaluate(self.store_id, f'JSON.stringify({expression})')
+            except ZiniaoBrowserError as exc:
+                if not retry or exc.auth or not isinstance(exc, ZiniaoPageNavigatingError) or attempt == 2:
                     raise
-                if code == 'TARGET_NOT_FOUND':
-                    self.cli.rebind_store_page(self.store_id)
                 # A redirect may replace the execution context. Re-read only; never replay clicks.
                 time.sleep(1)
 
@@ -164,7 +160,7 @@ class LazadaMonthlyPageAdapter:
             if value:
                 return value
             time.sleep(0.5)
-        raise ZiniaoCliError(message)
+        raise ZiniaoBrowserError(message)
 
     def element(self, selector, texts=None, *, label=None, optional=False):
         # Return a unique selector for the observed node, without modifying the DOM.
@@ -187,13 +183,13 @@ class LazadaMonthlyPageAdapter:
         if result.get('count') != 1:
             if optional and result.get('count') == 0:
                 return None
-            raise ZiniaoCliError(f'页面控件无法唯一定位 ({selector})，匹配数量 {result.get("count")}')
+            raise ZiniaoBrowserError(f'页面控件无法唯一定位 ({selector})，匹配数量 {result.get("count")}')
         return result['selector']
 
     def click(self, selector, texts=None, **kwargs):
         target = self.element(selector, texts, **kwargs)
         if target:
-            self.cli.click(self.store_id, target)
+            self.browser.click(self.store_id, target)
 
     def ensure_logged_in(self):
         state = self.read('({path:location.pathname, host:location.hostname})')
@@ -202,14 +198,14 @@ class LazadaMonthlyPageAdapter:
             href = self.wait(lambda: self.read('document.querySelector("a.to-login-link")?.href'), '注册页登录入口未加载')
             parsed = urlparse(href)
             if parsed.scheme != 'https' or parsed.hostname != self.profile['host'] or parsed.path != '/apps/seller/login':
-                raise ZiniaoCliError('注册页登录链接站点或路径不一致')
+                raise ZiniaoBrowserError('注册页登录链接站点或路径不一致')
             self.click('a.to-login-link')
             # The registration link opens a new tab; the original tab remains alive.
-            self.cli.expected_urls[self.store_id] = href
+            self.browser.expected_urls[self.store_id] = href
             def login_tab():
                 try:
-                    return self.cli.rebind_store_page(self.store_id,require_path=True)
-                except ZiniaoCliError as exc:
+                    return self.browser.rebind_store_page(self.store_id,require_path=True)
+                except ZiniaoBrowserError as exc:
                     if exc.auth:
                         raise
                     return None
@@ -227,20 +223,16 @@ class LazadaMonthlyPageAdapter:
             self.assert_site()
             return
         if state['challenge']:
-            raise ZiniaoCliError('Lazada 登录需要人工验证，请处理后重试')
-        def prefilled():
-            content = self.cli._execute_page_command('content', self.store_id, ['--content-format','structured','--timeout','15000'],15)
-            forms = content.get('data',content).get('content',{}).get('forms',[])
-            # Structured content masks passwords. Never read password values through page.exec.
-            return any(f.get('name')=='account' and f.get('value') for f in forms) and any(f.get('type')=='password' and f.get('value') for f in forms)
-        self.wait(prefilled,'紫鸟未自动填充完整登录信息，请检查店铺保存的账号',20)
+            raise ZiniaoBrowserError('Lazada 登录需要人工验证，请处理后重试')
+        self.wait(lambda: self.browser.login_prefilled(self.store_id),
+                  '紫鸟未自动填充完整登录信息，请检查店铺保存的账号',20)
         self.click('button.login-button')
         self.wait(lambda: 'login' not in str(self.read('location.pathname')).lower(), 'Lazada 登录未完成，请检查安全验证')
         self.assert_site()
 
     def assert_site(self):
         if self.read('location.hostname') != self.profile['host']:
-            raise ZiniaoCliError('页面国家域名与店铺站点不一致，停止采集')
+            raise ZiniaoBrowserError('页面国家域名与店铺站点不一致，停止采集')
 
     def dismiss_overlays(self):
         for selector in ('.next-dialog .next-dialog-close', 'button.ant-modal-close', '[data-testid="dialog-close"]'):
@@ -252,16 +244,16 @@ class LazadaMonthlyPageAdapter:
     def navigate(self, target_url):
         current = self.read('location.href')
         if str(current).rstrip('/#') != target_url.rstrip('/#'):
-            self.cli.visit(self.store_id, target_url, timeout=40)
+            self.browser.visit(self.store_id, target_url, timeout=40)
         self.wait_for_page_ready()
         self.ensure_logged_in()
         current = self.read('location.href')
         if urlparse(current).path.rstrip('/') != urlparse(target_url).path.rstrip('/'):
-            self.cli.visit(self.store_id,target_url,timeout=40)
+            self.browser.visit(self.store_id,target_url,timeout=40)
             self.wait_for_page_ready()
             self.ensure_logged_in()
             if urlparse(self.read('location.href')).path.rstrip('/') != urlparse(target_url).path.rstrip('/'):
-                raise ZiniaoCliError('登录后无法进入目标报表，请检查店铺权限')
+                raise ZiniaoBrowserError('登录后无法进入目标报表，请检查店铺权限')
         self.dismiss_overlays()
 
     def select_date_range_ant(self, start_date, end_date):
@@ -272,21 +264,35 @@ class LazadaMonthlyPageAdapter:
         })()'''), '未找到主统计日期控件')
         if container == '.lzd-main-range-picker':
             if self.read("!!document.querySelector('.lzd-compare-checkbox input')?.checked"):
-                self.click('.lzd-compare-checkbox input')
+                self.click('label.lzd-compare-checkbox')
+                self.wait(lambda: self.read("document.querySelector('label.lzd-compare-checkbox input')?.checked === false"),
+                          'VS 对比未关闭，停止设置统计日期')
         # The affiliate VS label is display-only. Never click product checkboxes.
         selectors = self.read('''(() => {
             const c=document.querySelector(%s); return [...c.querySelectorAll('input')].map(e=>e.placeholder);
         })()''' % json.dumps(container))
         if len(selectors) != 2 or not all(selectors):
-            raise ZiniaoCliError('主日期控件结构变化')
+            raise ZiniaoBrowserError('主日期控件结构变化')
         before = self.read(f'[...document.querySelectorAll({json.dumps(container + " input")})].map(e=>e.value)')
         order = [(0, start_date), (1, end_date)]
         if before[1] < start_date:
             order.reverse()
         for idx, value in order:
+            self.dismiss_overlays()
             selector = self.element(container + ' input[placeholder=' + json.dumps(selectors[idx], ensure_ascii=False) + ']')
-            self.cli.input_text(self.store_id, selector, value, submit=True)
-        self.wait(lambda: self.read(f'[...document.querySelectorAll({json.dumps(container + " input")})].map(e=>e.value)') == [start_date, end_date], '日期选择没有生效')
+            self.browser.input_text(self.store_id, selector, value, submit=True)
+        deadline = time.monotonic() + 25
+        actual = []
+        while time.monotonic() < deadline:
+            actual = self.read(f'[...document.querySelectorAll({json.dumps(container + " input")})].map(e=>e.value)')
+            if actual == [start_date, end_date]:
+                break
+            time.sleep(.5)
+        else:
+            values = actual if isinstance(actual, list) and len(actual) == 2 else [None, None]
+            actual_range = ' 至 '.join(v if isinstance(v, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', v)
+                                      else '未识别' for v in values)
+            raise ZiniaoBrowserError(f'日期选择没有生效：请求 {start_date} 至 {end_date}；实际 {actual_range}')
         time.sleep(1.5)
         self.wait(lambda: not self.read('''[...document.querySelectorAll('.ant-spin-spinning,.next-loading-mask,.next-loading-tip')].some(e=>e.getBoundingClientRect().width>0)'''), '统计数据仍在加载')
         return container
@@ -315,17 +321,17 @@ class LazadaMonthlyPageAdapter:
                 break
             state = next_state
         else:
-            raise ZiniaoCliError('Spend 卡片未稳定')
+            raise ZiniaoBrowserError('Spend 卡片未稳定')
         if state['count'] != 1 or state['dates'] != [start, end] or state['host'] != self.profile['host']:
-            raise ZiniaoCliError('Spend 日期、站点或卡片范围核实失败')
+            raise ZiniaoBrowserError('Spend 日期、站点或卡片范围核实失败')
         verify_spend_label_currency(state['label'], self.profile['currency'])
         if state.get('country') and state['country'].upper() != self.country:
-            raise ZiniaoCliError('联盟页面站点标识不一致')
+            raise ZiniaoBrowserError('联盟页面站点标识不一致')
         result = parse_spend_card_value(state['text'], state.get('exact') or '', self.profile['currency'])
         # Affiliate promotion dialogs can appear after the initial navigation.
         self.dismiss_overlays()
         self.wait(lambda: not self.read("[...document.querySelectorAll('.next-dialog.svc-container')].some(e=>e.getBoundingClientRect().width>0)"), '推广弹窗未关闭，无法保留清晰截图')
-        self.cli.screenshot(self.store_id, screenshot_path, full_page=False)
+        self.browser.screenshot(self.store_id, screenshot_path, full_page=False)
         self.evidence[kind] = {**state, 'currency':self.profile['currency'], 'precision':result.precision}
         return result
 
@@ -339,12 +345,12 @@ class LazadaMonthlyPageAdapter:
         selector = self.element(self.coupon_scope+' .next-select', label=labels)
         selected = self.read(f'document.querySelector({json.dumps(selector)})?.querySelector("em")?.innerText')
         if selected not in values:
-            self.cli.click(self.store_id, selector)
+            self.browser.click(self.store_id, selector)
             self.wait(lambda: self.read('document.querySelectorAll(".next-select-menu-item").length') > 0, '筛选选项未展开')
             self.click('.next-select-menu-item', values)
         selected = self.read(f'document.querySelector({json.dumps(selector)})?.querySelector("em")?.innerText')
         if selected not in values:
-            raise ZiniaoCliError('优惠券筛选没有生效')
+            raise ZiniaoBrowserError('优惠券筛选没有生效')
         return selected
 
     def prepare_and_search_coupons(self, start_date, end_date, screenshot_path):
@@ -365,7 +371,7 @@ class LazadaMonthlyPageAdapter:
                 self.click('input.date-input')
             self.wait(lambda: self.read(f'!!document.querySelector(".rc-calendar-range-{side} input")'), '交易日期面板未打开')
             target = self.element(f'.rc-calendar-range-{side} input')
-            self.cli.input_text(self.store_id, target, text, submit=True)
+            self.browser.input_text(self.store_id, target, text, submit=True)
             # Enter commits one side and asynchronously unmounts the popover.
             # Finish that transition before opening it for the other endpoint;
             # an immediate presence check can otherwise observe a closing panel.
@@ -373,7 +379,7 @@ class LazadaMonthlyPageAdapter:
             self.wait(lambda: not self.read('!!document.querySelector(".rc-calendar")'), '日期提交后面板未关闭')
         expected = ' - '.join(dates)
         if self.read('document.querySelector("input.date-input").value') != expected:
-            raise ZiniaoCliError('交易历史日期核实失败')
+            raise ZiniaoBrowserError('交易历史日期核实失败')
         if self.read('!!document.querySelector(".rc-calendar")'):
             self.click('[action_type="transaction_history_tab"]')
             self.wait(lambda: not self.read('!!document.querySelector(".rc-calendar")'), '日期面板未关闭')
@@ -395,16 +401,25 @@ class LazadaMonthlyPageAdapter:
             })()''' % json.dumps(self.coupon_scope))
         state = self.wait(lambda: (s if (s := table_state()) and not s['busy'] and (s['rowCount'] or s['empty']) else None), '交易记录未加载完成')
         if state['date'] != expected or state['filters'] != selected or state['host'] != self.profile['host']:
-            raise ZiniaoCliError('交易历史筛选回读不一致')
+            raise ZiniaoBrowserError('交易历史筛选回读不一致')
         if not any(h in ('金额','Amount') for h in state['headers']):
-            raise ZiniaoCliError('交易历史明细表头未核实')
+            raise ZiniaoBrowserError('交易历史明细表头未核实')
         total_match = re.search(r'(?:共\s*|Total\s*[:：]?\s*|of\s+)([\d,]+)',state['pagination'], re.I)
         count = int(total_match.group(1).replace(',','')) if total_match else (state['rowCount'] if state['lastPageDisabled'] else None)
         if state['empty']:
             count = 0
         if count is None:
-            raise ZiniaoCliError('未能核实优惠券总记录数，无法确认导出完整性')
-        self.cli.screenshot(self.store_id, screenshot_path, full_page=False)
+            raise ZiniaoBrowserError('未能核实优惠券总记录数，无法确认导出完整性')
+        # Keep the verified filters and result table inside the original
+        # viewport screenshot, including the empty-result state.
+        visible_scope = self.read('''(() => {
+            const nodes=document.querySelectorAll(%s), c=nodes.length===1?nodes[0]:null;
+            if(!c?.querySelector('input.date-input') || !c.querySelector('.next-table')) return false;
+            c.scrollIntoView({block:'center',behavior:'instant'});return true;
+        })()''' % json.dumps(self.coupon_scope), retry=False)
+        if visible_scope is not True:
+            raise ZiniaoBrowserError('交易历史截图区域已变化，无法保留结果证据')
+        self.browser.screenshot(self.store_id, screenshot_path, full_page=False)
         result = {'is_empty':state['empty'], 'has_download':not state['empty'], 'filters_verified':True,
                   'expected_count':count, 'start_date':start_date,'end_date':end_date,'country':self.country,
                   'currency':self.profile['currency'], 'state':state}
@@ -430,7 +445,7 @@ class LazadaMonthlyPageAdapter:
             result = self.wait(lambda: self.read('window.__hqylDownload.result'), '优惠券导出未返回可核实的文件，请检查下载后重试', timeout)
             data = base64.b64decode(result['base64'], validate=True)
             if len(data) != result['size'] or not data:
-                raise ZiniaoCliError('导出文件大小校验失败')
+                raise ZiniaoBrowserError('导出文件大小校验失败')
             ext = '.xlsx' if data.startswith(b'PK\x03\x04') else '.csv'
             path = Path(dest_path).with_suffix(ext)
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -439,7 +454,7 @@ class LazadaMonthlyPageAdapter:
             return path
         finally:
             # Restore hooks even on timeouts; never click Download again as a fallback.
-            if not self.cli.auth_failed:
+            if not self.browser.auth_failed:
                 self.read('''(() => {const s=window.__hqylDownload;if(s){URL.createObjectURL=s.origURL;HTMLAnchorElement.prototype.click=s.origClick;delete window.__hqylDownload;}return true;})()''')
 
     def trigger_coupon_download(self):

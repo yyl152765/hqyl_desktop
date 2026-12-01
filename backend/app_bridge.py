@@ -188,7 +188,7 @@ from backend.services.temu_fee_refund_gateway import TemuFeeRefundGateway
 from backend.services.temu_financial_gateway import TemuFinancialGateway
 from backend.services import balance_statistics, tax_declaration_service
 from backend.services import lazada_ads_monthly
-from backend.services.lazada_ads_monthly_cli import ZiniaoMonthlyCli
+from backend.services.lazada_ads_monthly_webdriver import ZiniaoMonthlyWebDriver
 from backend.services.temu_on_sale_gateway import TemuOnSaleGateway
 from backend.services import shopee_id_monthly_invoice
 from backend.services.shopee_id_invoice_gateway import ShopeeIdInvoiceGateway
@@ -200,7 +200,7 @@ from backend.update_service import (
 )
 
 
-APP_VERSION = "1.0.25"
+APP_VERSION = "1.0.26"
 APP_NAME = "寰球云联自动化平台"
 
 
@@ -4136,14 +4136,10 @@ class AppBridge:
         try:
             default_month = lazada_ads_monthly.get_default_month()
             default_out = str(lazada_ads_monthly.default_output_root())
-            cli_status = {"available": False, "profile": "", "error": None}
             try:
-                cli = ZiniaoMonthlyCli()
-                cli.ready()
-                cli_status["available"] = True
-                cli_status["profile"] = cli.profile
-            except Exception as exc:
-                cli_status["error"] = str(exc)
+                paths = ziniao_runtime_paths()
+            except Exception:
+                paths = {}
 
             return {
                 "ok": True,
@@ -4158,19 +4154,31 @@ class AppBridge:
                     {"code": "VN", "name": "越南 (VND)"},
                     {"code": "SG", "name": "新加坡 (SGD)"},
                 ],
-                "cli_status": cli_status,
+                "runtime": "ziniaowebdriver",
+                "client_installed": bool(paths.get("client_path")),
             }
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
     def preview_lazada_ads_monthly(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lazada_ads_monthly_lock:
+            if self._lazada_ads_monthly_active:
+                return {"ok": False, "error": "已有 Lazada 广告月报任务或预览正在运行，请完成后再预览"}
+            self._lazada_ads_monthly_active = True
         try:
-            service = lazada_ads_monthly.LazadaAdsMonthlyService()
-            validated = lazada_ads_monthly.validate_ads_monthly_request(payload)
-            res = service.preview_stores(validated)
+            with self.tasks.exclusive_operation():
+                request = self._payload_with_account(payload, "ziniao")
+                validated = lazada_ads_monthly.validate_ads_monthly_request(payload)
+                with ZiniaoMonthlyWebDriver(request) as browser:
+                    res = lazada_ads_monthly.LazadaAdsMonthlyService(browser).preview_stores(validated)
             return {"ok": True, **res}
+        except AccountRequiredError as exc:
+            return {"ok": False, "requires_account": True, "vendor": exc.vendor, "error": str(exc)}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+        finally:
+            with self._lazada_ads_monthly_lock:
+                self._lazada_ads_monthly_active = False
 
     def start_lazada_ads_monthly(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._lazada_ads_monthly_lock:
@@ -4178,7 +4186,10 @@ class AppBridge:
                 if self._lazada_ads_monthly_active:
                     raise ValueError("已有 Lazada 广告月报任务正在运行，请完成后再开始")
                 validated = lazada_ads_monthly.validate_ads_monthly_request(payload)
+                request = self._payload_with_account(payload, "ziniao")
                 self._lazada_ads_monthly_active = True
+            except AccountRequiredError as exc:
+                return {"ok": False, "requires_account": True, "vendor": exc.vendor, "error": str(exc)}
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
 
@@ -4188,9 +4199,10 @@ class AppBridge:
 
         def runner(progress_cb):
             try:
-                service = lazada_ads_monthly.LazadaAdsMonthlyService()
-                return service.run_batch(validated, progress_cb=lambda event: progress_cb(
-                    ' '.join(str(event.get(k) or '') for k in ('type', 'store_name', 'step', 'status', 'note')).strip()))
+                with ZiniaoMonthlyWebDriver(request) as browser:
+                    service = lazada_ads_monthly.LazadaAdsMonthlyService(browser)
+                    return service.run_batch(validated, progress_cb=lambda event: progress_cb(
+                        ' '.join(str(event.get(k) or '') for k in ('type', 'store_name', 'step', 'status', 'note')).strip()))
             finally:
                 release()
 
@@ -4199,7 +4211,9 @@ class AppBridge:
                 "Lazada 广告月报",
                 runner,
                 tool="lazada_ads_monthly",
-                context={"month": validated["month"]},
+                context={"month": validated["month"], "start_date": validated["start_date"],
+                         "end_date": validated["end_date"], "period_label": validated["period_label"],
+                         "account_id": request["account_id"]},
                 exclusive=True,
             )
             if not task.get("ok"):
@@ -4218,7 +4232,10 @@ class AppBridge:
             try:
                 if self._lazada_ads_monthly_active:
                     raise ValueError("已有 Lazada 广告月报任务正在运行，请完成后再重试")
+                request = self._payload_with_account(payload, "ziniao")
                 self._lazada_ads_monthly_active = True
+            except AccountRequiredError as exc:
+                return {"ok": False, "requires_account": True, "vendor": exc.vendor, "error": str(exc)}
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
 
@@ -4228,9 +4245,11 @@ class AppBridge:
 
         def runner(progress_cb):
             try:
-                service = lazada_ads_monthly.LazadaAdsMonthlyService()
-                return service.retry_batch(manifest_path, progress_cb=lambda event: progress_cb(
-                    ' '.join(str(event.get(k) or '') for k in ('type', 'store_name', 'step', 'status', 'note')).strip()))
+                with ZiniaoMonthlyWebDriver(request) as browser:
+                    service = lazada_ads_monthly.LazadaAdsMonthlyService(browser)
+                    return service.retry_batch(manifest_path, start_date=payload.get("start_date"),
+                                               end_date=payload.get("end_date"), progress_cb=lambda event: progress_cb(
+                        ' '.join(str(event.get(k) or '') for k in ('type', 'store_name', 'step', 'status', 'note')).strip()))
             finally:
                 release()
 
@@ -4239,7 +4258,7 @@ class AppBridge:
                 "Lazada 广告月报重试",
                 runner,
                 tool="lazada_ads_monthly",
-                context={"manifest_path": manifest_path},
+                context={"manifest_path": manifest_path, "account_id": request["account_id"]},
                 exclusive=True,
             )
             if not task.get("ok"):

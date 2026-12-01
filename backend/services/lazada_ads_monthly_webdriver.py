@@ -1,0 +1,164 @@
+"""Account-bound WebDriver transport for the monthly advertising report."""
+from __future__ import annotations
+
+import re
+import time
+import unicodedata
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from selenium.common.exceptions import NoSuchWindowException, TimeoutException
+from selenium.webdriver.common.keys import Keys
+
+from backend.core.ziniao_browser import ZiniaoBrowser, ZiniaoBrowserError
+from backend.core.ziniao_ip_check import ensure_ziniao_ip_check
+from backend.services.lazada_balance_login import PREFILLED_STATE_SCRIPT
+
+
+def normalize_store_name(name: str) -> str:
+    return re.sub(r'\s+', ' ', unicodedata.normalize('NFKC', str(name or ''))).strip()
+
+
+class ZiniaoMonthlyWebDriver(ZiniaoBrowser):
+    """Reuse desktop credentials, driver provisioning and verified store cleanup."""
+
+    def __init__(self, request: dict, **kwargs):
+        super().__init__(request, **kwargs)
+        self.expected_urls: dict[str, str] = {}
+
+    def identity_fingerprint(self) -> str:
+        return self.profile
+
+    def evaluate(self, store_id: str, script: str):
+        if self.auth_failed:
+            raise ZiniaoBrowserError('紫鸟账号登录已失效，本次任务已停止', auth=True)
+        driver = self.drivers.get(store_id)
+        try:
+            # Login can close its old tab. Rebind before dispatching a script,
+            # only when exactly one page of this store has the expected host.
+            if driver is not None and self.targets.get(store_id) not in driver.window_handles:
+                self.rebind_store_page(store_id)
+        except ZiniaoBrowserError:
+            raise
+        except Exception:
+            raise ZiniaoBrowserError('读取店铺页签状态失败') from None
+        return super().evaluate(store_id, script)
+
+    def list_stores(self) -> list[dict]:
+        rows = super().list_stores()
+        if not rows:
+            raise ZiniaoBrowserError('紫鸟未返回任何店铺目录，请核对当前账号和客户端网络后重新匹配')
+        for row in rows:
+            raw = self._raw_stores[row['store_id']]
+            row['site'] = str(raw.get('site') or raw.get('country') or '').strip()
+        return rows
+
+    @staticmethod
+    def match_store(requested_name: str, stores: list[dict]) -> dict:
+        target = normalize_store_name(requested_name)
+        matches = [s for s in stores if normalize_store_name(s['store_name']) == target]
+        if not target or not matches:
+            raise ZiniaoBrowserError(f'未找到店铺: {requested_name}，请核对所选紫鸟账号及完整名称')
+        if len(matches) != 1:
+            raise ZiniaoBrowserError(f'店铺名称 {requested_name} 对应多个店铺，无法唯一确认')
+        return matches[0]
+
+    def _check_ip(self, driver, detection_url: str) -> None:
+        ensure_ziniao_ip_check(driver, detection_url, timeout=180)
+
+    def open_store(self, store_id: str, store_name: str, entry_url: str = '') -> dict:
+        super().open_store({'store_id': store_id, 'store_name': store_name}, url=entry_url)
+        self.expected_urls[store_id] = entry_url
+        return {'reused': False}
+
+    def visit(self, store_id: str, url: str, timeout: int = 40) -> None:
+        driver = self._driver(store_id)
+        self.expected_urls[store_id] = url
+        try:
+            driver.set_page_load_timeout(timeout)
+            driver.get(url)
+        except TimeoutException:
+            # The page adapter verifies the resulting URL and loaded DOM. Never replay navigation.
+            pass
+        except Exception:
+            raise ZiniaoBrowserError('广告月报页面导航失败，请检查店铺连接') from None
+
+    def rebind_store_page(self, store_id: str, *, require_path: bool = False) -> str:
+        driver = self.drivers.get(store_id)
+        if driver is None:
+            raise ZiniaoBrowserError('店铺浏览器连接已失效')
+        expected = urlsplit(self.expected_urls.get(store_id, ''))
+        if not expected.hostname:
+            raise ZiniaoBrowserError('缺少已核实的目标页面')
+        previous = self.targets.get(store_id)
+        try:
+            matches = []
+            for handle in list(driver.window_handles):
+                try:
+                    driver.switch_to.window(handle)
+                    actual = urlsplit(driver.current_url)
+                except NoSuchWindowException:
+                    continue
+                if (actual.scheme == 'https' and actual.hostname == expected.hostname
+                        and not actual.username and not actual.password and actual.port in (None, 443)
+                        and (not require_path or actual.path.rstrip('/') == expected.path.rstrip('/'))):
+                    matches.append(handle)
+            if len(matches) != 1:
+                raise ZiniaoBrowserError('无法唯一确认同店铺的目标页面标签')
+            driver.switch_to.window(matches[0])
+            self.targets[store_id] = matches[0]
+            return matches[0]
+        except Exception as exc:
+            if previous in driver.window_handles:
+                driver.switch_to.window(previous)
+            if isinstance(exc, ZiniaoBrowserError):
+                raise
+            raise ZiniaoBrowserError('检查店铺页面标签失败') from None
+
+    def login_prefilled(self, store_id: str) -> bool:
+        try:
+            # Return only a boolean; credentials never cross the browser boundary.
+            state = self._driver(store_id).execute_script(PREFILLED_STATE_SCRIPT, False)
+            return isinstance(state, dict) and state.get('filled') is True
+        except Exception:
+            raise ZiniaoBrowserError('无法核实紫鸟自动填充状态') from None
+
+    def input_text(self, store_id: str, selector: str, text: str,
+                   clear: bool = True, timeout: int = 15, submit: bool = False) -> None:
+        try:
+            elements = self._driver(store_id).find_elements('css selector', selector)
+            if len(elements) != 1:
+                raise ZiniaoBrowserError('无法唯一定位可输入的页面控件')
+            element = elements[0]
+            deadline = time.monotonic() + timeout
+            # Date-picker popovers can still be fading in when their DOM has
+            # measurable bounds. Observe this exact node before dispatching;
+            # never resolve a positional selector again or replay the input.
+            while not (element.is_displayed() and element.is_enabled()):
+                if time.monotonic() >= deadline:
+                    raise ZiniaoBrowserError('页面输入控件尚不可操作，请检查日期控件或遮挡弹窗')
+                time.sleep(min(.1, max(0, deadline - time.monotonic())))
+            if time.monotonic() >= deadline:
+                raise ZiniaoBrowserError('页面输入控件等待超时，尚未执行输入')
+            element.click()
+            if clear:
+                element.send_keys(Keys.CONTROL, 'a')
+                element.send_keys(Keys.BACKSPACE)
+            element.send_keys(text)
+            if submit:
+                element.send_keys(Keys.ENTER)
+        except ZiniaoBrowserError:
+            raise
+        except Exception:
+            raise ZiniaoBrowserError('页面输入失败，请检查日期控件或遮挡弹窗') from None
+
+    def screenshot(self, store_id: str, save_path: Path | str,
+                   full_page: bool = False, timeout: int = 15) -> Path:
+        path = Path(save_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if not self._driver(store_id).save_screenshot(str(path)) or not path.is_file():
+                raise ValueError()
+            return path
+        except Exception:
+            raise ZiniaoBrowserError('原始页面截图保存失败') from None

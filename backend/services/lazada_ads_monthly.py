@@ -1,6 +1,6 @@
 """Lazada Ads Monthly Report batch service.
 
-Orchestrates multi-store serial collection, CLI interaction, page adapters,
+Orchestrates multi-store serial collection, WebDriver interaction, page adapters,
 coupon file downloading/parsing, Decimal spend formula calculation,
 evidence retention, manifest auditing, and Excel workbook delivery.
 """
@@ -22,8 +22,8 @@ from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
 
-from backend.core.ziniao_cli import ZiniaoCliError
-from backend.services.lazada_ads_monthly_cli import ZiniaoMonthlyCli, normalize_store_name
+from backend.core.ziniao_browser import ZiniaoBrowserError
+from backend.services.lazada_ads_monthly_webdriver import ZiniaoMonthlyWebDriver, normalize_store_name
 from backend.services.lazada_ads_monthly_download import (
     compute_sha256,
     DownloadError,
@@ -44,7 +44,8 @@ logger = logging.getLogger(__name__)
 
 SUPPORTED_COUNTRIES = ("AUTO", "PH", "MY", "TH", "ID", "VN", "SG")
 FORMULA_VERSION = "B-D-F_v1"
-SCHEMA_VERSION = "lazada_ads_monthly_v2"
+SCHEMA_VERSION = "lazada_ads_monthly_webdriver_v4"
+LEGACY_SCHEMA_VERSION = "lazada_ads_monthly_webdriver_v3"
 
 
 def get_default_month() -> str:
@@ -80,6 +81,31 @@ def calculate_month_dates(month_str: str) -> tuple[str, str]:
     return start_date, end_date
 
 
+def validate_date_range(start_date: Any, end_date: Any) -> tuple[str, str]:
+    """Validate an explicitly selected inclusive range of completed dates."""
+    if not start_date or not end_date:
+        raise ValueError('开始日期和结束日期必须同时提供')
+    values = []
+    for value in (start_date, end_date):
+        if not isinstance(value, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', value):
+            raise ValueError('日期格式必须为 YYYY-MM-DD')
+        try:
+            values.append(date.fromisoformat(value))
+        except ValueError as exc:
+            raise ValueError('请选择有效的开始日期和结束日期') from exc
+    if values[0] > values[1]:
+        raise ValueError('开始日期不能晚于结束日期')
+    if values[1] >= date.today():
+        raise ValueError('结束日期必须早于今天，仅支持已结束的日期')
+    return values[0].isoformat(), values[1].isoformat()
+
+
+def period_metadata(start_date: str, end_date: str) -> dict[str, str]:
+    return {'start_date': start_date, 'end_date': end_date,
+            'period_label': f'{start_date} 至 {end_date}',
+            'period_key': f'{start_date.replace("-", "")}-{end_date.replace("-", "")}'}
+
+
 def sanitize_filename(name: str) -> str:
     cleaned = re.sub(r'[\\/*?:"<>|]', "_", str(name or ""))
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
@@ -100,8 +126,13 @@ def validate_ads_monthly_request(payload: dict[str, Any]) -> dict[str, Any]:
     """Validate incoming request parameters."""
     if not isinstance(payload, dict):
         raise ValueError('请求必须是对象')
-    month = str(payload.get("month") or "").strip() or get_default_month()
-    start_date, end_date = calculate_month_dates(month)
+    if 'start_date' in payload or 'end_date' in payload:
+        start_date, end_date = validate_date_range(payload.get('start_date'), payload.get('end_date'))
+        # Compatibility label only. The explicit range controls all collection and validation.
+        month = start_date[:7]
+    else:
+        month = str(payload.get("month") or "").strip() or get_default_month()
+        start_date, end_date = calculate_month_dates(month)
 
     country = str(payload.get("country") or "AUTO").strip().upper()
     if country not in SUPPORTED_COUNTRIES:
@@ -130,19 +161,15 @@ def validate_ads_monthly_request(payload: dict[str, Any]) -> dict[str, Any]:
     if len(store_names) > 200:
         raise ValueError("单批次店铺数量上限为 200 家，请分批次执行")
 
-    cli_profile = str(payload.get("cli_profile") or "").strip()
-
     output_root_raw = payload.get("output_root")
     output_root = Path(output_root_raw).resolve() if output_root_raw else default_output_root()
 
     return {
         "schema": SCHEMA_VERSION,
         "month": month,
-        "start_date": start_date,
-        "end_date": end_date,
+        **period_metadata(start_date, end_date),
         "country": country,
         "store_names": store_names,
-        "cli_profile": cli_profile,
         "output_root": str(output_root),
     }
 
@@ -173,18 +200,27 @@ _BATCH_LOCK = threading.Lock()
 
 
 class LazadaAdsMonthlyService:
-    def __init__(self, cli: ZiniaoMonthlyCli | None = None):
-        self.cli = cli
+    def __init__(self, browser: ZiniaoMonthlyWebDriver):
+        self.browser = browser
 
-    def _resolve(self, cli, request):
-        stores = cli.list_stores()
+    def _resolve(self, browser, request):
+        stores = browser.list_stores()
         resolved, issues, ids = [], [], set()
         for name in request['store_names']:
             try:
-                st = cli.match_store(name, stores)
+                st = browser.match_store(name, stores)
                 if 'lazada' not in st.get('platform_name','').lower():
                     raise ValueError('目标不是 Lazada 店铺')
-                site = st.get('site','').upper() or detect_country_from_url_or_name('', st['store_name'])
+                raw_site = st.get('site','').upper()
+                site = raw_site if raw_site in SUPPORTED_COUNTRIES[1:] else detect_country_from_url_or_name('', raw_site)
+                if raw_site and not site:
+                    raise ValueError('店铺站点元数据无法核实，请核对后重试')
+                platform_site = detect_country_from_url_or_name('', st['platform_name'])
+                name_site = detect_country_from_url_or_name('', st['store_name'])
+                countries = {c for c in (site, platform_site, name_site) if c}
+                if len(countries) > 1:
+                    raise ValueError('店铺元数据、平台与名称的国家不一致，请核对后重试')
+                site = site or platform_site or name_site
                 get_site_profile(site)
                 if request['country'] != 'AUTO' and request['country'] != site:
                     raise ValueError('指定国家与店铺识别的站点不一致')
@@ -193,39 +229,42 @@ class LazadaAdsMonthlyService:
                 ids.add(st['store_id'])
                 resolved.append({'requested_name':name,'store_id':st['store_id'], 'store_name':st['store_name'],
                                  'platform':st['platform_name'],'country':site})
-            except (ValueError, ZiniaoCliError) as exc:
+            except (ValueError, ZiniaoBrowserError) as exc:
                 issues.append({'requested_name':name,'error':str(exc)})
         return resolved, issues
 
     def preview_stores(self, request):
         request = validate_ads_monthly_request(request)
-        cli = self.cli or ZiniaoMonthlyCli(profile=request['cli_profile'])
-        cli.ready()
-        resolved, issues = self._resolve(cli, request)
-        return {'ok':not issues,'matched_count':len(resolved),'matched':resolved,'issues':issues,'profile':cli.profile}
+        browser = self.browser
+        browser.ready()
+        resolved, issues = self._resolve(browser, request)
+        return {'ok':not issues,'matched_count':len(resolved),'matched':resolved,'issues':issues,'profile':browser.profile}
 
     def run_batch(self, request, progress_cb=None, is_cancelled=None):
         if not _BATCH_LOCK.acquire(blocking=False):
             raise ValueError('已有 Lazada 广告月报任务正在运行')
         try:
             request = validate_ads_monthly_request(request)
-            cli = self.cli or ZiniaoMonthlyCli(profile=request['cli_profile'])
-            cli.ready()
-            stores, issues = self._resolve(cli, request)
+            browser = self.browser
+            browser.prepare_task(progress=lambda note: progress_cb and progress_cb({'type':'runtime', 'note':note}))
+            stores, issues = self._resolve(browser, request)
             if issues:
                 raise ValueError('; '.join(f'{r["requested_name"]}: {r["error"]}' for r in issues))
             run_id = datetime.now().strftime('%Y%m%d_%H%M%S') + '_' + uuid4().hex[:6]
-            batch_dir = Path(request['output_root']) / 'Lazada广告月报' / request['month'] / run_id
+            batch_dir = Path(request['output_root']) / 'Lazada广告月报' / request['period_key'] / run_id
             batch_dir.mkdir(parents=True, exist_ok=False)
             manifest = {'schema_version':SCHEMA_VERSION,'formula_version':FORMULA_VERSION,'run_id':run_id,
                         'created_at':datetime.now().isoformat(),'month':request['month'],
-                        'start_date':request['start_date'],'end_date':request['end_date'],
-                        'country_scope':request['country'],'cli_profile':cli.profile,
-                        'account_fingerprint':cli.identity_fingerprint(), 'status':'pending',
-                        'stores':[{**s,'month':request['month'],'currency':get_site_profile(s['country'])['currency'],
+                        **period_metadata(request['start_date'], request['end_date']),
+                        'country_scope':request['country'],'account_profile':browser.profile,
+                        'runtime':'ziniaowebdriver',
+                        'account_fingerprint':browser.identity_fingerprint(), 'status':'pending',
+                        'stores':[{**s,'month':request['month'],
+                                   **period_metadata(request['start_date'], request['end_date']),
+                                   'currency':get_site_profile(s['country'])['currency'],
                                    'run_id':run_id,'status':'pending','attempt':0} for s in stores]}
             atomic_json(batch_dir/'manifest.json', manifest)
-            return self._execute(cli, batch_dir, manifest, progress_cb, is_cancelled)
+            return self._execute(browser, batch_dir, manifest, progress_cb, is_cancelled)
         finally:
             _BATCH_LOCK.release()
 
@@ -250,16 +289,26 @@ class LazadaAdsMonthlyService:
                     return False
             if not all(image_valid(Path(row[k])) for k in ('evidence_ads','evidence_affiliate','evidence_coupon')):
                 return False
+            expected_dates = [row['start_date'], row['end_date']]
+            metrics = json.loads(Path(row['metrics_path']).read_text(encoding='utf8'))
+            if any(metrics.get(kind, {}).get('dates') != expected_dates for kind in ('ads', 'affiliate')):
+                return False
+            coupon = metrics.get('coupon', {})
+            if [coupon.get('start_date'), coupon.get('end_date')] != expected_dates:
+                return False
             audit = json.loads(Path(row['parse_audit_path']).read_text(encoding='utf8'))
+            audit_dates = audit.get('filters', {}) if audit.get('verified_empty') is True else audit
+            if [audit_dates.get('start_date'), audit_dates.get('end_date')] != expected_dates:
+                return False
             if Decimal(audit['total_amount']) != values[2]:
                 return False
             if not row.get('raw_file') and not (audit.get('verified_empty') is True and values[2] == 0):
                 return False
             return True
-        except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
             return False
 
-    def _execute(self, cli, batch_dir, manifest, progress_cb, is_cancelled):
+    def _execute(self, browser, batch_dir, manifest, progress_cb, is_cancelled):
         (batch_dir/'logs').mkdir(exist_ok=True)
         def event(kind, **data):
             record = {'timestamp':datetime.now().isoformat(),'type':kind,**data}
@@ -276,7 +325,8 @@ class LazadaAdsMonthlyService:
         manifest['status'] = 'running'
         manifest.pop('error', None)
         atomic_json(manifest_path, manifest)
-        event('batch_start',run_id=manifest['run_id'],month=manifest['month'],stores_count=len(manifest['stores']))
+        event('batch_start',run_id=manifest['run_id'],
+              **period_metadata(manifest['start_date'], manifest['end_date']),stores_count=len(manifest['stores']))
         for idx, row in enumerate(manifest['stores'],1):
             if self._healthy(row,batch_dir):
                 event('store_reused',store_name=row['store_name'])
@@ -295,11 +345,11 @@ class LazadaAdsMonthlyService:
             atomic_json(manifest_path,manifest)
             stop = False
             try:
-                opened = cli.open_store(row['store_id'],row['store_name'],entry_url=f'https://{get_site_profile(row["country"])["host"]}/sponsor/solutions/ads/report/')
+                opened = browser.open_store(row['store_id'],row['store_name'],entry_url=f'https://{get_site_profile(row["country"])["host"]}/sponsor/solutions/ads/report/')
                 if isinstance(opened,dict):
                     row['window_reused'] = opened.get('reused')
                     atomic_json(manifest_path,manifest)
-                adapter = LazadaMonthlyPageAdapter(cli,row['store_id'],row['country'])
+                adapter = LazadaMonthlyPageAdapter(browser,row['store_id'],row['country'])
                 for kind,method,key in (('ads','collect_ads_spend','ads_spend'),('affiliate','collect_affiliate_spend','affiliate_spend')):
                     checkpoint()
                     event('store_step',store_name=row['store_name'],step=key)
@@ -327,7 +377,8 @@ class LazadaAdsMonthlyService:
                     raw = adapter.capture_coupon_download_blob(attempt/'raw'/'coupons.xlsx',timeout=45)
                     if not isinstance(raw, Path) or not raw.resolve().is_relative_to((attempt/'raw').resolve()):
                         raise DownloadError('导出文件未返回可核实的本批次路径')
-                    amount, parsed = parse_coupon_file(raw,manifest['month'],filters_verified=True,expected_count=filters['expected_count'],currency=row['currency'])
+                    amount, parsed = parse_coupon_file(raw, start_date=manifest['start_date'], end_date=manifest['end_date'],
+                                                       filters_verified=True,expected_count=filters['expected_count'],currency=row['currency'])
                     row['coupon_amount'],row['raw_file']=str(amount),str(raw)
                     audit=parsed.to_dict()
                 else:
@@ -359,11 +410,11 @@ class LazadaAdsMonthlyService:
                 row['note'],row['actual_spend']=str(exc),None
                 if row['status']=='cancelled':
                     manifest['status'],stop='cancelled',True
-                if isinstance(exc,ZiniaoCliError) and (exc.auth or getattr(exc,'code','') in ('WINDOW_LIMIT','WINDOW_STATE_UNVERIFIED')):
+                if (isinstance(exc,ZiniaoBrowserError) and exc.auth) or browser.cleanup_failed:
                     manifest['status'],stop='blocked',True
             finally:
                 try:
-                    cli.close_store(row['store_id'])
+                    browser.close_store(row['store_id'])
                 except Exception as exc:
                     row['status'],row['actual_spend']='failed',None
                     row['note'] += '; 窗口关闭未确认，已停止批次: '+str(exc)
@@ -376,7 +427,7 @@ class LazadaAdsMonthlyService:
         if manifest['status'] == 'running':
             statuses = [r['status'] for r in manifest['stores']]
             manifest['status']='success' if all(s=='success' for s in statuses) else ('partial' if 'success' in statuses else 'failed')
-        output = batch_dir/f'广告报表_{manifest["month"]}_{manifest["run_id"]}.xlsx'
+        output = batch_dir/f'广告报表_{manifest["period_key"]}_{manifest["run_id"]}.xlsx'
         try:
             export_ads_monthly_workbook(output,manifest['stores'],run_meta=manifest)
             manifest['workbook_path']=str(output)
@@ -389,33 +440,51 @@ class LazadaAdsMonthlyService:
         complete=manifest['status']=='success'
         return {'ok':complete,'is_complete':complete,'completion_message':manifest.get('error') or '仍有店铺未完成，请查看说明并重试',
                 'run_id':manifest['run_id'],'status':manifest['status'],'batch_dir':str(batch_dir),
+                **period_metadata(manifest['start_date'], manifest['end_date']),
                 'workbook_path':manifest['workbook_path'],'manifest_path':str(manifest_path),'stores':manifest['stores']}
 
-    def retry_batch(self, manifest_file, progress_cb=None, is_cancelled=None):
+    def retry_batch(self, manifest_file, progress_cb=None, is_cancelled=None, *, start_date=None, end_date=None):
         if not _BATCH_LOCK.acquire(blocking=False):
             raise ValueError('已有 Lazada 广告月报任务正在运行')
         try:
             path=Path(manifest_file).resolve()
             manifest=json.loads(path.read_text(encoding='utf8'))
-            if manifest.get('schema_version')!=SCHEMA_VERSION or manifest.get('formula_version')!=FORMULA_VERSION:
+            legacy = manifest.get('schema_version') == LEGACY_SCHEMA_VERSION
+            if manifest.get('schema_version') not in (SCHEMA_VERSION, LEGACY_SCHEMA_VERSION) or manifest.get('formula_version')!=FORMULA_VERSION:
                 raise ValueError('批次结构或公式版本不一致，请新建批次重新采集')
             if not manifest.get('stores') or len({s['store_id'] for s in manifest['stores']}) != len(manifest['stores']):
                 raise ValueError('批次店铺清单缺失或重复')
-            request=validate_ads_monthly_request({'month':manifest['month'],'country':manifest['country_scope'],
+            period_request = ({'month': manifest['month']} if legacy else
+                              {'start_date': manifest.get('start_date'), 'end_date': manifest.get('end_date')})
+            request=validate_ads_monthly_request({**period_request,'country':manifest['country_scope'],
                                                 'store_names':[s['requested_name'] for s in manifest['stores']]})
             if (request['start_date'],request['end_date']) != (manifest['start_date'],manifest['end_date']):
                 raise ValueError('批次日期范围已变化')
-            cli=self.cli or ZiniaoMonthlyCli(profile=manifest['cli_profile'])
-            if cli.profile != manifest['cli_profile'] or cli.identity_fingerprint() != manifest['account_fingerprint']:
-                raise ZiniaoCliError('重试账号与原批次不一致，请恢复原账号',auth=True)
-            cli.ready()
-            resolved,issues=self._resolve(cli,request)
-            original=[{k:s[k] for k in ('requested_name','store_id','store_name','platform','country')} for s in manifest['stores']]
-            if issues or resolved!=original:
-                raise ValueError('店铺映射或国家已变化，请新建批次重新预检')
+            if start_date is not None or end_date is not None:
+                if validate_date_range(start_date, end_date) != (request['start_date'], request['end_date']):
+                    raise ValueError('重试日期范围必须与原批次一致，请新建批次采集其他日期')
+            period = period_metadata(request['start_date'], request['end_date'])
+            if not legacy and any(manifest.get(key) != value for key, value in period.items()):
+                raise ValueError('批次日期范围标识不一致，请新建批次重新采集')
             for row in manifest['stores']:
                 if row.get('month') != manifest['month'] or row.get('run_id') != manifest['run_id']:
                     raise ValueError('店铺记录与原批次身份不一致')
-            return self._execute(cli,path.parent,manifest,progress_cb,is_cancelled)
+                if not legacy and any(row.get(key) != value for key, value in period.items()):
+                    raise ValueError('店铺记录与原批次日期范围不一致')
+            # Upgrade only a verified legacy whole-month range; never reinterpret it as a partial range.
+            manifest.update(period, schema_version=SCHEMA_VERSION)
+            for row in manifest['stores']:
+                row.update(period)
+            browser=self.browser
+            if manifest.get('runtime') != 'ziniaowebdriver':
+                raise ValueError('此批次不是 WebDriver 批次，请新建批次重新采集')
+            if browser.profile != manifest['account_profile'] or browser.identity_fingerprint() != manifest['account_fingerprint']:
+                raise ZiniaoBrowserError('重试账号与原批次不一致，请恢复原账号',auth=True)
+            browser.prepare_task(progress=lambda note: progress_cb and progress_cb({'type':'runtime', 'note':note}))
+            resolved,issues=self._resolve(browser,request)
+            original=[{k:s[k] for k in ('requested_name','store_id','store_name','platform','country')} for s in manifest['stores']]
+            if issues or resolved!=original:
+                raise ValueError('店铺映射或国家已变化，请新建批次重新预检')
+            return self._execute(browser,path.parent,manifest,progress_cb,is_cancelled)
         finally:
             _BATCH_LOCK.release()

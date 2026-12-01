@@ -293,6 +293,9 @@ class ZiniaoBrowser:
         self.catalog, self._raw_stores = catalog, raw
         return list(catalog.values())
 
+    def _check_ip(self, driver, detection_url: str) -> None:
+        ensure_ziniao_ip_check(driver, detection_url)
+
     def open_store(self, store: dict, *, url: str = ''):
         if self.cleanup_failed:
             raise ZiniaoBrowserError('上一店铺未确认关闭，已停止打开后续店铺')
@@ -342,7 +345,7 @@ class ZiniaoBrowser:
             # adapter; only its real success marker permits the launcher.
             phase = '代理 IP 检测'
             try:
-                ensure_ziniao_ip_check(driver, opened.get('ipDetectionPage'))
+                self._check_ip(driver, opened.get('ipDetectionPage'))
             except ZiniaoIPCheckError as error:
                 raise ZiniaoBrowserError(str(error)) from None
             phase = '店铺登录入口'

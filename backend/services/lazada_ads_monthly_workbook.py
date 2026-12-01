@@ -13,7 +13,7 @@ Columns A to H:
 Columns I to O:
   I: 站点
   J: 币种
-  K: 统计月份
+  K: 统计日期范围
   L: 状态
   M: 采集时间
   N: 说明
@@ -46,7 +46,7 @@ HEADERS = [
     "真实花费",
     "站点",
     "币种",
-    "统计月份",
+    "统计日期范围",
     "状态",
     "采集时间",
     "说明",
@@ -192,8 +192,12 @@ def create_ads_monthly_workbook(rows: list[dict[str, Any]], run_meta: dict[str, 
         # J: 币种
         _set_text_cell(sheet, row_idx, 10, data.get("currency") or "")
 
-        # K: 统计月份
-        _set_text_cell(sheet, row_idx, 11, data.get("month") or "")
+        # K: Record both inclusive endpoints; a compatibility month is not the selected range.
+        start = data.get('start_date') or (run_meta or {}).get('start_date')
+        end = data.get('end_date') or (run_meta or {}).get('end_date')
+        period_label = f'{start} 至 {end}' if start and end else data.get('period_label') or data.get('month') or ''
+        _set_text_cell(sheet, row_idx, 11, period_label)
+        sheet.column_dimensions['K'].width = 34
 
         # L: 状态
         status_raw = data.get("status") or "pending"
