@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import json
+from datetime import date
 from pathlib import Path
 import shutil
 import subprocess
@@ -273,9 +274,10 @@ class ShopeeIdMonthlyBridgeTests(TestCase):
     def test_invalid_payload_never_launches_and_store_mismatch_never_opens_store(self) -> None:
         occupied = self.root / "file.txt"
         occupied.write_text("occupied", encoding="utf-8")
+        today = date.today()
         for bad_payload in (
-            {"month": "2026-11", "store_names": "印尼046", "output_dir": str(self.root)},
-            {"month": "2027-01", "store_names": "印尼046", "output_dir": str(self.root)},
+            {"month": today.strftime("%Y-%m"), "store_names": "印尼046", "output_dir": str(self.root)},
+            {"month": f"{today.year + 1}-01", "store_names": "印尼046", "output_dir": str(self.root)},
             {"month": "2026-10", "store_names": "  \n ", "output_dir": str(self.root)},
             {"month": "2026-10", "store_names": "印尼046\n印尼046", "output_dir": str(self.root)},
             {"month": "2026-10", "store_names": "印尼046", "output_dir": str(occupied)},
