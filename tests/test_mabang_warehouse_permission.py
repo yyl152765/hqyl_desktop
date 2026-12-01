@@ -132,6 +132,8 @@ class MabangWarehousePermissionTests(unittest.TestCase):
 
     def test_mabang_login_finalizes_cross_domain_session(self) -> None:
         class FakeResponse:
+            status_code = 200
+
             def __init__(self, url, payload=None):
                 self.url = url
                 self._payload = payload
