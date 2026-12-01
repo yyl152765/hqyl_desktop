@@ -67,6 +67,29 @@ class PrincipalTests(unittest.TestCase):
                 for detail in (field, "PHP 1000", "1000.01"):
                     self.assertIn(detail, message)
 
+    def test_explicit_wait_disables_and_restores_store_wait_on_success_and_failure(self):
+        for checkout in (False, True):
+            for found in (True, False):
+                with self.subTest(checkout=checkout, found=found):
+                    self.driver.timeouts.implicit_wait = 60
+                    self.driver.implicitly_wait.reset_mock()
+                    self.driver.implicitly_wait.side_effect = lambda seconds: setattr(
+                        self.driver.timeouts, "implicit_wait", seconds
+                    )
+
+                    def find(by, xpath):
+                        self.assertEqual(self.driver.timeouts.implicit_wait, 0)
+                        return [price("₱1,000")] if found else []
+
+                    self.driver.find_elements.side_effect = find
+                    if found:
+                        self.assertEqual(self.verify(checkout=checkout), Decimal(1000))
+                    else:
+                        with self.assertRaises(RechargePrincipalError):
+                            self.verify(checkout=checkout)
+                    self.assertEqual(self.driver.implicitly_wait.call_args_list, [call(0), call(60)])
+                    self.assertEqual(self.driver.timeouts.implicit_wait, 60)
+
     def test_waits_for_custom_amount_to_replace_previous_default(self):
         previous, updated = price("₱500"), price("₱1,000")
         self.driver.find_elements.side_effect = [[previous], [updated]]

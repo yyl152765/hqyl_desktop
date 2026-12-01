@@ -34,6 +34,7 @@ from util.sms_otp_task_api import (
     wait_for_sms_otp_code,
 )
 from util.webdriver_util import WebdriverUtil
+from util.shopee_ads_money import ShopeeMoneyParseError, parse_shopee_money
 from util.yingdao_util import append_txt, create_directory, create_txt, read_txt,parse_amount
 from util import dingtalk_doc_api as dtd
 from implement.shopee.ads_expense_date_range import select_previous_7_days_expense_range
@@ -2170,12 +2171,19 @@ def recharge_ads(webdriver_util:WebdriverUtil,store_name,recharge_amount):
     except RechargePrincipalError as exc:
         return False, f"{store_name}: 充值广告费用二次校验异常。{exc}"
     payment_total_content = _wait_for_visible_text_by_xpaths(webdriver_util.driver, PAYMENT_TOTAL_FALLBACKS, timeout=10)
-    if not payment_total_content:
-        payment_total_content = "-"
-    else:
-        payment_total_content = _clean_currency_text(payment_total_content).strip()
-
     card_type = str(payment_card_type or "payoneer").strip().lower()
+    if card_type == "world":
+        try:
+            total = parse_shopee_money(payment_total_content, SITE_CODE)
+        except ShopeeMoneyParseError:
+            return False, f"{store_name}: WORLD 支付总额缺失或无法识别为单个 THB 金额，已停止提交支付。"
+        if total <= 0:
+            return False, f"{store_name}: WORLD 支付总额必须大于零，已停止提交支付。"
+        payment_total_content = format(total, "f")
+    elif payment_total_content:
+        payment_total_content = _clean_currency_text(payment_total_content).strip()
+    else:
+        payment_total_content = "-"
     target_card_xpaths = WORLD_CARD_NUMBER if card_type == "world" else BANK_NUMBER
     payment_method_ok, payment_method_msg = _ensure_credit_card_payment_selected(
         webdriver_util,

@@ -4,7 +4,8 @@ import json
 import logging
 import tempfile
 from pathlib import Path
-from unittest.mock import ANY, patch
+from contextlib import ExitStack, nullcontext
+from unittest.mock import ANY, Mock, call, patch
 
 
 SUPERBROWSER_ROOT = Path(__file__).resolve().parents[1] / "runtime" / "superbrowser_process"
@@ -141,6 +142,43 @@ class _CardWebdriverUtilStub:
 
 
 class ShopeeAdsRechargeWorldRuntimeTests(unittest.TestCase):
+    def test_world_requires_a_positive_local_checkout_total_before_submitting(self):
+        for module, valid, foreign in ((my_recharge, "RM1,060.75", "฿1,060.75"),
+                                       (th_recharge, "฿1,060.75", "RM1,060.75")):
+            for total in ("", "-", "0.00", "-1.00", "1,000 / 1,060.75", foreign, valid):
+                with self.subTest(site=module.SITE_CODE, total=total), ExitStack() as stack:
+                    browser = Mock()
+                    payment_button = Mock()
+                    browser.find_element.side_effect = lambda by, xpath: (
+                        payment_button if xpath == module.CONFIRM_BTN else Mock()
+                    )
+                    stack.enter_context(patch.object(module.time, "sleep"))
+                    stack.enter_context(patch.object(module, "close_alert"))
+                    stack.enter_context(patch.object(module, "payment_card_type", "world"))
+                    stack.enter_context(patch.object(module, "_wait_for_visible_element_by_xpaths"))
+                    stack.enter_context(patch.object(module, "wait_for_recharge_principal", return_value=1000))
+                    stack.enter_context(patch.object(module, "_get_optional_currency_text", return_value="60.75"))
+                    stack.enter_context(patch.object(module, "_wait_for_visible_text_by_xpaths", return_value=total))
+                    stack.enter_context(patch.object(module, "_ensure_credit_card_payment_selected", return_value=(True, "")))
+                    stack.enter_context(patch.object(module, "_select_payment_card", return_value=(True, "")))
+                    stack.enter_context(patch.object(module, "_TemporaryRemoteTimeout", side_effect=lambda _: nullcontext()))
+                    if module is th_recharge:
+                        stack.enter_context(patch.object(module, "_new_payment_confirmation_context",
+                                                         return_value={"existing_handles": ["checkout"]}))
+                    verification = stack.enter_context(patch.object(module, "_handle_worldfirst_id_check",
+                                                                    return_value=(False, "test verification")))
+                    success, message = module.recharge_ads(browser, "test shop", 1000)
+                    self.assertIs(success, False)
+                    clicks = browser.move_to_click.call_args_list.count(call(payment_button)) + payment_button.click.call_count
+                    if total == valid:
+                        self.assertEqual(clicks, 1)
+                        verification.assert_called_once()
+                        self.assertEqual(verification.call_args.args[3], "1060.75")
+                    else:
+                        self.assertIn("支付总额", message)
+                        self.assertEqual(clicks, 0)
+                        verification.assert_not_called()
+
     def test_dingtalk_doc_credentials_are_merged_in_memory_for_all_sites(self):
         for service in (id_service, th_service, ph_service, vn_service, my_service):
             settings = service.AdsRechargeSettings()

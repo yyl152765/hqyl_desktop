@@ -56,10 +56,14 @@ def wait_for_recharge_principal(
         last_read = f"页面本金 {actual}"
         return actual == expected
 
+    original_wait = driver.timeouts.implicit_wait
+    driver.implicitly_wait(0)
     try:
         WebDriverWait(driver, timeout).until(matches)
     except TimeoutException:
         raise RechargePrincipalError(
             f"{stage}本金校验失败（{field}），预期 {SITE_CURRENCY[site_code]} {expected}，{last_read}"
         ) from None
+    finally:
+        driver.implicitly_wait(original_wait)
     return expected

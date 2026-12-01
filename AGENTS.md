@@ -22,4 +22,13 @@
 
 ## 安装包发布
 
+### 员工完整版的数据库配置
+
+- 沿用 1.0.23（`1f2a5cb`）的完整构建流程。广告充值库和 ERP SKU 库的连接配置由维护机单独保管，`scripts/build.ps1` 调用 `scripts/builtin_ads_database.py` 解析并校验两个授权资源，将其随员工完整版交付。发布其他业务修复时保留此行为。
+- 完整构建可通过 `HQYL_ADS_DATABASE_RESOURCE` 和 `HQYL_ERP_SKU_DATABASE_RESOURCE` 指定仓库外的资源，默认从 `%LOCALAPPDATA%\HQYL\private-releases\current\` 解析。缺少任一资源时应补齐本机配置。常规发版保留资源校验、冻结程序数据库连接检查和全功能自检，勿使用 `-AllowMissingPrivateDatabases` 或 `-SkipLiveDatabaseCheck` 代替。
+- 沿用 1.0.24（`dd544cb`）的广告充值白名单检查，优先使用真实局域网 IPv4，排除代理 TUN 虚拟地址。与数据库无关的修复保持此逻辑。
+- 公开 Git、日志和验收文档只记录资源名称、包含状态和验证结果，连接值留在授权资源中。按实际安装包和当前渠道规则发布，如实标注内置配置。
+
+### OSS 发布顺序
+
 用户要求发版时，将已校验的四个更新文件发布到中台 OSS 的“自动化平台/”目录。沿用中台现有上传授权。先上传并读回核对带版本号的安装包和构建清单，再更新校验文件，最后发布 latest.json。通过员工使用的免登录地址下载整包核对 SHA-256 后再交付。
