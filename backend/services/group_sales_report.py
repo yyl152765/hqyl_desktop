@@ -466,8 +466,11 @@ def export_group_csv(
     if export_file.metadata.get("source") != "modern-product-sale-reports":
         from backend.core.mabang_sales_report_classic import verify_csv_rows
 
-        verify_csv_rows(client, rows, url=REPORT_URL, params=REPORT_PARAMS,
-                        form_data=form_data, referer=f"{BASE_URL}{REPORT_PAGE_PATH}", context=context)
+        note = verify_csv_rows(client, rows, url=REPORT_URL, params=REPORT_PARAMS,
+                               form_data=form_data, referer=f"{BASE_URL}{REPORT_PAGE_PATH}", context=context,
+                               export_snapshot=export_file.metadata.get("updateDateStr"))
+        if note:
+            _emit(progress, f"{group.name}：{note}")
 
     expected_days = (end_date - start_date).days + 1
     content = normalize_sales_csv(content, expected_days)

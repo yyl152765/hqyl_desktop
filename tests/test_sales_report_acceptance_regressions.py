@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import httpx
 import pytest
+from bs4 import BeautifulSoup
 
 from backend.core import mabang_sales_report as modern
 from backend.core.mabang_client import MabangApiError, MabangClient
@@ -205,6 +206,194 @@ def test_non_boundary_truncation_is_rejected(tmp_path):
     with patch.object(warehouse, "MAX_EXPORT_ATTEMPTS", 1), pytest.raises(MabangApiError, match="截断"):
         warehouse.export_month(client, tmp_path, job, 2026, 11)
     assert not list(tmp_path.glob("*.csv"))
+
+
+def classic_group_client(csv_rows, query_rows):
+    client = ClassicClient(query_rows, csv_content=sales_csv(csv_rows, classic_layout=True))
+    payload = page_payload(query_rows)
+    table = BeautifulSoup(payload["tableContent"], "html.parser")
+    # The classic page gives separate stock IDs to products sharing a visible SKU.
+    for stock_id, (record, tr) in enumerate(zip(query_rows, table.select("tr"), strict=True), start=1):
+        tr.select_one("a[data-stock-id]")["data-stock-id"] = str(record.get("_stock_id", stock_id))
+        item_id = table.new_tag("td", attrs={"data-field": "itemId", "data-test": ""})
+        item_id.string = record["item_id"]
+        tr.append(item_id)
+        daily_sales = table.new_tag("td", attrs={"data-field": "quantityAvg"})
+        daily_sales.string = record["平均单天销量"]
+        tr.append(daily_sales)
+    payload["tableContent"] = str(table)
+    client._post_sales_report = Mock(return_value=payload)
+    return client
+
+
+@pytest.mark.parametrize("csv_rows,query_rows,diagnostic", [
+    pytest.param(
+        [sales_row("SYNTH-AMOUNT", income="10")],
+        [sales_row("SYNTH-AMOUNT", income="10", **{"收入-订单金额": "10.0001"})],
+        r"订单金额=1", id="order-amount-only",
+    ),
+    pytest.param(
+        [sales_row("SYNTH-CSV-ONLY")],
+        [sales_row("SYNTH-QUERY-ONLY")],
+        r"SKU=1", id="different-sku",
+    ),
+    pytest.param(
+        [sales_row("SYNTH-SHARED", income="10", 毛利="2"),
+         sales_row("SYNTH-SHARED", income="30", 毛利="7")],
+        [sales_row("SYNTH-SHARED", income="10", 毛利="7"),
+         sales_row("SYNTH-SHARED", income="30", 毛利="2")],
+        "指标组合不同", id="same-sku-swapped-financial-pairs",
+    ),
+])
+def test_classic_group_equal_counts_report_private_safe_detail_difference(
+    tmp_path, csv_rows, query_rows, diagnostic
+):
+    client = classic_group_client(csv_rows, query_rows)
+    with pytest.raises(MabangApiError, match=diagnostic) as error:
+        group.export_group_csv(client, tmp_path, group.SalesGroup("合成组", "1"), "period", START, END)
+    message = str(error.value)
+    assert f"CSV={len(csv_rows)} 查询={len(query_rows)}" in message
+    assert "截断" not in message
+    for row in csv_rows + query_rows:
+        assert row["SKU"] not in message
+    assert not list(tmp_path.iterdir())
+
+
+def test_classic_group_allows_reordered_rows_with_the_same_sku(tmp_path):
+    rows = [sales_row("SYNTH-SHARED", income="10", 毛利="2"),
+            sales_row("SYNTH-SHARED", income="30", 毛利="7")]
+    client = classic_group_client(rows, list(reversed(rows)))
+    path = group.export_group_csv(client, tmp_path, group.SalesGroup("合成组", "1"), "period", START, END)
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        exported = [(row["SKU"], row["收入-订单金额"], row["毛利"]) for row in csv.DictReader(stream)]
+    assert exported == [("SYNTH-SHARED", "10", "2"), ("SYNTH-SHARED", "30", "7")]
+
+
+def deleted_group_rows():
+    csv_sku, page_sku = "SYNTH-CSV-ALIAS", "SYNTH-PAGE-ALIAS"
+    active_rows = [sales_row(csv_sku, income="20"), sales_row(page_sku, income="30")]
+    deleted = sales_row(
+        csv_sku, quantity="0", income="0", 商品中文名="", 商品英文名="", 主SKU="",
+        item_id="", NCM="", 状态="已删除", 创建时间="--", 销售员="--", 开发员="--",
+        统一成本价="0", 库存="0", 退款订单数="1", 退款商品数="1", 退款金额="12.3456",
+        毛利="-12.3456", **{"重量(单位:g)": "0", "毛利率%": "0"},
+    )
+    page_deleted = {**deleted, "SKU": page_sku, "主SKU": "--", "item_id": "--", "_stock_id": "0"}
+    return active_rows + [deleted], [row.copy() for row in active_rows] + [page_deleted]
+
+
+@pytest.mark.parametrize("item_id", ["--", ""])
+def test_classic_group_keeps_original_deleted_refund_and_both_active_products(tmp_path, item_id):
+    csv_rows, query_rows = deleted_group_rows()
+    query_rows[-1]["item_id"] = item_id
+    client = classic_group_client(csv_rows, query_rows)
+    messages = []
+    path = group.export_group_csv(client, tmp_path, group.SalesGroup("合成组", "1"), "period",
+                                  START, END, progress=messages.append)
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        exported = list(csv.DictReader(stream))
+    for key in ("SKU", "状态", "销售数量", "退款订单数", "退款商品数", "退款金额", "毛利"):
+        assert [row[key] for row in exported] == [row[key] for row in csv_rows]
+    assert any("退款" in message for message in messages)
+
+
+@pytest.mark.parametrize("csv_changes,query_changes", [
+    pytest.param({}, {"_stock_id": "99"}, id="nonzero-stock-id"),
+    pytest.param({}, {"退款金额": "12.3457"}, id="refund-differs-by-one-last-digit"),
+    pytest.param({}, {"item_id": "SYNTHETIC-ITEM"}, id="page-has-item"),
+    pytest.param({"商品中文名": "合成商品名称"}, {}, id="csv-has-product-name"),
+    pytest.param({"销售数量": "1"}, {"销售数量": "1"}, id="nonzero-sales-on-both-sides"),
+    pytest.param({}, {"支出-平台费": "0.0010"}, id="another-expense-differs"),
+    pytest.param({"支出-平台费": "1", "支出-合计": "1"}, {"支出-平台费": "1", "支出-合计": "1"},
+                 id="equal-non-refund-expense-on-both-sides"),
+    pytest.param({"毛利": "0"}, {"毛利": "0"}, id="zero-gross-despite-nonzero-refund"),
+])
+def test_classic_group_rejects_unproven_deleted_alias(tmp_path, csv_changes, query_changes):
+    csv_rows, query_rows = deleted_group_rows()
+    csv_rows[-1].update(csv_changes)
+    query_rows[-1].update(query_changes)
+    with pytest.raises(MabangApiError):
+        group.export_group_csv(classic_group_client(csv_rows, query_rows), tmp_path,
+                               group.SalesGroup("合成组", "1"), "period", START, END)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("missing_product", [0, 1])
+def test_classic_group_alias_requires_both_displayed_skus_to_have_active_products(tmp_path, missing_product):
+    csv_rows, query_rows = deleted_group_rows()
+    del csv_rows[missing_product]
+    del query_rows[missing_product]
+    with pytest.raises(MabangApiError):
+        group.export_group_csv(classic_group_client(csv_rows, query_rows), tmp_path,
+                               group.SalesGroup("合成组", "1"), "period", START, END)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("product_index,csv_changes,query_changes", [
+    pytest.param(1, {"状态": "已删除"}, {}, id="only-csv-product-is-deleted"),
+    pytest.param(0, {}, {"状态": "已删除"}, id="only-page-product-is-deleted"),
+    pytest.param(1, {}, {"_stock_id": "-3"}, id="negative-stock-id"),
+    pytest.param(0, {}, {"_stock_id": "00"}, id="stock-id-with-only-zeroes"),
+    pytest.param(1, {}, {"_stock_id": "A12"}, id="nonnumeric-stock-id"),
+])
+def test_classic_group_alias_rejects_invalid_matching_product(tmp_path, product_index, csv_changes, query_changes):
+    csv_rows, query_rows = deleted_group_rows()
+    csv_rows[product_index].update(csv_changes)
+    query_rows[product_index].update(query_changes)
+    with pytest.raises(MabangApiError, match="行数相同"):
+        group.export_group_csv(classic_group_client(csv_rows, query_rows), tmp_path,
+                               group.SalesGroup("合成组", "1"), "period", START, END)
+    assert not list(tmp_path.iterdir())
+
+
+def test_classic_warehouse_export_rejects_deleted_group_refund_alias(tmp_path):
+    csv_rows, query_rows = deleted_group_rows()
+    client = classic_group_client(csv_rows, query_rows)
+    job = warehouse.WarehouseSalesExportJob("u", "p", (), ("1",), "2026-11", "2026-11", tmp_path)
+    with patch.object(warehouse, "MAX_EXPORT_ATTEMPTS", 1), pytest.raises(MabangApiError, match="行数相同"):
+        warehouse.export_month(client, tmp_path, job, 2026, 11)
+    assert not list(tmp_path.iterdir())
+
+
+def test_classic_group_rejects_second_zero_id_even_if_its_refund_matches(tmp_path):
+    csv_rows, query_rows = deleted_group_rows()
+    csv_rows.append({**csv_rows[-1], "SKU": "SYNTH-SECOND-DELETED"})
+    query_rows.append({**query_rows[-1], "SKU": "SYNTH-SECOND-DELETED"})
+    with pytest.raises(MabangApiError):
+        group.export_group_csv(classic_group_client(csv_rows, query_rows), tmp_path,
+                               group.SalesGroup("合成组", "1"), "period", START, END)
+    assert not list(tmp_path.iterdir())
+
+
+def test_classic_group_rejects_second_deleted_csv_refund_matching_a_normal_page_product(tmp_path):
+    csv_rows, query_rows = deleted_group_rows()
+    second_sku = "SYNTH-OTHER-REFUND"
+    csv_rows.append({**csv_rows[-1], "SKU": second_sku})
+    query_rows.append(sales_row(second_sku, quantity="0", income="0", 毛利="-12.3456", _stock_id="77"))
+    with pytest.raises(MabangApiError, match="行数相同"):
+        group.export_group_csv(classic_group_client(csv_rows, query_rows), tmp_path,
+                               group.SalesGroup("合成组", "1"), "period", START, END)
+    assert not list(tmp_path.iterdir())
+
+
+def test_classic_group_deleted_alias_cannot_hide_an_active_product_amount_change(tmp_path):
+    csv_rows, query_rows = deleted_group_rows()
+    query_rows[0]["收入-订单金额"] = "20.0001"
+    with pytest.raises(MabangApiError, match="订单金额"):
+        group.export_group_csv(classic_group_client(csv_rows, query_rows), tmp_path,
+                               group.SalesGroup("合成组", "1"), "period", START, END)
+    assert not list(tmp_path.iterdir())
+
+
+def test_classic_group_deleted_alias_requires_consistent_available_snapshots(tmp_path):
+    csv_rows, query_rows = deleted_group_rows()
+    client = classic_group_client(csv_rows, query_rows)
+    source = client.download_product_sales_report_csv()
+    source.metadata["updateDateStr"] = "earlier-than-the-query"
+    client.download_product_sales_report_csv = Mock(return_value=source)
+    with pytest.raises(MabangApiError):
+        group.export_group_csv(client, tmp_path, group.SalesGroup("合成组", "1"), "period", START, END)
+    assert not list(tmp_path.iterdir())
 
 
 def test_group_missing_columns_and_warehouse_bad_quantity_cannot_succeed(tmp_path):

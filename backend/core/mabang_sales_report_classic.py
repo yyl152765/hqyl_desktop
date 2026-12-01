@@ -9,6 +9,7 @@ import hashlib
 import json
 import re
 from collections import Counter
+from copy import deepcopy
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterator
 
@@ -187,36 +188,133 @@ SINGLE_COLUMNS = {"主SKU": "salesSkuNewId", "状态": "status", "统一成本�
                   "退款率%": "returnRate", "毛利": "gross", "毛利率%": "grossRate"}
 
 
-def table_sales_row(row: Tag) -> dict[str, str]:
+def table_sales_row(row: Tag, context: str = "商品仓库报表") -> dict[str, str]:
     result = {"SKU": row_sku(row)}
     for column, field in SINGLE_COLUMNS.items():
-        result[column] = field_text(row, field, "商品仓库报表")
+        result[column] = field_text(row, field, context)
     for field, columns in (("income", INCOME_COLUMNS), ("expenditure", EXPENSE_COLUMNS)):
         cells = row.find_all("td", attrs={"data-field": field})
         if len(cells) != len(columns):
-            raise MabangApiError(f"商品仓库报表 {field} 列结构不完整")
+            raise MabangApiError(f"{context} {field} 列结构不完整")
         result.update(zip(columns, (cell.get_text(" ", strip=True) for cell in cells)))
     product = row.find("a", attrs={"data-stock-id": True})
     if product is None:
-        raise MabangApiError("商品仓库报表缺少商品身份")
+        raise MabangApiError(f"{context}缺少商品身份")
     info = product.find_parent("td")
     names = info.select("p[title]")
     if len(names) != 2:
-        raise MabangApiError("商品仓库报表商品名称结构无效")
+        raise MabangApiError(f"{context}商品名称结构无效")
     result["商品中文名"], result["商品英文名"] = (cell.get("title", "") for cell in names)
     return result
 
 
+def _same_deleted_refund(csv_row: dict[str, str], query_row: Tag, context: str) -> bool:
+    """Check the classic zero-ID refund's entire product and financial signature."""
+    page = table_sales_row(query_row, context)
+    if page["状态"] != "已删除" or page["商品中文名"] or page["商品英文名"]:
+        return False
+    for field in ("itemId", "salesSkuNewId"):
+        cell = query_row.find("td", attrs={"data-field": field})
+        if cell is None or cell.get("data-test") or cell.get_text(" ", strip=True) not in {"", "--"}:
+            return False
+    for column in ("创建时间", "销售员", "开发员"):
+        if csv_row[column].strip() != "--" or page[column] != "--":
+            return False
+
+    # A zero stock ID cannot identify a sale. Only the observed refund-only
+    # shape is comparable, including costs, all fees, rates and signed gross.
+    refund_fields = {"退款订单数", "退款商品数", "退款金额", "毛利"}
+    numeric = ("统一成本价", "重量(单位:g)", "库存", "关联订单数", "销售数量", *INCOME_COLUMNS,
+               *EXPENSE_COLUMNS, "支出-VAT税费", "退款订单数", "退款商品数", "退款金额", "退款率%", "毛利", "毛利率%")
+    for column in numeric:
+        amount = decimal_cell(page[column], context)
+        if amount != decimal_cell(csv_row[column], context) or (amount and column not in refund_fields):
+            return False
+    refund = decimal_cell(page["退款金额"], context)
+    if (decimal_cell(page["退款订单数"], context) <= 0 or decimal_cell(page["退款商品数"], context) <= 0
+            or not refund or decimal_cell(page["毛利"], context) != -refund):
+        return False
+    if decimal_cell(field_text(query_row, "quantityAvg", context), context):
+        return False
+    return all(not decimal_cell(csv_row[k], context) for k in ("平均单天销量", "平均销售价格")
+               if csv_row.get(k, "").strip())
+
+
 def verify_csv_rows(client: Any, rows: list[dict[str, str]], *, url: str, params: dict,
-                    form_data: Any, referer: str, context: str) -> None:
+                    form_data: Any, referer: str, context: str, export_snapshot: str | None = None) -> str | None:
     """Compare the complete SKU multiset and financial values, for any row count."""
     columns = (("销售数量", "quantity"), ("收入-订单金额", "income"), ("毛利", "gross"))
-    expected = Counter((r["SKU"].strip(), *(decimal_cell(r[c], context) for c, _ in columns)) for r in rows)
+    deleted_without_master = []
+    if params.get("mod") == "reports.countryReports":
+        deleted_without_master = [
+            r for r in rows if r["状态"].strip() == "已删除"
+            and not any(r[k].strip() for k in ("商品中文名", "商品英文名", "主SKU", "item_id", "NCM"))
+        ]
+    allow_refund_check = len(deleted_without_master) == 1
+    normal_statuses = {"正常销售", "正常"}
+    expected: Counter = Counter()
+    normal_product_keys = set()
+    for r in rows:
+        key = (r["SKU"].strip(), *(decimal_cell(r[c], context) for c, _ in columns))
+        expected[key] += 1
+        if allow_refund_check and r["状态"].strip() in normal_statuses:
+            normal_product_keys.add(key)
     actual: Counter = Counter()
+    matched_product_skus: set[str] = set()
+    zero_id_count = 0
+    zero_id_row = None
+    zero_id_key = None
     for payload, page_rows in iter_report_pages(client, url=url, params=params, form_data=form_data, referer=referer, context=context):
-        if report_total(payload, context) != len(rows):
-            raise MabangApiError(f"{context}导出被截断或行数不一致")
+        total = report_total(payload, context)
+        if total != len(rows):
+            raise MabangApiError(f"{context}导出行数与查询不一致，可能被截断（CSV={len(rows)} 查询={total}）")
+        query_snapshot = payload.get("updateDateStr")
+        if export_snapshot and query_snapshot and export_snapshot != query_snapshot:
+            allow_refund_check = False
         for row in page_rows:
-            actual[(row_sku(row), *(decimal_cell(field_text(row, f, context), context) for _, f in columns))] += 1
-    if expected != actual:
-        raise MabangApiError(f"{context}导出被截断或与筛选明细不一致: CSV={len(rows)} 查询={sum(actual.values())}")
+            product = row.find("a", attrs={"data-stock-id": True})  # validated by iter_report_pages
+            sku = product.get_text(" ", strip=True)
+            key = (sku, *(decimal_cell(field_text(row, f, context), context) for _, f in columns))
+            actual[key] += 1
+            if allow_refund_check:
+                stock_id = str(product["data-stock-id"])
+                if stock_id == "0":
+                    zero_id_count += 1
+                    if zero_id_count == 1:
+                        zero_id_key, zero_id_row = key, deepcopy(row)
+                elif key in normal_product_keys and stock_id.isascii() and stock_id.isdecimal() and stock_id.strip("0"):
+                    status = row.find("td", attrs={"data-field": "status"})
+                    if status is not None and status.get_text(" ", strip=True) in normal_statuses:
+                        matched_product_skus.add(sku)
+    if expected == actual:
+        return None
+
+    csv_only = expected - actual
+    query_only = actual - expected
+    if (allow_refund_check and zero_id_count == 1 and csv_only.total() == query_only.total() == 1
+            and zero_id_key in query_only and actual[zero_id_key] == 1):
+        csv_key = next(iter(csv_only))
+        csv_sku, query_sku = csv_key[0], zero_id_key[0]
+        if (expected[csv_key] == 1 and csv_sku != query_sku and csv_key[1:] == zero_id_key[1:]
+                and {csv_sku, query_sku} <= matched_product_skus):
+            candidate = deleted_without_master[0]
+            if candidate["SKU"].strip() == csv_sku and _same_deleted_refund(candidate, zero_id_row, context):
+                return "1 条已删除商品的历史退款在马帮两个来源显示不同 SKU。退款及毛利等数值已核对，报表保留官方 CSV 的原始 SKU 和金额。"
+
+    differences = []
+    for index, label in enumerate(("SKU", *(column for column, _ in columns))):
+        csv_keys, query_keys = Counter(), Counter()
+        for unmatched, keys in ((csv_only, csv_keys), (query_only, query_keys)):
+            for row_key, count in unmatched.items():
+                key = row_key[0] if index == 0 else (row_key[0], row_key[index])
+                keys[key] += count
+        difference = sum((csv_keys - query_keys).values())
+        if difference:
+            dimension = label if index == 0 else f"SKU+{label}"
+            differences.append(f"{dimension}={difference}")
+    diagnosis = ("各项单独核对一致，同一 SKU 下的指标组合不同"
+                 if not differences else "单侧差异行数：" + "，".join(differences))
+    raise MabangApiError(
+        f"{context}导出行数相同但与筛选明细不一致（CSV={len(rows)} 查询={sum(actual.values())}），"
+        f"各有 {sum(csv_only.values())} 行未匹配。{diagnosis}"
+    )
