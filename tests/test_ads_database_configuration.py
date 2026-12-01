@@ -133,3 +133,35 @@ class AdsDatabaseConfigurationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "连接配置不完整"):
                     database.connection_parameters()
             builtin.assert_not_called()
+
+    def test_machine_candidate_ips_prefers_real_ips_over_proxy_tun(self):
+        with patch.object(database, "_local_host_ipv4s", return_value=["1.1.1.28", "172.19.48.1", "198.18.0.1"]):
+            self.assertEqual(database.machine_candidate_ips("198.18.0.1"), ["1.1.1.28", "172.19.48.1"])
+        with patch.object(database, "_local_host_ipv4s", return_value=["198.18.0.1"]):
+            self.assertEqual(database.machine_candidate_ips("198.18.0.1"), ["198.18.0.1"])
+
+    def test_authorized_machine_matches_lan_ip_when_proxy_tun_is_primary(self):
+        connection = MagicMock()
+        cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.fetchall.return_value = [("1.1.1.28", "all", True, True)]
+        context = {"ip": "198.18.0.1", "computer_name": "DESKTOP-F6O165R", "windows_username": "Mayn"}
+        with patch.object(database, "_local_host_ipv4s", return_value=["1.1.1.28", "172.19.48.1", "198.18.0.1"]), \
+                patch.object(database, "connect_runtime_database", return_value=connection):
+            result = database.authorized_machine(context, "id", "sheet")
+        self.assertEqual(result["ip"], "1.1.1.28")
+        self.assertEqual(cursor.execute.call_args.args[1], (["1.1.1.28", "172.19.48.1"],))
+
+    def test_authorized_machine_denies_unlisted_or_disallowed_mode_with_ip_hint(self):
+        connection = MagicMock()
+        cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.fetchall.return_value = [("1.1.1.28", "th,ph", True, False)]
+        context = {"ip": "198.18.0.1", "computer_name": "DESKTOP-F6O165R", "windows_username": "Mayn"}
+        with patch.object(database, "_local_host_ipv4s", return_value=["1.1.1.28", "198.18.0.1"]), \
+                patch.object(database, "connect_runtime_database", return_value=connection):
+            with self.assertRaisesRegex(PermissionError, "1.1.1.28"):
+                database.authorized_machine(context, "id", "sheet")
+            with self.assertRaisesRegex(PermissionError, "1.1.1.28"):
+                database.authorized_machine(context, "th", "custom")
+            cursor.fetchall.return_value = []
+            with self.assertRaisesRegex(PermissionError, "1.1.1.28"):
+                database.authorized_machine(context, "th", "sheet")

@@ -1,9 +1,11 @@
 """Connection settings shared by Shopee recharge controls and store synchronization."""
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
+import socket
 from contextlib import closing
 from pathlib import Path
 
@@ -21,6 +23,7 @@ GUARD_TABLES = (
 RETIRED_HOSTS = {"rpa.whhqyl.com.cn", "47.112.20.68"}
 BUILTIN_CONNECTION_PATH = Path(__file__).with_name("resources") / "ads_database.json"
 CONNECTION_FIELDS = {"host", "port", "dbname", "user", "password", "sslmode", "sslrootcert"}
+_PROXY_TUN_NETWORK = ipaddress.IPv4Network("198.18.0.0/15")
 
 
 def builtin_connection_settings(path: Path | None = None) -> dict:
@@ -149,17 +152,66 @@ def prepare_runtime_database() -> None:
         raise ValueError("当前源码仍加载旧版充值模块，请先运行发布准备脚本。")
 
 
+def _local_host_ipv4s() -> list[str]:
+    try:
+        entries = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+    except OSError:
+        return []
+    return sorted({item[4][0] for item in entries if item and len(item) >= 5 and item[4]})
+
+
+def _usable_ipv4(raw: str) -> ipaddress.IPv4Address | None:
+    try:
+        address = ipaddress.IPv4Address(str(raw or "").strip())
+    except ipaddress.AddressValueError:
+        return None
+    if address.is_loopback or address.is_link_local or address.is_unspecified or address.is_multicast:
+        return None
+    return address
+
+
+def machine_candidate_ips(primary_ip: str = "") -> list[str]:
+    """Order real LAN/host IPv4s ahead of local proxy-TUN virtual addresses."""
+    primary_addr = _usable_ipv4(primary_ip)
+    regular: list[str] = []
+    if primary_addr is not None and primary_addr not in _PROXY_TUN_NETWORK:
+        regular.append(str(primary_addr))
+    for raw in _local_host_ipv4s():
+        addr = _usable_ipv4(raw)
+        if addr is not None and addr not in _PROXY_TUN_NETWORK:
+            text = str(addr)
+            if text not in regular:
+                regular.append(text)
+    if regular:
+        return regular
+    if primary_addr is not None:
+        return [str(primary_addr)]
+    return []
+
+
 def authorized_machine(context, site_code, mode):
-    with closing(connect_runtime_database()) as conn, conn.cursor() as cur:
-        cur.execute("SELECT allowed_sites, allow_dingtalk_recharge, allow_custom_recharge "
-                    "FROM tbl_fin_ads_recharge_ip_whitelist WHERE tenant_id=1 AND NOT archived AND ip=%s AND enabled", (context["ip"],))
-        row = cur.fetchone()
-    if row:
-        sites = {s.lower() for s in re.split(r"[,，;\s]+", row[0]) if s}
+    candidates = machine_candidate_ips(str(context.get("ip") or "").strip())
+    rows: dict[str, tuple] = {}
+    if candidates:
+        with closing(connect_runtime_database()) as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT ip, allowed_sites, allow_dingtalk_recharge, allow_custom_recharge "
+                "FROM tbl_fin_ads_recharge_ip_whitelist "
+                "WHERE tenant_id=1 AND NOT archived AND ip = ANY(%s::text[]) AND enabled",
+                (candidates,),
+            )
+            rows = {row[0]: row for row in cur.fetchall()}
+    for candidate_ip in candidates:
+        row = rows.get(candidate_ip)
+        if not row:
+            continue
+        sites = {s.lower() for s in re.split(r"[,，;\s]+", row[1]) if s}
         if ("all" in sites or site_code.lower() in sites) and (
-                (mode == "custom" and row[2]) or (mode == "sheet" and row[1])):
-            return dict(context, allowed_sites=row[0], allow_dingtalk_recharge=row[1], allow_custom_recharge=row[2])
-    raise PermissionError("当前电脑或充值方式未获得授权，请联系管理员。")
+                (mode == "custom" and row[3]) or (mode == "sheet" and row[2])):
+            return dict(context, ip=candidate_ip, allowed_sites=row[1],
+                        allow_dingtalk_recharge=row[2], allow_custom_recharge=row[3])
+    shown = ", ".join(candidates) or str(context.get("ip") or "").strip() or "未知"
+    raise PermissionError(f"当前电脑或充值方式未获得授权，请联系管理员。（本机IP: {shown}）")
 
 
 def private_site_settings(site_code):
