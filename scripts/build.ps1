@@ -3,6 +3,8 @@ param(
     [string]$Notes = '',
     [switch]$SkipDependencyInstall,
     [switch]$SkipInternalDependencies,
+    [switch]$AllowMissingPrivateDatabases,
+    [switch]$SkipLiveDatabaseCheck,
     [switch]$Check
 )
 
@@ -14,6 +16,8 @@ $ReleaseDir = Join-Path $Root "release"
 $OriginalSourceDateEpoch = $env:SOURCE_DATE_EPOCH
 $OriginalPythonHashSeed = $env:PYTHONHASHSEED
 $OriginalBuildProfile = $env:HQYL_BUILD_PROFILE
+$OriginalAdsDbResource = $env:HQYL_ADS_DATABASE_RESOURCE
+$OriginalErpDbResource = $env:HQYL_ERP_SKU_DATABASE_RESOURCE
 $BuildProfile = if ($SkipInternalDependencies) { 'limited' } else { 'full' }
 
 if (-not (Test-Path $Python)) {
@@ -45,6 +49,19 @@ foreach ($Dependency in @('superbrowser_process', 'mabang_process') | Where-Obje
     $EntryFile = Join-Path $DependencyPath $DependencyEntryFiles[$Dependency]
     if (-not (Test-Path -LiteralPath $EntryFile -PathType Leaf)) {
         $Missing += "Internal source: $EntryFile"
+    }
+}
+$ResolvedAdsDbResource = $null
+$ResolvedErpDbResource = $null
+if ($BuildProfile -eq 'full' -and -not $AllowMissingPrivateDatabases) {
+    $BuiltinDbScript = Join-Path $PSScriptRoot 'builtin_ads_database.py'
+    $ResolvedAdsDbResource = (& $Python $BuiltinDbScript --resolve ads_database.json --project-root $Root | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($ResolvedAdsDbResource)) {
+        $Missing += "Private ads database resource (set HQYL_ADS_DATABASE_RESOURCE or place ads_database.json under %LOCALAPPDATA%\HQYL\private-releases\current\)"
+    }
+    $ResolvedErpDbResource = (& $Python $BuiltinDbScript --resolve erp_sku_database.json --project-root $Root | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($ResolvedErpDbResource)) {
+        $Missing += "Private ERP SKU database resource (set HQYL_ERP_SKU_DATABASE_RESOURCE or place erp_sku_database.json under %LOCALAPPDATA%\HQYL\private-releases\current\)"
     }
 }
 if ($Missing.Count -gt 0) {
@@ -85,12 +102,40 @@ try {
     } else {
         Write-Host 'Building LIMITED edition. Features requiring the two internal projects will be unavailable.'
     }
+    if ($BuildProfile -eq 'full' -and -not $AllowMissingPrivateDatabases) {
+        $env:HQYL_ADS_DATABASE_RESOURCE = $ResolvedAdsDbResource
+        $env:HQYL_ERP_SKU_DATABASE_RESOURCE = $ResolvedErpDbResource
+    }
     & $Python -m PyInstaller --clean --noconfirm HQYLAutomation.spec
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller failed with exit code $LASTEXITCODE"
     }
 
     $FrozenExe = Join-Path $Root 'dist\HQYLAutomation\HQYLAutomation.exe'
+    if ($BuildProfile -eq 'full' -and -not $AllowMissingPrivateDatabases) {
+        & $Python (Join-Path $PSScriptRoot 'builtin_ads_database.py') --verify-bundled (Join-Path $Root 'dist\HQYLAutomation\_internal\backend\resources')
+        if ($LASTEXITCODE -ne 0) {
+            throw "Bundled private database resource verification failed with exit code $LASTEXITCODE"
+        }
+        if (-not $SkipLiveDatabaseCheck) {
+            $SavedDbEnv = @{}
+            foreach ($Item in Get-ChildItem Env: | Where-Object { $_.Name -eq 'HQYL_GUARD_DATABASE_URL' -or $_.Name -like 'HQYL_GUARD_DB_*' -or $_.Name -eq 'PGPASSWORD' }) {
+                $SavedDbEnv[$Item.Name] = $Item.Value
+                Remove-Item "Env:\$($Item.Name)" -ErrorAction SilentlyContinue
+            }
+            try {
+                $DbCheckProcess = Start-Process -FilePath $FrozenExe -ArgumentList @('--check-ads-database') -PassThru -Wait -WindowStyle Hidden
+                if ($DbCheckProcess.ExitCode -ne 0) {
+                    throw "Frozen application built-in ads database check failed with exit code $($DbCheckProcess.ExitCode)."
+                }
+            }
+            finally {
+                foreach ($Entry in $SavedDbEnv.GetEnumerator()) {
+                    Set-Item -Path "Env:\$($Entry.Key)" -Value $Entry.Value
+                }
+            }
+        }
+    }
     $CheckReport = Join-Path $Root "build\self_check_$(Get-Date -Format 'yyyyMMdd_HHmmss_fffffff').json"
     $CheckProcess = Start-Process -FilePath $FrozenExe -ArgumentList @('--self-check', "`"--self-check-report=$CheckReport`"") -PassThru -Wait -WindowStyle Hidden
     if ($CheckProcess.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $CheckReport)) {
@@ -140,5 +185,15 @@ finally {
         Remove-Item Env:\HQYL_BUILD_PROFILE -ErrorAction SilentlyContinue
     } else {
         $env:HQYL_BUILD_PROFILE = $OriginalBuildProfile
+    }
+    if ($null -eq $OriginalAdsDbResource) {
+        Remove-Item Env:\HQYL_ADS_DATABASE_RESOURCE -ErrorAction SilentlyContinue
+    } else {
+        $env:HQYL_ADS_DATABASE_RESOURCE = $OriginalAdsDbResource
+    }
+    if ($null -eq $OriginalErpDbResource) {
+        Remove-Item Env:\HQYL_ERP_SKU_DATABASE_RESOURCE -ErrorAction SilentlyContinue
+    } else {
+        $env:HQYL_ERP_SKU_DATABASE_RESOURCE = $OriginalErpDbResource
     }
 }

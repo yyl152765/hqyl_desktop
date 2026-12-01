@@ -12,7 +12,7 @@ from psycopg2 import sql
 from psycopg2.extras import execute_values
 
 
-MISSING_PASSWORD = "广告充值数据库连接配置不完整，请联系管理员运行安装目录 tools 下的 configure_ads_database.cmd。"
+MISSING_PASSWORD = "广告充值数据库连接配置不完整，请更新至包含内置配置的最新安装包或联系管理员。"
 GUARD_TABLES = (
     "tbl_fin_ads_recharge_ip_whitelist", "tbl_fin_ads_recharge_site_quota",
     "tbl_fin_ads_recharge_run_log", "tbl_fin_ads_recharge_store_log", "tbl_fin_ads_shop_browser",

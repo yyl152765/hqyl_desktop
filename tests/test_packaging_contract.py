@@ -95,6 +95,19 @@ class PackagingContractTests(unittest.TestCase):
         self.assertIn('$env:SOURCE_DATE_EPOCH = "946684800"', build_script)
         self.assertIn('$env:PYTHONHASHSEED = "0"', build_script)
 
+    def test_build_script_resolves_and_verifies_builtin_database_resources(self):
+        build_script = (PROJECT_ROOT / "scripts" / "build.ps1").read_text(encoding="utf-8")
+
+        for token in (
+            "builtin_ads_database.py",
+            "--resolve",
+            "--verify-bundled",
+            "--check-ads-database",
+            "HQYL_ADS_DATABASE_RESOURCE",
+            "HQYL_ERP_SKU_DATABASE_RESOURCE",
+        ):
+            self.assertIn(token, build_script)
+
     def test_release_packaging_rejects_invalid_versions(self):
         for version in (123, "", "../0.2.41", "0.2.41/../../outside", "0.2", "0.2.41-beta"):
             with self.subTest(version=version):
