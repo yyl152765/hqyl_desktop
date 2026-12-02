@@ -16,7 +16,7 @@ from uuid import uuid4
 from backend.config_store import AppSettings, BoundAccount, ConfigStore, default_date_range, ensure_output_directory
 from backend.output_paths import directory_scope_key, resolve_output_directories
 from backend.sidebar_preferences import SidebarPreferencesStore
-from backend.services import ph_cancel_refund_sync
+from backend.services import mabang_order_weight_export, ph_cancel_refund_sync
 from backend.services.kec_reconciliation import (
     inspect_kec_source_workbook,
     run_kec_reconciliation,
@@ -262,6 +262,10 @@ class AppBridge:
             "settings": _settings_payload(settings),
             "account_state": _account_state_payload(settings),
             "ph_cancel_refund_sync": resolve_output_directories(settings, ph_cancel_refund_sync.TOOL),
+            "mabang_order_weight_export": {
+                **mabang_order_weight_export.default_period(),
+                **resolve_output_directories(settings, mabang_order_weight_export.TOOL),
+            },
             "group_sales_report": {
                 "groups": get_group_options(),
             },
@@ -295,6 +299,13 @@ class AppBridge:
                     "key": "mabang_order_sku_export",
                     "name": "订单批量查询与 SKU 汇总",
                     "description": "导入订单编号，按编号批量查询订单并汇总唯一 SKU 清单。",
+                    "status": "ready",
+                    "vendor": "mabang",
+                },
+                {
+                    "key": mabang_order_weight_export.TOOL,
+                    "name": mabang_order_weight_export.TITLE,
+                    "description": "按发货时间、平台和站点导出订单重量、利润率和退货标识。",
                     "status": "ready",
                     "vendor": "mabang",
                 },
@@ -906,6 +917,36 @@ class AppBridge:
                 "order_count": len(job.order_numbers),
                 "source_file": str(request_payload.get("source_file") or ""),
                 "output_dir": str(job.output_dir),
+            },
+        )
+
+    def get_mabang_order_weight_platforms(self, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            request = self._payload_with_account(payload, "mabang")
+            platforms = mabang_order_weight_export.platform_options(request["username"], request["password"])
+            return {"ok": True, "account_id": request["account_id"], "platforms": platforms}
+        except AccountRequiredError as exc:
+            return {"ok": False, "requires_account": True, "vendor": exc.vendor, "error": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def start_mabang_order_weight_export(self, payload: dict[str, Any]) -> dict[str, Any]:
+        tool = mabang_order_weight_export.TOOL
+        try:
+            request = self._payload_with_account(payload, "mabang")
+            request.setdefault("output_dir", resolve_output_directories(self.config_store.load(), tool)["output_dir"])
+            job = mabang_order_weight_export.validate_job(request)
+            self.config_store.save({"tool_output_dirs": {directory_scope_key(tool): str(job.output_dir)}})
+        except AccountRequiredError as exc:
+            return {"ok": False, "requires_account": True, "vendor": exc.vendor, "error": str(exc)}
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        return self.tasks.start(
+            mabang_order_weight_export.TITLE, lambda progress: mabang_order_weight_export.run_export(job, progress),
+            tool=tool, context={
+                "account_id": request["account_id"], "start_time": job.start.isoformat(" "),
+                "end_time": job.end.isoformat(" "), "platform_ids": list(job.platform_ids),
+                "countries": list(job.countries), "output_dir": str(job.output_dir),
             },
         )
 

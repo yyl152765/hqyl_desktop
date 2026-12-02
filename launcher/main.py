@@ -36,6 +36,7 @@ PAGE_ENTRIES = {
     "warehouse-sales-export": "warehouse-sales-export.html",
     "ph-cancel-refund-sync": "ph-cancel-refund-sync.html",
     "mabang-order-sku-export": "mabang-order-sku-export.html",
+    "mabang-order-weight-export": "mabang-order-weight-export.html",
     "temu-shipping-channel": "temu-shipping-channel.html",
     "mabang-warehouse-permission": "mabang-warehouse-permission.html",
     "mabang-developer-permission": "mabang-developer-permission.html",
@@ -532,6 +533,16 @@ def self_check_cli() -> int:
 
 def main() -> None:
     import webview
+
+    if not getattr(sys, "frozen", False):
+        from scripts.generate_feature_owners import OwnerGenerationError, generate_feature_owners
+
+        try:
+            generate_feature_owners(ROOT)
+        except (OwnerGenerationError, OSError) as exc:
+            import warnings
+
+            warnings.warn(f"Feature owner labels could not be refreshed: {exc}", stacklevel=1)
 
     index_html = resolve_entry_html()
     icon_path = (

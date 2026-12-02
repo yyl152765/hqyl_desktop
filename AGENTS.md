@@ -1,5 +1,11 @@
 # hqyl_desktop 项目指引
 
+## 功能页负责人标签
+
+- 功能页负责人按页面文件首次新增的 Git author 判定，后续修复、合并和版本更新不转移归属；已提交的重命名须追溯原文件。
+- 公共页面头部统一显示负责人，源码启动和 PyInstaller 打包自动生成离线标签。新增页面沿用侧栏注册和 `HQYL.boot`，不要在页面中硬编码人员身份。
+- 作者邮箱与工号规则只保存在维护机本地 Git 配置，生成文件 `frontend/assets/feature-owners.generated.js` 仅用于本地预览和员工包，勿提交到公开 Git。配置和校验见 `docs/feature-owners.md`。
+
 ## 最新代码的固定来源
 
 - 本桌面项目的权威上游仓库是 **https://github.com/yyl152765/hqyl_desktop.git**，更新分支为 **main**。

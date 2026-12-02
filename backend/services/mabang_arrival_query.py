@@ -443,13 +443,14 @@ def parse_export_template(
     page_html: str,
     *,
     page_url: str = "",
+    context: str = "到货导出",
 ) -> ExportTemplate:
     """Discover hidden defaults and every export field from ``form#theform``."""
 
     soup = BeautifulSoup(page_html or "", "html.parser")
     form = soup.find("form", id="theform")
     if not isinstance(form, Tag):
-        raise MabangApiError("到货导出页面缺少 form#theform")
+        raise MabangApiError(f"{context}页面缺少 form#theform")
 
     hidden_defaults: list[tuple[str, str]] = []
     for input_node in form.find_all("input"):
@@ -471,12 +472,12 @@ def parse_export_template(
             continue
         label = _export_field_label(input_node)
         if not label:
-            raise MabangApiError(f"到货导出字段缺少名称: {code}")
+            raise MabangApiError(f"{context}字段缺少名称: {code}")
         seen_codes.add(code)
         fields.append(ExportField(code=code, label=label))
 
     if not fields:
-        raise MabangApiError("到货导出页面没有可用字段")
+        raise MabangApiError(f"{context}页面没有可用字段")
     return ExportTemplate(
         page_url=page_url,
         hidden_defaults=tuple(hidden_defaults),

@@ -11,6 +11,10 @@ from PyInstaller.utils.hooks import collect_all, collect_submodules
 project_root = Path(SPECPATH)
 sys.path.insert(0, str(project_root))
 from scripts.builtin_ads_database import release_connection_data, release_erp_sku_connection_data
+from scripts.generate_feature_owners import generate_feature_owners
+
+# Resolve first authors at build time; packaged apps only read the display IDs.
+generate_feature_owners(project_root)
 
 # Private builds receive the authorized connection from an explicit, untracked
 # file outside this source export. The public source contains no connection value.

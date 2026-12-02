@@ -41,6 +41,7 @@ settings.json
 *.key
 backend/resources/ads_database.json
 backend/resources/erp_sku_database.json
+frontend/assets/feature-owners.generated.js
 !frontend/assets/logo.png
 docs/requirements/**/*.xlsx
 docs/requirements/**/*.xls

@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>出库订单重量核查</title>
+    <link rel="icon" href="../assets/logo.png" />
+    <link rel="stylesheet" href="../assets/app.css?v=20260623-log-panel" />
+    <link rel="stylesheet" href="../assets/pages/mabang-order-weight-export.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside id="appSidebar" class="sidebar"></aside>
+      <main class="main">
+        <header class="page-header">
+          <div><div class="page-kicker">马帮流程 / 订单管理</div><h1>出库订单重量核查</h1></div>
+          <div id="taskBadge" class="status-pill idle">待运行</div>
+        </header>
+        <div class="layout-grid weight-layout">
+          <form id="weightForm" class="surface">
+            <div class="section-head"><div><h2>导出范围</h2><p>按发货时间查询全部订单状态，所选站点汇总到同一份 Excel。</p></div></div>
+            <div class="flow-account-bar">
+              <span class="flow-account-icon">M</span>
+              <span class="flow-account-copy"><small>马帮账号</small><strong data-active-account-name data-vendor="mabang">尚未绑定马帮账号</strong></span>
+              <a class="account-link-button" href="settings.html?focus=mabang">管理账号</a>
+            </div>
+            <div class="weight-fields">
+              <label><span>按整月填入</span><input id="weightMonth" type="month" /></label>
+              <div class="weight-times">
+                <label><span>发货开始时间（UTC+8）</span><input id="weightStart" type="datetime-local" step="1" required /></label>
+                <label><span>发货结束时间（UTC+8）</span><input id="weightEnd" type="datetime-local" step="1" required /></label>
+              </div>
+              <div>
+                <div class="weight-label"><strong>平台</strong><button id="refreshPlatforms" class="account-link-button" type="button">刷新平台</button></div>
+                <details id="platformPicker"><summary id="platformSummary">选择平台</summary><div id="weightPlatforms" class="weight-options"></div></details>
+                <p id="platformStatus" class="form-note" role="status"></p>
+              </div>
+              <fieldset><legend>店铺站点</legend>
+                <div id="weightCountries" class="weight-options">
+                  <label><input type="checkbox" value="TH" checked />泰国</label>
+                  <label><input type="checkbox" value="PH" />菲律宾</label>
+                  <label><input type="checkbox" value="MY" />马来西亚</label>
+                  <label><input type="checkbox" value="ID" />印尼</label>
+                  <label><input type="checkbox" value="VN" />越南</label>
+                </div>
+              </fieldset>
+              <div><label for="weightOutputDir">输出目录</label><div class="input-action"><input id="weightOutputDir" required /><button id="chooseWeightDir" class="secondary" type="button">选择</button></div></div>
+            </div>
+            <div class="actions"><button id="runWeightExport" class="primary" type="submit">导出订单 Excel</button></div>
+          </form>
+          <div class="right-stack">
+            <section class="surface">
+              <div class="section-head"><div><h2>导出结果</h2><p id="weightResult" role="status">店铺名、订单编号、商品总重量、重量、订单利润率、退货标识</p><p id="weightResultPeriod" hidden></p></div></div>
+              <div id="weightResultTable" hidden><table><thead><tr><th>发货月份</th><th>站点</th><th>店铺数</th><th>订单数</th></tr></thead><tbody id="weightRows"></tbody></table></div>
+              <div class="actions"><button id="openWeightFile" class="secondary compact-btn" type="button" disabled>打开 Excel</button><button id="openWeightDir" class="secondary compact-btn" type="button" disabled>打开文件夹</button></div>
+            </section>
+            <section class="surface log-surface">
+              <div class="section-head tight"><div><h2>运行日志</h2><p id="statusText">等待导出</p></div><button id="copyLogBtn" class="secondary compact-btn" type="button">复制日志</button></div>
+              <pre id="logBox" class="log-box" tabindex="0"></pre>
+            </section>
+          </div>
+        </div>
+      </main>
+    </div>
+    <div id="toast" class="toast hidden"></div>
+    <script src="../assets/common.js?v=20261202-weight"></script>
+    <script src="../assets/pages/mabang-order-weight-export.js?v=20261202-weight"></script>
+  </body>
+</html>

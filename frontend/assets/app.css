@@ -1196,6 +1196,36 @@ button:disabled {
   margin-bottom: 16px;
 }
 
+.page-header-meta {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  gap: 10px;
+  max-width: 100%;
+}
+
+.feature-owner-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border: 1px solid #dbe4ef;
+  border-radius: 8px;
+  background: #f8fafc;
+  color: #64748b;
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.feature-owner-badge strong {
+  color: #334155;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
 .task-tabs {
   display: flex;
   flex-wrap: wrap;

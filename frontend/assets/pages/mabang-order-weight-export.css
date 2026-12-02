@@ -1,0 +1,22 @@
+.weight-layout { align-items: start; }
+.weight-fields { display: grid; gap: 16px; padding: 18px; }
+.weight-fields > label { max-width: 220px; }
+.weight-times { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(205px, 100%), 1fr)); gap: 12px; }
+.weight-label { display: flex; align-items: center; justify-content: space-between; }
+.weight-fields legend, .weight-label strong, .weight-fields label[for] { font-size: 13px; font-weight: 700; }
+.weight-fields fieldset { margin: 0; padding: 0; border: 0; }
+.weight-fields legend, .weight-fields label[for] { margin-bottom: 7px; }
+.weight-fields details { border: 1px solid var(--border); border-radius: 7px; background: white; }
+.weight-fields summary { padding: 10px 12px; cursor: pointer; font-size: 14px; }
+.weight-fields details .weight-options { padding: 6px 12px 12px; }
+.weight-options { display: flex; flex-wrap: wrap; gap: 7px; }
+.weight-options label { display: inline-flex; align-items: center; gap: 7px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; cursor: pointer; }
+.weight-options label:has(:checked) { color: var(--blue); border-color: #aac8f5; background: var(--blue-soft); }
+#platformStatus { margin: 5px 0 0; }
+#weightResult { text-wrap: balance; }
+.weight-layout .right-stack .actions { padding-top: 8px; }
+#weightResultTable { max-height: 270px; overflow: auto; margin: 0 18px 16px; }
+#weightResultTable table { width: 100%; border-collapse: collapse; font-size: 13px; }
+#weightResultTable th, #weightResultTable td { padding: 7px 8px; border-bottom: 1px solid var(--border); text-align: left; }
+#weightResultTable th { color: var(--muted); background: var(--surface-soft); }
+.weight-layout .log-surface { height: clamp(230px, 36vh, 410px); }

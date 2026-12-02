@@ -12,6 +12,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 FRONTEND = ROOT / "frontend"
 PAGE_SCRIPTS = {
+    FRONTEND / "pages" / "mabang-order-weight-export.html": FRONTEND / "assets" / "pages" / "mabang-order-weight-export.js",
     FRONTEND / "pages" / "temu-financial-export.html": FRONTEND / "assets" / "pages" / "temu-financial-export.js",
     FRONTEND / "pages" / "temu-fee-refund-export.html": FRONTEND / "assets" / "pages" / "temu-fee-refund-export.js",
     FRONTEND / "pages" / "temu-financial-export.html": FRONTEND / "assets" / "pages" / "temu-financial-export.js",

@@ -10,6 +10,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from html.parser import HTMLParser
 from typing import Any, Callable, Sequence
 
 from bs4 import BeautifulSoup
@@ -272,37 +273,79 @@ def _request_order_json(
 # 店铺列表
 # ---------------------------------------------------------------------------
 
-def list_order_shops(client: MabangClient) -> list[OrderShopInfo]:
-    """从订单列表页面获取店铺列表。"""
+class _OrderFilterParser(HTMLParser):
+    """Read checkbox labels in one pass. Large accounts repeat thousands of shops in several menus."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.platforms: dict[str, str] = {}
+        self.shops: dict[str, OrderShopInfo] = {}
+        self.option: dict[str, str | None] = {}
+        self.label_text: list[str] | None = None
+        self.span_text: list[str] = []
+        self.span_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "label":
+            self.option = {}
+            self.label_text = []
+            self.span_text = []
+            self.span_depth = 0
+        elif tag == "input":
+            attributes = dict(attrs)
+            self.option = attributes if attributes.get("name") in ("platformId[]", "shopIdMultiple[]") else {}
+        elif tag == "span" and self.option:
+            if self.span_depth:
+                self.span_depth += 1
+            elif "text" in (dict(attrs).get("class") or "").split():
+                self.span_depth = 1
+                self.span_text = []
+
+    def handle_data(self, data: str) -> None:
+        if self.label_text is not None:
+            self.label_text.append(data)
+        if self.span_depth:
+            self.span_text.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "span" and self.span_depth:
+            self.span_depth -= 1
+            if not self.span_depth and self.label_text is None:
+                self._store_option()
+        if tag == "label":
+            self._store_option()
+            self.label_text = None
+
+    def _store_option(self) -> None:
+        option = self.option
+        key = _clean_text(option.get("value"))
+        if key:
+            name = _clean_text(" ".join(self.span_text or self.label_text or ()))
+            if name and option["name"] == "platformId[]":
+                self.platforms[key] = name
+            elif name and key not in self.shops:
+                self.shops[key] = OrderShopInfo(
+                    key, name, _clean_text(option.get("data-platform-id")),
+                    _clean_text(option.get("data-platform-name") or option.get("data-platformname")),
+                )
+        self.option = {}
+        self.span_text = []
+        self.span_depth = 0
+
+
+def list_order_filters(client: MabangClient) -> tuple[dict[str, str], list[OrderShopInfo]]:
+    """读取同一订单页上的平台和授权店铺，保留马帮分配的 ID。"""
     page_html = _get_order_page_html(client)
     _parse_order_context(client, page_html)
-    soup = BeautifulSoup(page_html, "html.parser")
-    shops: list[OrderShopInfo] = []
-    seen: set[str] = set()
+    parser = _OrderFilterParser()
+    parser.feed(page_html)
+    parser.close()
+    return parser.platforms, list(parser.shops.values())
 
-    for inp in soup.select("input[name='shopIdMultiple[]']"):
-        shop_id = _clean_text(inp.get("value"))
-        if not shop_id or shop_id in seen:
-            continue
-        label = inp.find_parent("label")
-        span = label.find("span", class_="text") if label else None
-        if span is None:
-            span = inp.find_next_sibling("span", class_="text")
-        shop_name = _clean_text(span.get_text(" ", strip=True)) if span else ""
-        if not shop_name and label is not None:
-            shop_name = _clean_text(label.get_text(" ", strip=True))
-        if not shop_name:
-            continue
-        seen.add(shop_id)
-        shops.append(
-            OrderShopInfo(
-                shop_id=shop_id,
-                shop_name=shop_name,
-                platform_id=_clean_text(inp.get("data-platform-id")),
-                platform_name=_clean_text(inp.get("data-platform-name") or inp.get("data-platformname")),
-            )
-        )
-    return shops
+
+def list_order_shops(client: MabangClient) -> list[OrderShopInfo]:
+    """从订单列表页面获取店铺列表。"""
+    return list_order_filters(client)[1]
 
 
 # ---------------------------------------------------------------------------
