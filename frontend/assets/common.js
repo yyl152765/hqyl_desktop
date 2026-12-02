@@ -68,7 +68,7 @@ const HQYL = (() => {
       { id: "temu_balance_statistics", href: "temu-balance-statistics.html", name: "余额统计", icon: "余", tag: "TEMU", category: "TEMU 财务", description: "当前账户总金额与指定月份待处理款项", keywords: "资金 月份 余额 财务 截图" },
       { id: "shopee_ads", href: "shopee-ads.html", name: "广告充值", icon: "充", tag: "Shopee", category: "Shopee 广告", description: "多站点店铺充值", keywords: "印尼 泰国 菲律宾 越南 马来西亚 马来 按表充值 营销" },
       { id: "shopee_id_monthly_invoice", href: "shopee-id-monthly-invoice.html", name: "印尼月度账单与税票下载", icon: "票", tag: "Shopee", category: "Shopee 印尼", description: "按月下载收入 Excel 与 Master / Tax Invoice PDF，优先复用导出历史", keywords: "Shopee 印尼 税票 Faktur Pajak Master Tax Invoice My Tax Invoices Income Released Excel PDF" },
-      { id: "lazada_withdrawal_statistics", href: "lazada-withdrawal-statistics.html", name: "提现统计", icon: "提", tag: "Lazada", category: "Lazada 财务", description: "Excel 与账单归档", keywords: "菲律宾 马来西亚 泰国 收入" },
+      { id: "lazada_withdrawal_statistics", href: "lazada-withdrawal-statistics.html", name: "跨境店铺提现统计", icon: "提", tag: "Lazada", category: "Lazada 财务", description: "四站月度登记与来源截图", keywords: "菲律宾 马来西亚 泰国 越南 跨境 提现 月度 截图" },
       { id: "lazada_balance_statistics", href: "lazada-balance-statistics.html", name: "余额统计", icon: "余", tag: "Lazada", category: "Lazada 财务", description: "多站点当前余额与处理中提现截图", keywords: "Income Balance Ads processing 菲律宾 马来西亚 泰国 印尼 越南 新加坡" },
       { id: "lazada_monthly_report", href: "lazada-monthly-report.html", name: "月度账单下载", icon: "月", tag: "Lazada", category: "Lazada 财务", description: "按月份批量下载账单", keywords: "泰国 马来西亚 菲律宾 月报" },
       { id: "lazada_ads_monthly", href: "lazada-ads-monthly.html", name: "Lazada 广告月报", icon: "告", tag: "Lazada", category: "Lazada 广告", description: "六站点广告、联盟及优惠券月报导出", keywords: "Lazada 广告 联盟 优惠券 真实花费 月报 支出 Spend" },
@@ -898,7 +898,7 @@ const HQYL = (() => {
       return { ...defaults, ...saved };
     };
     return {
-      async get_app_info() { return { ok: true, app: { name: "寰球云联自动化平台", version: "1.0.29" }, date_range: { start_date: "2026-06-01", end_date: "2026-06-23" }, settings: { output_dir: "C:\\Users\\Demo\\Desktop", vietnam_last_manifest_path: previewVietnamManifest ? previewManifestPath : "", rows_per_page: 500, update_manifest_url: "", captcha_username: "preview-user", captcha_password_configured: true, dingtalk: { app_key_configured: true, app_key_masked: "din****key", app_secret_configured: true, user_count: 1, operator_names: ["王小妹"] }, sales_group_ids: ["preview-group"], income_expense_category_ids: [], income_expense_warehouse_keys: [] }, account_state: accountState(), mabang_order_weight_export: { start_time: previousMonthEnd.slice(0, 7) + "-01 00:00:00", end_time: previousMonthEnd + " 23:59:59", output_dir: previewScopedDirs("mabang_order_weight_export").output_dir }, group_sales_report: { groups: [{ id: "preview-group", name: "示例小组" }] }, warehouse_sales_export: { month_range: { start_month: "2026-06", end_month: "2026-11" }, categories: [], warehouses: [], output_dir: previewScopedDirs("warehouse_sales_export").output_dir }, mabang_income_expense_report: { date_range: { start_date: "2026-07-01", end_date: "2026-07-31" }, categories: [{ id: "1038955", name: "lazada菲律宾", mabang_name: "lazada菲律宾" }], warehouses: [{ key: "1091307", name: "实速通", warehouse_ids: ["1091307"], mabang_names: ["莫斯科五号仓-实速通"], note: "" }, { key: "1100204", name: "印尼雅仓海外仓", warehouse_ids: ["1100204"], mabang_names: ["ID8803-雅仓海外仓"], note: "" }, { key: "1100500", name: "菲律宾雅仓海外仓", warehouse_ids: ["1100500"], mabang_names: ["PH8807-雅仓海外仓"], note: "" }, { key: "1096191", name: "马来雅仓海外仓", warehouse_ids: ["1096191"], mabang_names: ["MY8805-雅仓海外仓"], note: "" }] } }; },
+      async get_app_info() { return { ok: true, app: { name: "寰球云联自动化平台", version: "1.0.30" }, date_range: { start_date: "2026-06-01", end_date: "2026-06-23" }, settings: { output_dir: "C:\\Users\\Demo\\Desktop", vietnam_last_manifest_path: previewVietnamManifest ? previewManifestPath : "", rows_per_page: 500, update_manifest_url: "", captcha_username: "preview-user", captcha_password_configured: true, dingtalk: { app_key_configured: true, app_key_masked: "din****key", app_secret_configured: true, user_count: 1, operator_names: ["王小妹"] }, sales_group_ids: ["preview-group"], income_expense_category_ids: [], income_expense_warehouse_keys: [] }, account_state: accountState(), mabang_order_weight_export: { start_time: previousMonthEnd.slice(0, 7) + "-01 00:00:00", end_time: previousMonthEnd + " 23:59:59", output_dir: previewScopedDirs("mabang_order_weight_export").output_dir }, group_sales_report: { groups: [{ id: "preview-group", name: "示例小组" }] }, warehouse_sales_export: { month_range: { start_month: "2026-06", end_month: "2026-11" }, categories: [], warehouses: [], output_dir: previewScopedDirs("warehouse_sales_export").output_dir }, mabang_income_expense_report: { date_range: { start_date: "2026-07-01", end_date: "2026-07-31" }, categories: [{ id: "1038955", name: "lazada菲律宾", mabang_name: "lazada菲律宾" }], warehouses: [{ key: "1091307", name: "实速通", warehouse_ids: ["1091307"], mabang_names: ["莫斯科五号仓-实速通"], note: "" }, { key: "1100204", name: "印尼雅仓海外仓", warehouse_ids: ["1100204"], mabang_names: ["ID8803-雅仓海外仓"], note: "" }, { key: "1100500", name: "菲律宾雅仓海外仓", warehouse_ids: ["1100500"], mabang_names: ["PH8807-雅仓海外仓"], note: "" }, { key: "1096191", name: "马来雅仓海外仓", warehouse_ids: ["1096191"], mabang_names: ["MY8805-雅仓海外仓"], note: "" }] } }; },
       async get_latest_task_status(tool) { return tasks[tool] || { ok: false, empty: true }; },
       async get_task_status(id) { return Object.values(tasks).find((task) => task.id === id) || { ok: false, error: "任务不存在" }; },
       async get_lazada_campaign_download_info() {
@@ -1721,6 +1721,36 @@ const HQYL = (() => {
           previewVietnamManifest.status = "final_ready";
         }
         return startPreviewTask("vietnam_final_reconciliation", { output_file: "C:\\Preview\\越南Shopee收支核对_2026-05_preview.xlsx", store_summary_count: 12, unmatched_count: 2, manifest_path: "C:\\Preview\\manifest.json", run_dir: "C:\\Preview" });
+      },
+      async get_lazada_withdrawal_statistics_info() {
+        const now = new Date();
+        const previous = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+        return {
+          ok: true, preview: true,
+          default_month: `${previous.getFullYear()}-${String(previous.getMonth() + 1).padStart(2, "0")}`,
+          countries: [{ code: "PH", name: "菲律宾" }, { code: "MY", name: "马来西亚" }, { code: "TH", name: "泰国" }, { code: "VN", name: "越南" }],
+          dingtalk_configured: true, operator_names: ["演示操作人"], default_dingtalk_operator_name: "演示操作人",
+          client_path: "", webdriver_path: "",
+        };
+      },
+      async get_lazada_withdrawal_catalog(payload) {
+        const info = await this.get_lazada_withdrawal_statistics_info();
+        const stores = info.countries.filter((country) => (payload.countries || []).includes(country.code)).map((country) => ({
+          store_id: `preview-${country.code}`, store_name: `演示跨境${country.name}店铺`, country: country.code,
+        }));
+        return { ok: true, preview: true, stores, counts: Object.fromEntries(stores.map((store) => [store.country, 1])), pending: [{ store_name: "演示跨境待核对店铺", reason: "演示待核对项：国家标识冲突" }] };
+      },
+      async start_lazada_withdrawal_statistics(payload) {
+        const catalog = await this.get_lazada_withdrawal_catalog(payload);
+        const result = {
+          preview: true, month: payload.month, account_id: payload.account_id,
+          stores: catalog.stores.map((store) => ({ ...store, status: "preview", amount: "", usd_total: "", message: "界面演示，未查询 Lazada、未截图或登记在线表" })),
+          matched_store_count: catalog.stores.length, success_store_count: 0, output_file: "", output_dir: "",
+        };
+        const task = startPreviewTask("lazada_withdrawal_statistics", result);
+        task.context = { month: payload.month, account_id: payload.account_id, countries: payload.countries };
+        task.logs = ["界面演示，未读取实际店铺、未修改在线表或生成来源凭证。"];
+        return task;
       },
       async get_shopee_ads_info() { return { ok: true, sites: [{ code: "id", name: "印尼", label: "印尼" }, { code: "th", name: "泰国", label: "泰国" }, { code: "ph", name: "菲律宾", label: "菲律宾" }, { code: "vn", name: "越南", label: "越南" }, { code: "my", name: "马来", label: "马来" }], client_path: "C:\\Program Files\\Ziniao\\ziniao.exe", webdriver_path: "C:\\ziniaodriver" }; },
       async save_shopee_ads_config() { return { ok: true }; },

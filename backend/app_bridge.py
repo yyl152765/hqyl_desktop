@@ -200,7 +200,7 @@ from backend.update_service import (
 )
 
 
-APP_VERSION = "1.0.29"
+APP_VERSION = "1.0.30"
 APP_NAME = "寰球云联自动化平台"
 
 
@@ -367,8 +367,8 @@ class AppBridge:
                 },
                 {
                     "key": "lazada_withdrawal_statistics",
-                    "name": "Lazada 提现统计",
-                    "description": "菲律宾、马来提现流水 Excel 及泰国收入账单归档。",
+                    "name": "Lazada跨境店铺提现统计",
+                    "description": "菲律宾、马来西亚、泰国、越南跨境店铺月度提现登记及来源截图归档。",
                     "status": "ready",
                     "vendor": "ziniao",
                 },
@@ -1853,6 +1853,7 @@ class AppBridge:
                 "ok": True,
                 "countries": lazada_withdrawal_country_options(),
                 "period": lazada_withdrawal_default_period(),
+                "default_month": lazada_withdrawal_default_period()["start_date"][:7],
                 "operator_names": [binding.name for binding in settings.dingtalk.users],
                 "default_dingtalk_operator_name": (
                     settings.dingtalk.users[0].name if len(settings.dingtalk.users) == 1 else ""
@@ -1864,6 +1865,19 @@ class AppBridge:
                 "client_path": paths.get("client_path", ""),
                 "webdriver_path": paths.get("webdriver_path", ""),
             }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    @requires_internal_runtime
+    def get_lazada_withdrawal_catalog(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Read the authorized cross-border catalog without opening business pages."""
+        try:
+            from backend.services.lazada_withdrawal_batch import get_withdrawal_catalog
+            request = self._payload_with_account(payload, "ziniao")
+            with self.tasks.exclusive_operation():
+                return get_withdrawal_catalog(request)
+        except AccountRequiredError as exc:
+            return {"ok": False, "requires_account": True, "vendor": exc.vendor, "error": str(exc)}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -3382,7 +3396,7 @@ class AppBridge:
 
     @requires_internal_runtime
     def start_lazada_withdrawal_statistics(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """启动 Lazada 提现统计任务（异步）。"""
+        """启动 Lazada跨境店铺提现统计任务（异步）。"""
         try:
             settings = self.config_store.load()
             request_payload = self._payload_with_account(payload, "ziniao")
@@ -3419,9 +3433,12 @@ class AppBridge:
             return run_lazada_withdrawal_statistics(job, progress)
 
         return self.tasks.start(
-            f"Lazada{country_name}提现统计",
+            f"Lazada跨境店铺提现统计 {job.month or country_name}",
             runner,
             tool="lazada_withdrawal_statistics",
+            context={"month": job.month, "countries": list(job.countries),
+                     "account_id": job.account_id, "store_scope": job.store_scope},
+            exclusive=True,
         )
 
     def start_lazada_monthly_report(self, payload: dict[str, Any]) -> dict[str, Any]:

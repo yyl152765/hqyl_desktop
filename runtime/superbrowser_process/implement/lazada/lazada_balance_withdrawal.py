@@ -2359,6 +2359,14 @@ def _serialize_withdrawal_transaction_records(records, currency):
     return serialized
 
 
+def _serialized_money_decimal(value):
+    """Read this collector's plain or grouped decimal without guessing locale."""
+    text = str(value or "").strip()
+    if not re.fullmatch(r"(?:\d+|[1-9]\d{0,2}(?:,\d{3})+)(?:\.\d{1,2})?", text):
+        raise ValueError("Invalid serialized money")
+    return Decimal(text.replace(",", ""))
+
+
 def validate_transaction_record_consistency(record):
     """Prove summary counts and exported transaction rows describe one result."""
     if not isinstance(record, dict):
@@ -2424,14 +2432,14 @@ def validate_transaction_record_consistency(record):
                 if str(item.get("currency", "") or "").strip().upper() != currency:
                     return False, "逐笔明细币种与汇总币种不一致"
                 try:
-                    amount = Decimal(str(item.get("amount_abs", "") or ""))
+                    amount = _serialized_money_decimal(item.get("amount_abs"))
                 except (InvalidOperation, ValueError):
                     return False, "逐笔明细金额无效"
                 if not amount.is_finite() or amount <= 0:
                     return False, "逐笔明细金额不是有效正数"
                 total += amount
             try:
-                summary_amount = Decimal(str(record.get("amount", "") or ""))
+                summary_amount = _serialized_money_decimal(record.get("amount"))
             except (InvalidOperation, ValueError):
                 return False, "汇总金额无效"
             if not summary_amount.is_finite() or summary_amount != total:
@@ -2442,7 +2450,7 @@ def validate_transaction_record_consistency(record):
     return True, ""
 
 
-def collect_withdrawal_transaction_details(driver, country):
+def collect_withdrawal_transaction_details(driver, country, *, evidence_callback=None):
     """Collect every Withdrawal row and return an explicit completeness outcome."""
     log.info("Collecting all Balance Transactions / Withdrawal rows")
     scroll_to_balance_transactions(driver)
@@ -2466,7 +2474,10 @@ def collect_withdrawal_transaction_details(driver, country):
             "message": message,
         }
 
-    records, metadata = _collect_all_withdrawal_transaction_records(driver, country=country)
+    if evidence_callback is not None:
+        evidence_callback(phase="query", driver=driver, country=country)
+    evidence_options = {"evidence_callback": evidence_callback} if evidence_callback is not None else {}
+    records, metadata = _collect_all_withdrawal_transaction_records(driver, country=country, **evidence_options)
     record_count = len(records)
     candidate_count = int(metadata.get("candidate_count", 0) or 0)
     collection_complete = bool(metadata.get("complete"))
@@ -2543,6 +2554,8 @@ def collect_withdrawal_transaction_details(driver, country):
         }
 
     if collection_complete and candidate_count == 0 and _confirm_balance_transactions_empty_state(driver):
+        if evidence_callback is not None:
+            evidence_callback(phase="empty", driver=driver, country=country)
         log.info("Balance Transactions table explicitly confirms no Withdrawal rows")
         return {
             "outcome": "confirmed_empty",
@@ -2588,6 +2601,7 @@ def _collect_all_withdrawal_transaction_records(
     max_pages=BALANCE_COLLECTION_MAX_PAGES,
     max_scroll_steps=BALANCE_COLLECTION_MAX_SCROLL_STEPS,
     country="",
+    evidence_callback=None,
 ):
     """Traverse virtual scrolling and pagination, returning de-duplicated rows plus metadata."""
     records_by_key = {}
@@ -2600,6 +2614,8 @@ def _collect_all_withdrawal_transaction_records(
     complete = True
     root_found = True
     used_body_fallback = False
+    terminal_status = ""
+    last_scroll_status = ""
     deadline = time.monotonic() + BALANCE_COLLECTION_DEADLINE_SECONDS
 
     page_reset_ok, initial_page_snapshot = _reset_and_wait_balance_transactions_scroll(
@@ -2619,7 +2635,7 @@ def _collect_all_withdrawal_transaction_records(
         last_scroll_status = ""
         pending_snapshot = initial_page_snapshot
         initial_page_snapshot = None
-        for _ in range(max_scroll_steps):
+        for segment_index in range(1, max_scroll_steps + 1):
             if time.monotonic() >= deadline:
                 complete = False
                 log.warning("Balance Transactions collection exceeded the global deadline")
@@ -2650,6 +2666,14 @@ def _collect_all_withdrawal_transaction_records(
                 else:
                     records_by_key.setdefault(identity, record)
 
+            # Capture this exact rendered window before navigation. The callback
+            # must restore any temporary scroll used for evidence; failures are
+            # deliberately propagated so they cannot become a complete result.
+            if evidence_callback is not None:
+                evidence_callback(
+                    phase="window", driver=driver, country=country,
+                    snapshot=snapshot, page_index=pages, segment_index=segment_index,
+                )
             scroll_result = _advance_balance_transactions_virtual_scroll(driver)
             scroll_status = str(
                 scroll_result.get("status", "") if isinstance(scroll_result, dict) else scroll_result or ""
@@ -2701,6 +2725,7 @@ def _collect_all_withdrawal_transaction_records(
         next_status = str(
             next_result.get("status", "") if isinstance(next_result, dict) else next_result or ""
         ).lower()
+        terminal_status = next_status
         if next_status == "clicked":
             if not _wait_for_balance_transactions_page_change(
                 driver,
@@ -2779,7 +2804,7 @@ def _collect_all_withdrawal_transaction_records(
             len(weak_identity_keys),
         )
 
-    return list(records_by_key.values()), {
+    metadata = {
         "complete": complete,
         "pages": pages,
         "candidate_count": len(candidate_keys),
@@ -2788,7 +2813,15 @@ def _collect_all_withdrawal_transaction_records(
         "weak_identity_count": len(weak_identity_keys),
         "root_found": root_found,
         "used_body_fallback": used_body_fallback,
+        "terminal_status": terminal_status,
+        "last_scroll_status": last_scroll_status,
     }
+    if evidence_callback is not None:
+        evidence_callback(
+            phase="final" if complete else "diagnostic", driver=driver,
+            country=country, page_index=pages, metadata=metadata,
+        )
+    return list(records_by_key.values()), metadata
 
 
 def _wait_for_balance_transaction_rows_after_scroll(

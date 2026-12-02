@@ -49,6 +49,7 @@ PAGE_ENTRIES = {
     "bigseller-link-query": "bigseller-link-query.html",
     "erp-sku-earliest-store": "erp-sku-earliest-store.html",
     "lazada-monthly-report": "lazada-monthly-report.html",
+    "lazada-withdrawal-statistics": "lazada-withdrawal-statistics.html",
     "lazada-ads-monthly": "lazada-ads-monthly.html",
     "lazada-ads-data": "lazada-ads-data.html",
     "lazada-bill-detail": "lazada-bill-detail.html",
@@ -79,6 +80,83 @@ def resolve_entry_html(argv: list[str] | None = None) -> Path:
     if not entry_html.exists():
         raise RuntimeError(f"frontend entry not found: {entry_html}")
     return entry_html
+
+
+def _self_check_lazada_withdrawal(check_dir: Path) -> None:
+    """Check the frozen monthly path using only synthetic local fixtures."""
+    from datetime import date
+    import inspect
+    from PIL import Image
+    from alibabacloud_dingtalk.storage_1_0 import models as storage_models
+    from backend.services.lazada_withdrawal_archive import archive_withdrawal_evidence, archive_withdrawal_diagnostics
+    from backend.services.lazada_withdrawal_batch import get_withdrawal_catalog, run_monthly_withdrawal
+    from backend.services.lazada_withdrawal_catalog import build_crossborder_catalog
+    from backend.services.lazada_withdrawal_evidence import (
+        EvidenceCaptureError, WithdrawalEvidenceRecorder, _png_info, validate_evidence_manifest,
+    )
+    from backend.services.lazada_withdrawal_monthly import MonthlyWithdrawalRegistrar, month_period
+    from backend.services.lazada_withdrawal_statistics import _reference_modules, validate_lazada_withdrawal_payload
+
+    page = resolve_entry_html(["--page=lazada-withdrawal-statistics"])
+    script = ROOT / "frontend" / "assets" / "pages" / "lazada-withdrawal-statistics.js"
+    if not script.is_file() or "Lazada跨境店铺提现统计" not in page.read_text(encoding="utf-8"):
+        raise RuntimeError("Lazada withdrawal frontend resources are incomplete")
+    for function in (archive_withdrawal_evidence, archive_withdrawal_diagnostics, get_withdrawal_catalog,
+                     run_monthly_withdrawal, build_crossborder_catalog, WithdrawalEvidenceRecorder,
+                     validate_evidence_manifest, MonthlyWithdrawalRegistrar, storage_models.GetDentryRequest):
+        if not callable(function):
+            raise RuntimeError("Lazada withdrawal module entry point is incomplete")
+    _, runtime, _, _ = _reference_modules()
+    collector = getattr(runtime, "_collect_all_withdrawal_transaction_records", None)
+    if not callable(collector) or "evidence_callback" not in inspect.signature(collector).parameters:
+        raise RuntimeError("Lazada withdrawal bundled collector lacks evidence callbacks")
+
+    job = validate_lazada_withdrawal_payload(
+        {"username": "synthetic-self-check", "password": "synthetic-self-check", "store_scope": "all_crossborder"},
+        today=date(2027, 1, 15), default_output_root=str(check_dir),
+    )
+    countries = ("PH", "MY", "TH", "VN")
+    if (job.countries != countries or job.month != "2026-12" or job.store_names
+            or (job.start_date, job.end_date) != ("2026-12-01", "2026-12-31")
+            or not job.collect_evidence or not job.defer_archive
+            or month_period("2028-02") != ("2028-02-01", "2028-02-29")):
+        raise RuntimeError("Lazada withdrawal default month or country scope is invalid")
+    stores = [{"store_id": str(index), "store_name": "合成-LZ跨境" + name,
+               "platform_name": "Lazada - 全球(CN)"}
+              for index, name in enumerate(("菲律宾1", "马来西亚2", "泰国3", "越南主账号4", "主账号", "未识别店"), 1)]
+    catalog = build_crossborder_catalog(stores, countries=countries)
+    if (catalog["counts"] != dict.fromkeys(countries, 1)
+            or {row["store_id"] for row in catalog["selected"]} != {"1", "2", "3", "4"}
+            or {row["store_id"] for row in catalog["excluded"]} != {"5"}
+            or {row["store_id"] for row in catalog["pending"]} != {"6"}):
+        raise RuntimeError("Lazada withdrawal country/master-account catalog contract is invalid")
+
+    # These generated PNGs verify only local image/manifest integrity. They do
+    # not stand in for business evidence and are deleted with the self-check temp directory.
+    recorder = WithdrawalEvidenceRecorder(None, check_dir / "withdrawal", store_id="1",
+        store_name="synthetic-self-check", country="PH", start_date=job.start_date, end_date=job.end_date)
+    for phase in ("query", "empty", "final"):
+        picture = recorder.directory / f"{phase}.png"
+        with Image.new("RGB", (64, 32), "white") as image:
+            image.save(picture, "PNG")
+        recorder.screenshots.append({"path": picture.relative_to(recorder.store_dir).as_posix(),
+                                     **_png_info(picture), "phase": phase})
+    manifest = recorder.finalize({"outcome": "confirmed_empty", "collection_complete": True,
+        "empty_confirmed": True, "record_count": 0, "amount": "0.00", "currency": "PHP", "transaction_records": []})
+    if validate_evidence_manifest(manifest["manifest_path"])["complete"] is not True:
+        raise RuntimeError("Lazada withdrawal synthetic evidence manifest did not validate")
+    original = picture.read_bytes()
+    try:
+        picture.write_bytes(b"synthetic corrupted PNG")
+        try:
+            validate_evidence_manifest(manifest["manifest_path"])
+        except EvidenceCaptureError:
+            pass
+        else:
+            raise RuntimeError("Lazada withdrawal evidence did not reject a changed screenshot")
+    finally:
+        picture.write_bytes(original)
+    print("LAZADA_WITHDRAWAL_SELF_CHECK=passed; modules=5; countries=4; default_month=cross_year; master=excluded; evidence=verified")
 
 
 def self_check() -> int:
@@ -169,6 +247,8 @@ def self_check() -> int:
 
     with TemporaryDirectory(prefix="hqyl-self-check-") as temp_dir:
         check_dir = Path(temp_dir)
+        if current_profile()["name"] == "full":
+            _self_check_lazada_withdrawal(check_dir)
         # Exercise the shipped Lazada image/export dependencies using synthetic
         # data, including the blank amount that still requires processing proof.
         from PIL import Image as PillowImage

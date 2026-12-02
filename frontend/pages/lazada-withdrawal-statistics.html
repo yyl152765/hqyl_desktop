@@ -3,29 +3,34 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Lazada 提现统计</title>
+    <title>Lazada跨境店铺提现统计</title>
     <link rel="icon" type="image/png" href="../assets/logo.png" />
     <link rel="stylesheet" href="../assets/app.css?v=20260623-log-panel" />
+    <style>
+      #lazadaWithdrawalForm > .hint { margin: 0 18px 8px; color: var(--muted); font-size: 12px; line-height: 1.6; }
+      #lazadaWithdrawalForm > .section-head .section-badge { flex-shrink: 0; white-space: nowrap; }
+      #lazadaResultBody td:nth-child(6) > * { display: inline-block; margin: 2px 6px 2px 0; }
+    </style>
   </head>
   <body>
     <div class="app-shell">
       <aside id="appSidebar" class="sidebar"></aside>
       <main class="main">
         <header class="page-header">
-          <div><div class="page-kicker">紫鸟流程 / Lazada 财务 / 提现统计</div><h1>Lazada 提现统计</h1></div>
+          <div><div class="page-kicker">紫鸟流程 / Lazada 财务 / 跨境店铺提现统计</div><h1>Lazada跨境店铺提现统计</h1></div>
           <div id="taskBadge" class="status-pill idle">待运行</div>
         </header>
         <section class="overview-grid">
-          <article class="overview-card accent-green"><span>输入店铺</span><strong id="skuCount">0</strong><small>本次填写数量</small></article>
-          <article class="overview-card"><span>匹配店铺</span><strong id="matchedCount">0</strong><small>紫鸟浏览器匹配</small></article>
-          <article class="overview-card"><span>成功店铺</span><strong id="recordCount">0</strong><small>提现流水 Excel 已上传</small></article>
+          <article class="overview-card accent-green"><span>本次店铺</span><strong id="skuCount">待刷新</strong><small>当前账号的跨境店铺范围</small></article>
+          <article class="overview-card"><span>处理店铺</span><strong id="matchedCount">0</strong><small>已确认国家与店铺身份</small></article>
+          <article class="overview-card"><span>已登记店铺</span><strong id="recordCount">0</strong><small>凭证归档并回读通过</small></article>
           <article class="overview-card file-card"><span>任务输出</span><strong id="outputFile">未生成</strong><small id="statusText">等待任务启动</small></article>
         </section>
         <section class="layout-grid">
           <form id="lazadaWithdrawalForm" class="surface form-surface">
             <div class="section-head">
-              <div><h2>统计条件</h2><p>菲律宾、马来、泰国均采集实际提现流水。泰国同时登记到“LZ跨境店铺余额提现统计”，统计日期须与在线表一致。余额页受限时保留收入账单归档，并标记未取得提现流水。</p></div>
-              <span class="section-badge">钉盘归档 / 泰国在线登记</span>
+              <div><h2>月度统计</h2><p>更新菲律宾、马来西亚、泰国、越南跨境店铺名单，采集上个月的实际提现流水，保存来源截图并登记对应月份的在线表。</p></div>
+              <span class="section-badge">四站月度</span>
             </div>
             <div class="flow-account-bar">
               <span class="flow-account-icon ziniao-icon">Z</span>
@@ -34,12 +39,17 @@
             </div>
             <div class="form-grid">
               <label><span>钉钉操作人</span><select id="lazadaDingtalkOperator" required><option value="">正在加载钉钉用户</option></select></label>
-              <label><span>国家</span><select id="lazadaCountry"></select></label>
-              <label><span>开始日期</span><input id="lazadaStartDate" type="date" /></label>
-              <label><span>结束日期</span><input id="lazadaEndDate" type="date" /></label>
-              <label class="store-field"><span>店铺名称 <small>每行一个</small></span><textarea id="lazadaStores" spellcheck="false" placeholder="紫鸟完整名称或菲律宾29、马来4、泰国21，每行一个"></textarea></label>
+              <label><span>统计月份</span><input id="lazadaMonth" type="month" required /><small id="lazadaPeriod" aria-live="polite">上一个自然月</small></label>
+              <label><span>店铺范围</span><select id="lazadaStoreScope"><option value="all_crossborder" selected>全部跨境店铺</option><option value="selected">指定店铺补跑</option></select></label>
+              <div><span>国家（可多选）</span><div role="group" aria-label="统计国家" class="form-grid" style="padding:0;gap:0 12px">
+                <label class="checkbox-field"><input id="lazadaCountryPH" type="checkbox" value="PH" checked /><span>菲律宾</span></label>
+                <label class="checkbox-field"><input id="lazadaCountryMY" type="checkbox" value="MY" checked /><span>马来西亚</span></label>
+                <label class="checkbox-field"><input id="lazadaCountryTH" type="checkbox" value="TH" checked /><span>泰国</span></label>
+                <label class="checkbox-field"><input id="lazadaCountryVN" type="checkbox" value="VN" checked /><span>越南</span></label>
+              </div></div>
+              <label id="lazadaSelectedStores" class="store-field" hidden><span>补跑店铺 <small>每行一个</small></span><textarea id="lazadaStores" spellcheck="false" disabled placeholder="填写紫鸟完整店铺名称，每行一个；也可在任务结束后点击“补跑未完成店铺”"></textarea></label>
             </div>
-              <p class="hint">支持“国家＋店号”简称，店号可省略前导零；同号有多个 Lazada 店铺时，请填写完整名称。</p>
+              <p class="hint">名单按当前紫鸟账号的授权范围更新。没有国家标识的明确主账号不参与统计；有明确国家的店铺仍按该国家核验。失败或来源凭证不完整的店铺保留为待补跑，只有页面明确确认无提现时才登记零金额。</p>
               <p class="hint"><span id="lazadaDingtalkStatus">正在加载钉钉配置状态…</span> <a href="settings.html?focus=dingtalk">管理钉钉配置</a></p>
             <div class="form-grid">
               <label><span>并发店铺数</span><select id="lazadaConcurrent"><option value="1">1</option><option value="2" selected>2</option><option value="3">3</option><option value="4">4</option></select></label>
@@ -48,15 +58,22 @@
               <label><span>驱动目录</span><div class="input-action"><input id="lazadaDriverPath" readonly /><button id="chooseDriverPathBtn" class="secondary" type="button">选择</button></div></label>
             </div>
             <div class="actions">
-              <button id="lazadaRunBtn" class="primary" type="submit">开始统计</button>
+              <button id="lazadaRunBtn" class="primary" type="submit">开始统计并登记</button>
+              <button id="lazadaRefreshCatalogBtn" class="secondary" type="button">刷新店铺名单</button>
               <button id="lazadaRefreshBtn" class="secondary" type="button">刷新默认值</button>
               <button id="lazadaOpenOutputBtn" class="secondary" type="button" disabled>打开结果目录</button>
+              <a id="lazadaOnlineSheetLink" href="https://alidocs.dingtalk.com/i/nodes/Y1OQX0akWm33a9rwSvLDb6nkJGlDd3mE" target="_blank" rel="noopener noreferrer">打开在线表</a>
             </div>
           </form>
           <div class="right-stack">
+            <section class="surface">
+              <div class="section-head tight"><div><h2>本月店铺名单</h2><p id="lazadaCatalogStatus" aria-live="polite">点击“刷新店铺名单”查看各站店铺及待核对项。</p></div></div>
+              <details style="padding:0 18px 18px"><summary>查看已识别店铺</summary><div class="collection-table-wrap" style="max-height:260px;overflow:auto"><table><thead><tr><th>店铺</th><th>国家</th></tr></thead><tbody id="lazadaCatalogBody"></tbody></table></div></details>
+              <details id="lazadaPendingDetails" style="padding:0 18px 18px" hidden><summary>待核对店铺</summary><ul id="lazadaPendingList"></ul></details>
+            </section>
             <section class="surface log-surface">
               <div class="section-head tight">
-                <div><h2>运行日志</h2><p>页面校验、下载与上传进度</p></div>
+                <div><h2>运行日志</h2><p>名单核对、采集截图、凭证归档与在线登记进度</p></div>
                 <button id="copyLogBtn" class="secondary compact-btn" type="button" aria-label="复制全部运行日志">复制日志</button>
               </div>
               <pre id="logBox" class="log-box" tabindex="0"></pre>
@@ -64,18 +81,19 @@
           </div>
         </section>
         <section class="surface">
-          <div class="section-head tight"><div><h2>店铺结果</h2><p>状态、产物数量与钉盘路径</p></div><span id="failedCount" class="section-badge">页面未开放 0 / 失败或未匹配 0 / 部分 0</span></div>
+          <div class="section-head tight"><div><h2>店铺结果</h2><p>原币与美元合计、登记状态及来源截图</p></div><span id="failedCount" class="section-badge">等待采集和登记</span></div>
+          <div class="actions"><button id="lazadaRetryFailedBtn" class="secondary" type="button" disabled>补跑未完成店铺</button></div>
           <div class="collection-table-wrap">
             <table>
-              <thead><tr><th>店铺</th><th>国家</th><th>状态</th><th>产物</th><th>钉盘路径 / 说明</th></tr></thead>
-              <tbody id="lazadaResultBody"><tr><td colspan="5">尚未运行</td></tr></tbody>
+              <thead><tr><th>店铺</th><th>国家</th><th>原币合计</th><th>美元合计</th><th>状态</th><th>来源凭证</th><th>更新时间</th><th>说明</th></tr></thead>
+              <tbody id="lazadaResultBody"><tr><td colspan="8">尚未运行</td></tr></tbody>
             </table>
           </div>
         </section>
       </main>
     </div>
     <div id="toast" class="toast hidden"></div>
-    <script src="../assets/common.js?v=20260715-lazada-withdrawal"></script>
-    <script src="../assets/pages/lazada-withdrawal-statistics.js?v=20261102-th-withdrawal"></script>
+    <script src="../assets/common.js?v=20261202-crossborder-withdrawal"></script>
+    <script src="../assets/pages/lazada-withdrawal-statistics.js?v=20261202-crossborder-withdrawal"></script>
   </body>
 </html>

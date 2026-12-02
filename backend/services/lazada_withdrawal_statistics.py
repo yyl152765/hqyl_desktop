@@ -1,9 +1,10 @@
-"""Lazada 三站提现统计：读取实际流水，受限收入账单仅作独立归档。"""
+"""Lazada 跨境店铺月度提现统计与来源凭证归档。"""
 
 from __future__ import annotations
 
 from backend.build_profile import require_dependency
 
+import calendar
 import csv
 import json
 import logging
@@ -42,6 +43,11 @@ COUNTRIES: dict[str, dict[str, str]] = {
         "name": "泰国",
         "domain": "sellercenter.lazada.co.th",
         "drive_root_id": "228929395164",
+    },
+    "VN": {
+        "name": "越南",
+        "domain": "sellercenter.lazada.vn",
+        "drive_root_id": "",
     },
 }
 DRIVE_SPACE_ID = "28932857521"
@@ -85,6 +91,14 @@ class LazadaWithdrawalStatisticsQuery:
     dingtalk_app_key: str = field(default="", repr=False)
     dingtalk_app_secret: str = field(default="", repr=False)
     dingtalk_user_id: str = field(default="", repr=False)
+    account_id: str = ""
+    month: str = ""
+    countries: tuple[str, ...] = ()
+    store_scope: str = "selected"
+    store_ids: tuple[str, ...] = ()
+    collect_evidence: bool = False
+    defer_archive: bool = False
+    store_id: str = ""
 
 
 @dataclass
@@ -123,6 +137,15 @@ class StoreResult:
     income_diagnostic_screenshot: str = ""
     match_reason: str = ""
     candidate_store_names: list[str] | None = None
+    store_id: str = ""
+    amount: str = ""
+    usd_total: str = ""
+    evidence_dir: str = ""
+    evidence_manifest: str = ""
+    evidence_complete: bool = False
+    evidence_url: str = ""
+    evidence_upload_status: str = ""
+    merchant_id: str = ""
 
     def __post_init__(self) -> None:
         self.local_files = list(self.local_files or [])
@@ -148,6 +171,14 @@ class _StoreContextFilter(logging.Filter):
         store_name = getattr(_STORE_LOG_CONTEXT, "store_name", "")
         record.store_context = f"[{store_name}] " if store_name else ""
         return True
+
+
+class _WithdrawalLogFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        # SSO handoff and downloads can carry credentials in query strings.
+        # Keep routing diagnostics while excluding these values from UI/logs.
+        message = super().format(record)
+        return re.sub(r"https?://[^\s<>\"']+", lambda match: re.split(r"[?#]", match.group(0), 1)[0], message)
 
 
 def previous_month_date_range(today: date | None = None) -> dict[str, str]:
@@ -192,13 +223,32 @@ def validate_lazada_withdrawal_payload(
     if not username or not password:
         raise ValueError("请先绑定并选择紫鸟账号")
 
-    country = str(request.get("country") or "").strip().upper()
+    monthly = bool(request.get("month") or request.get("countries") or request.get("store_scope") == "all_crossborder")
+    requested_countries = request.get("countries") or ([request.get("country")] if request.get("country") else list(COUNTRIES))
+    if monthly and not isinstance(requested_countries, (list, tuple)):
+        raise ValueError("国家范围必须为列表")
+    countries = tuple(dict.fromkeys(str(item).strip().upper() for item in requested_countries)) if monthly else ()
+    if monthly and (not countries or any(item not in COUNTRIES for item in countries)):
+        raise ValueError("请选择菲律宾、马来西亚、泰国或越南")
+    country = countries[0] if monthly else str(request.get("country") or "").strip().upper()
     if country not in COUNTRIES:
-        raise ValueError("请选择国家：菲律宾、马来西亚或泰国")
+        raise ValueError("请选择国家：菲律宾、马来西亚、泰国或越南")
 
     defaults = previous_month_date_range(today)
     start_text = str(request.get("start_date") or defaults["start_date"]).strip()
     end_text = str(request.get("end_date") or defaults["end_date"]).strip()
+    month = str(request.get("month") or defaults["start_date"][:7]).strip() if monthly else ""
+    if monthly:
+        if not re.fullmatch(r"\d{4}-\d{2}", month):
+            raise ValueError("统计月份格式必须为 YYYY-MM")
+        try:
+            start_value = date.fromisoformat(month + "-01")
+            end_value = start_value.replace(day=calendar.monthrange(start_value.year, start_value.month)[1])
+        except ValueError as exc:
+            raise ValueError("统计月份无效") from exc
+        start_text, end_text = start_value.isoformat(), end_value.isoformat()
+        if end_value >= (today or date.today()).replace(day=1):
+            raise ValueError("只能统计已经结束的自然月")
     try:
         start_value = date.fromisoformat(start_text)
         end_value = date.fromisoformat(end_text)
@@ -212,7 +262,14 @@ def validate_lazada_withdrawal_payload(
         raise ValueError("结束日期不得晚于今天")
 
     stores = parse_store_names(request.get("store_names"))
-    if not stores:
+    store_scope = str(request.get("store_scope") or ("all_crossborder" if monthly else "selected"))
+    if store_scope not in {"all_crossborder", "selected"}:
+        raise ValueError("店铺范围无效")
+    raw_ids = request.get("store_ids") or []
+    if not isinstance(raw_ids, (list, tuple)) or any(not str(item).isdecimal() for item in raw_ids):
+        raise ValueError("店铺 ID 列表无效")
+    store_ids = tuple(dict.fromkeys(str(item) for item in raw_ids))
+    if not stores and not store_ids and (not monthly or store_scope == "selected"):
         raise ValueError("请输入店铺名称，每行一个")
 
     try:
@@ -242,6 +299,9 @@ def validate_lazada_withdrawal_payload(
         dingtalk_app_key=str(request.get("dingtalk_app_key") or "").strip(),
         dingtalk_app_secret=str(request.get("dingtalk_app_secret") or ""),
         dingtalk_user_id=str(request.get("dingtalk_user_id") or "").strip(),
+        account_id=str(request.get("account_id") or "").strip(),
+        month=month, countries=countries, store_scope=store_scope, store_ids=store_ids,
+        collect_evidence=monthly, defer_archive=monthly,
     )
 
 
@@ -330,12 +390,12 @@ def _make_logger(run_dir: Path, progress: ProgressCallback | None) -> tuple[logg
     logger.propagate = False
     logger.addFilter(_StoreContextFilter())
     log_file = run_dir / "run.log"
-    formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(store_context)s%(message)s")
+    formatter = _WithdrawalLogFormatter("%(asctime)s - %(levelname)s - %(store_context)s%(message)s")
     file_handler = logging.FileHandler(log_file, encoding="utf-8")
     file_handler.setFormatter(formatter)
     logger.addHandler(file_handler)
     callback_handler = _ProgressHandler(progress)
-    callback_handler.setFormatter(logging.Formatter("%(levelname)s - %(store_context)s%(message)s"))
+    callback_handler.setFormatter(_WithdrawalLogFormatter("%(levelname)s - %(store_context)s%(message)s"))
     logger.addHandler(callback_handler)
     return logger, log_file
 
@@ -949,10 +1009,16 @@ def validate_withdrawal_workbook(
         if actual_count != len(records):
             raise RuntimeError(f"提现流水 Excel 行数不匹配：期望 {len(records)}，实际 {actual_count}")
         for row_index in range(2, sheet.max_row + 1):
+            expected = records[row_index - 2]
             if sheet.cell(row_index, 1).data_type != "d" or not isinstance(sheet.cell(row_index, 1).value, datetime):
                 raise RuntimeError(f"提现流水 Excel 第 {row_index} 行交易时间不是日期值")
             if sheet.cell(row_index, 3).data_type != "n":
                 raise RuntimeError(f"提现流水 Excel 第 {row_index} 行金额不是数值")
+            if (sheet.cell(row_index, 1).value != expected["transaction_time"]
+                    or sheet.cell(row_index, 2).value != expected["type"]
+                    or Decimal(str(sheet.cell(row_index, 3).value)) != Decimal(str(expected["amount"]))
+                    or str(sheet.cell(row_index, 4).value or "") != str(expected["remarks"] or "")):
+                raise RuntimeError(f"提现流水 Excel 第 {row_index} 行与已核对逐笔数据不一致")
             if sheet.cell(row_index, 5).value != country_name or sheet.cell(row_index, 6).value != store_name:
                 raise RuntimeError(f"提现流水 Excel 第 {row_index} 行国家或店铺不匹配")
         return {"sheet": sheet.title, "record_count": actual_count, "headers": list(headers)}
@@ -960,14 +1026,15 @@ def validate_withdrawal_workbook(
         workbook.close()
 
 
-def _collect_verified_withdrawals(driver: Any, job: LazadaWithdrawalStatisticsQuery, withdrawal: Any):
-    collection = withdrawal.collect_withdrawal_transaction_details(driver, job.country)
+def _collect_verified_withdrawals(driver: Any, job: LazadaWithdrawalStatisticsQuery, withdrawal: Any, evidence=None):
+    options = {"evidence_callback": evidence} if evidence is not None else {}
+    collection = withdrawal.collect_withdrawal_transaction_details(driver, job.country, **options)
     outcome = collection.get("outcome")
     if outcome not in {"complete", "confirmed_empty"} or not collection.get("collection_complete"):
         raise RuntimeError(collection.get("message") or "提现流水未完整采集，停止导出")
     if outcome == "confirmed_empty" and not collection.get("empty_confirmed"):
         raise RuntimeError("未确认提现流水为空，停止导出")
-    expected_currency = {"PH": "PHP", "MY": "MYR", "TH": "THB"}[job.country]
+    expected_currency = {"PH": "PHP", "MY": "MYR", "TH": "THB", "VN": "VND"}[job.country]
     if collection.get("currency") != expected_currency:
         raise RuntimeError("提现流水币种与目标国家不一致")
     consistent, message = withdrawal.validate_transaction_record_consistency({
@@ -979,13 +1046,16 @@ def _collect_verified_withdrawals(driver: Any, job: LazadaWithdrawalStatisticsQu
     })
     if not consistent:
         raise RuntimeError(f"提现流水明细校验失败：{message}")
-    records = [{
-        "transaction_number": item["transaction_number"],
-        "transaction_time": _parse_transaction_time(item["time"]),
-        "type": "Withdrawal",
-        "amount": _parse_amount(item["raw_amount"]),
-        "remarks": item["raw_remark"],
-    } for item in collection["transaction_records"]]
+    records = []
+    for item in collection["transaction_records"]:
+        parsed = withdrawal._parse_transaction_amount_line(item["raw_amount"], expected_country=job.country)
+        if parsed is None or parsed[1] >= 0 or abs(parsed[1]) != Decimal(str(item["amount_abs"]).replace(",", "")):
+            raise RuntimeError("提现原文金额与已核对逐笔金额不一致")
+        records.append({
+            "transaction_number": item["transaction_number"],
+            "transaction_time": _parse_transaction_time(item["time"]),
+            "type": "Withdrawal", "amount": parsed[1], "remarks": item["raw_remark"],
+        })
     return records, collection
 
 
@@ -998,14 +1068,37 @@ def _process_ph_my(
     *,
     browser_download_dir: str = "",
 ) -> StoreResult:
-    """Collect actual withdrawal transactions for PH, MY and TH."""
+    """Collect actual withdrawal transactions for the four supported countries."""
     _, withdrawal, _, WebdriverUtil = _reference_modules()
     result = StoreResult(job.country, store_name, store_name, job.start_date, job.end_date)
     result.collection_method = "withdrawal_transactions"
+    result.store_id = job.store_id
+    evidence = None
+    if job.collect_evidence:
+        from backend.services.lazada_withdrawal_evidence import WithdrawalEvidenceRecorder
+        evidence = WithdrawalEvidenceRecorder(
+            driver, store_dir, store_id=job.store_id, store_name=store_name,
+            country=job.country, start_date=job.start_date, end_date=job.end_date,
+        )
+        result.evidence_dir = str(store_dir / "screenshots")
+        result.evidence_manifest = str(evidence.manifest_path)
     try:
         driver._lazada_target_country = job.country
         util = WebdriverUtil(driver)
+        if job.collect_evidence:
+            # The verified Ziniao launcher may still be on its SSO handoff.
+            # Wait for its own redirect before evaluating/clicking the login.
+            deadline = time.monotonic() + 45
+            while True:
+                page = urlsplit(str(driver.current_url or ""))
+                if page.hostname not in {"gsp.lazada.com", "gsp.lazada-seller.cn"} or page.path != "/api/tbpass/add":
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("紫鸟 Lazada 登录交接页面未完成跳转，请稍后补跑")
+                time.sleep(.2)
         withdrawal._ensure_lazada_login(util)
+        # Sign in at the saved GSP launcher first, then select the actual country
+        # origin. GSP's default MY menu is not the selected store's country.
         driver.get(f"https://{COUNTRIES[job.country]['domain']}/")
         withdrawal._wait_page_ready(driver, timeout=30)
         time.sleep(3)
@@ -1027,12 +1120,20 @@ def _process_ph_my(
                 except Exception:
                     logger.warning("%s：未能保存页面未开放的诊断截图", store_name)
                 logger.warning("%s：%s，页面=%s", store_name, result.message, result.page_url)
+                if evidence is not None:
+                    evidence.capture_diagnostic("balance_unavailable")
+                if job.country == "VN":
+                    result.message = "该店铺尚未开放 My Balance，越南收入账单回退尚未验证，未取得提现流水"
+                    return result
                 fallback = _process_income_statements(
                     driver, job, store_name, browser_download_dir, store_dir, logger,
                 )
                 fallback.balance_page_unavailable = True
                 fallback.page_url = result.page_url
                 fallback.diagnostic_screenshot = result.diagnostic_screenshot
+                fallback.store_id = result.store_id
+                fallback.evidence_dir = result.evidence_dir
+                fallback.evidence_manifest = result.evidence_manifest
                 fallback.statement_archive_status = fallback.status
                 if fallback.status in {"success", "no_matching_statement"}:
                     fallback.status = "page_unavailable"
@@ -1040,8 +1141,20 @@ def _process_ph_my(
                 fallback.no_data = False
                 return fallback
             raise RuntimeError("无法进入 My Balance 页面")
-        if urlsplit(str(driver.current_url or "")).hostname != COUNTRIES[job.country]["domain"]:
+        allowed_hosts = {COUNTRIES[job.country]["domain"], f"sellercenter-{job.country.lower()}.lazada-seller.cn"}
+        if urlsplit(str(driver.current_url or "")).hostname not in allowed_hosts:
             raise RuntimeError("提现流水页面国家与目标国家不一致")
+        if job.collect_evidence:
+            merchant = driver.execute_script("return String(window.dadaConfig && window.dadaConfig.sellerId || '');")
+            if not re.fullmatch(r"[1-9][0-9]*", str(merchant or "")):
+                raise RuntimeError("当前 Seller Center 未提供可核实的商户 ID，停止在线登记")
+            driver._withdrawal_merchant_id = str(merchant)
+            result.merchant_id = str(merchant)
+            evidence.scope["merchant_id"] = result.merchant_id
+        if job.collect_evidence:
+            from backend.services.lazada_balance_language import ensure_lazada_chinese
+            ensure_lazada_chinese(driver)
+            evidence.capture_page_context()
         withdrawal.close_lazada_popups(driver)
         _dismiss_balance_update_modal(driver)
         _dismiss_guided_tours(driver)
@@ -1064,7 +1177,12 @@ def _process_ph_my(
         table = _transaction_table_state(driver)
         if not table.get("ready"):
             raise RuntimeError(f"提现流水表未加载或表头不完整：{table}")
-        records, collection = _collect_verified_withdrawals(driver, job, withdrawal)
+        records, collection = _collect_verified_withdrawals(driver, job, withdrawal, evidence)
+        if job.collect_evidence:
+            after_merchant = driver.execute_script("return String(window.dadaConfig && window.dadaConfig.sellerId || '');")
+            if str(after_merchant or "") != result.merchant_id:
+                raise RuntimeError("采集期间实际商户身份变化，停止在线登记")
+            collection["merchant_id"] = result.merchant_id
         for record in records:
             if str(record.get("type") or "").strip().casefold() not in {"withdrawal", "提现"}:
                 raise RuntimeError("提现筛选结果包含其他交易类型，停止导出")
@@ -1075,6 +1193,13 @@ def _process_ph_my(
         result.collection_complete = True
         result.empty_confirmed = bool(collection.get("empty_confirmed"))
         result.no_data = result.collection_outcome == "confirmed_empty"
+        result.amount = str(collection.get("amount") or "")
+        if evidence is not None:
+            evidence_result = evidence.finalize(collection)
+            result.evidence_manifest = str(evidence_result["manifest_path"])
+            result.evidence_complete = bool(evidence_result["complete"])
+            if not result.evidence_complete:
+                raise RuntimeError("来源截图未完整覆盖本次提现流水")
         workbook_file = store_dir / f"{_safe_name(store_name)}-withdrawal.xlsx"
         _write_withdrawal_workbook(
             workbook_file,
@@ -1098,23 +1223,32 @@ def _process_ph_my(
         collection_file.write_text(json.dumps({
             **collection,
             "country": job.country,
+            "store_id": job.store_id,
             "store_name": store_name,
             "start_date": job.start_date,
             "end_date": job.end_date,
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         result.collection_file = str(collection_file)
-        result.drive_paths.append(_upload_file(job, store_name, str(workbook_file), logger))
-        result.uploaded_count = 1
+        if not job.defer_archive:
+            result.drive_paths.append(_upload_file(job, store_name, str(workbook_file), logger))
+            result.uploaded_count = 1
         result.status = "no_data" if result.no_data else "success"
         result.message = (
             "无提现流水，空表头 Excel 已上传"
             if result.no_data
             else f"提现流水 Excel 已上传，共 {result.record_count} 行"
         )
+        if job.defer_archive:
+            result.message = "提现流水和来源截图已采集，等待归档及在线登记"
         return result
     except Exception as exc:
         result.status = "failed"
         result.message = str(exc)
+        if evidence is not None:
+            try:
+                evidence.capture_diagnostic(type(exc).__name__)
+            except Exception:
+                logger.warning("诊断截图保存失败")
         logger.exception("%s 处理失败", store_name)
         return result
     finally:
@@ -1464,8 +1598,9 @@ def _process_income_statements(
                         if local_file not in result.local_files:
                             result.local_files.append(local_file)
                             result.downloaded_count = len(result.local_files)
-                        result.drive_paths.append(_upload_file(job, store_name, local_file, logger))
-                        result.uploaded_count += 1
+                        if not job.defer_archive:
+                            result.drive_paths.append(_upload_file(job, store_name, local_file, logger))
+                            result.uploaded_count += 1
                         logger.info(
                             "%s：账单 %s 导出、校验、上传完成（exportId=%s）",
                             store_name,
@@ -1528,9 +1663,10 @@ def _process_income_statements(
                 result.income_page_url,
                 result.income_diagnostic_screenshot,
             )
-        elif result.uploaded_count == matched_count and not result.failed_items:
+        elif (result.downloaded_count if job.defer_archive else result.uploaded_count) == matched_count and not result.failed_items:
             result.status = "success"
-            result.message = f"{result.uploaded_count} 个账单已下载、校验并上传"
+            result.message = (f"{result.downloaded_count} 个账单已下载并校验，等待归档" if job.defer_archive
+                              else f"{result.uploaded_count} 个账单已下载、校验并上传")
         elif result.uploaded_count:
             result.status = "partial_success"
             result.message = f"成功 {result.uploaded_count} 个，失败 {len(result.failed_items)} 个"
@@ -1727,6 +1863,9 @@ def run_lazada_withdrawal_statistics(
     job: LazadaWithdrawalStatisticsQuery,
     progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
+    if job.month:
+        from backend.services.lazada_withdrawal_batch import run_monthly_withdrawal
+        return run_monthly_withdrawal(job, progress)
     root = Path(job.output_root or (Path.cwd() / "outputs"))
     run_dir = root / "lazada_withdrawal_statistics" / datetime.now().strftime("%Y%m%d_%H%M%S")
     run_dir.mkdir(parents=True, exist_ok=True)

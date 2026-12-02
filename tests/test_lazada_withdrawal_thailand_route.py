@@ -14,9 +14,11 @@ from tests.test_lazada_withdrawal_statement_fallback import statement_runtime
 
 class ThailandWithdrawalRouteTests(unittest.TestCase):
     def test_worker_collects_real_thai_withdrawals_instead_of_income_statements(self):
+        _, actual_withdrawal, _, _ = service._reference_modules()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with statement_runtime(root, "TH", [[]]) as runtime:
+                runtime.withdrawal._parse_transaction_amount_line.side_effect = actual_withdrawal._parse_transaction_amount_line
                 runtime.withdrawal.collect_withdrawal_transaction_details.return_value = {
                     "outcome": "complete", "collection_complete": True, "empty_confirmed": False,
                     "currency": "THB", "amount": "1020.25", "record_count": 1,
