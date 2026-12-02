@@ -173,6 +173,7 @@ REPORT_CATEGORIES = (
     _category("tk越南", "1045562"),
     _category("tk巴西", "1059666"),
     _category("tk新加坡", "1061654"),
+    _category("POD-TK-墨西哥", "1061978"),
     _category("MercadoLivre巴西", "1059517"),
     _category("shopee巴西", "1059368"),
     _category("菲TEMU-袁晶组", "1058948"),

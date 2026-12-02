@@ -68,7 +68,7 @@ class LimitedBuildTests(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             analysis = Mock(return_value=SimpleNamespace(pure=[], scripts=[], binaries=[], datas=[]))
             context = {"SPECPATH": temporary, "Analysis": analysis, "PYZ": Mock(), "EXE": Mock(), "COLLECT": Mock()}
-            with patch.dict(os.environ, {"HQYL_BUILD_PROFILE": "limited"}), patch("PyInstaller.utils.hooks.collect_all", return_value=([], [], [])), patch("PyInstaller.utils.hooks.collect_submodules", return_value=[]):
+            with patch.dict(os.environ, {"HQYL_BUILD_PROFILE": "limited"}), patch("PyInstaller.utils.hooks.collect_all", return_value=([], [], [])), patch("PyInstaller.utils.hooks.collect_submodules", return_value=[]), patch("scripts.generate_feature_owners.generate_feature_owners", return_value={"schema": 1, "revision": "0" * 40, "owners": {}}):
                 runpy.run_path(str(ROOT / "HQYLAutomation.spec"), init_globals=context)
             arguments = analysis.call_args.kwargs
             self.assertEqual(arguments["pathex"], [temporary])
@@ -78,7 +78,7 @@ class LimitedBuildTests(unittest.TestCase):
             self.assertEqual(json.loads((Path(temporary) / "build/runtime_profile/build_profile.json").read_text())["name"], "limited")
 
     def test_full_spec_still_requires_internal_source(self):
-        with TemporaryDirectory() as temporary, patch.dict(os.environ, {"HQYL_BUILD_PROFILE": "full"}):
+        with TemporaryDirectory() as temporary, patch.dict(os.environ, {"HQYL_BUILD_PROFILE": "full"}), patch("scripts.generate_feature_owners.generate_feature_owners", return_value={"schema": 1, "revision": "0" * 40, "owners": {}}):
             with self.assertRaisesRegex(FileNotFoundError, "Mabang util source"):
                 runpy.run_path(str(ROOT / "HQYLAutomation.spec"), init_globals={"SPECPATH": temporary})
 

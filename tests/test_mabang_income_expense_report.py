@@ -187,10 +187,11 @@ class MabangIncomeExpenseReportTests(unittest.TestCase):
         ids = [option["id"] for option in options]
         names = {option["name"] for option in options}
 
-        self.assertEqual(len(options), 22)
-        self.assertEqual(len(set(ids)), 22)
+        self.assertEqual(len(options), 23)
+        self.assertEqual(len(set(ids)), 23)
         self.assertIn("lazada菲律宾", names)
         self.assertIn("tk新加坡", names)
+        self.assertIn("POD-TK-墨西哥", names)
         self.assertNotIn("1100204", ids)
         self.assertEqual(
             next(option for option in options if option["name"] == "tk新加坡"),
@@ -198,6 +199,14 @@ class MabangIncomeExpenseReportTests(unittest.TestCase):
                 "id": "1061654",
                 "name": "tk新加坡",
                 "mabang_name": "tk新加坡",
+            },
+        )
+        self.assertEqual(
+            next(option for option in options if option["name"] == "POD-TK-墨西哥"),
+            {
+                "id": "1061978",
+                "name": "POD-TK-墨西哥",
+                "mabang_name": "POD-TK-墨西哥",
             },
         )
 
@@ -292,6 +301,17 @@ class MabangIncomeExpenseReportTests(unittest.TestCase):
         self.assertEqual(form["expresstimeTimeStart"], "2026-10-01 00:00:00")
         self.assertEqual(form["expresstimeTimeEnd"], "2026-10-31 23:59:59")
 
+    def test_pod_tk_mexico_category_filters_by_its_own_shop_label(self) -> None:
+        target = next(item for item in REPORT_CATEGORIES if item.name == "POD-TK-墨西哥")
+        form_items = build_income_detail_form(target, "2026-10-01", "2026-10-31")
+        form = dict(form_items)
+
+        self.assertEqual(len(form_items), 45)
+        self.assertEqual(form["shopLabelIds[]"], "1061978")
+        self.assertNotIn("stockWarehouseId[]", form)
+        self.assertEqual(form["expresstimeTimeStart"], "2026-10-01 00:00:00")
+        self.assertEqual(form["expresstimeTimeEnd"], "2026-10-31 23:59:59")
+
     def test_malaysia_page_parser_keeps_temu_page_order_and_validates_groups(self) -> None:
         page_html = _malaysia_report_page_html()
 
@@ -369,6 +389,21 @@ class MabangIncomeExpenseReportTests(unittest.TestCase):
         self.assertEqual([warehouse.key for warehouse in job.warehouses], ["1100204", "jiasente"])
         self.assertEqual(job.start_date, "2026-08-01")
         self.assertEqual(job.end_date, "2026-08-17")
+
+    def test_validate_payload_resolves_pod_tk_mexico_and_tk_singapore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            job = validate_income_expense_payload(
+                {
+                    "username": "user",
+                    "password": "password",
+                    "category_ids": ["1061978", "1061654"],
+                    "start_date": "2026-10-01",
+                    "end_date": "2026-10-31",
+                    "output_dir": tmp_dir,
+                }
+            )
+        self.assertEqual([c.id for c in job.categories], ["1061978", "1061654"])
+        self.assertEqual([c.name for c in job.categories], ["POD-TK-墨西哥", "tk新加坡"])
 
     def test_validate_payload_rejects_unknown_category_and_invalid_range(self) -> None:
         base = {
