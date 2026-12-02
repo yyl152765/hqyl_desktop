@@ -145,6 +145,7 @@ class BatchIntegrityTests(unittest.TestCase):
         self.assertFalse(result['ok'])
         self.assertFalse(result['is_complete'])
         self.assertEqual(result['status'],'failed')
+        self.assertIn('仍有店铺未完成', result['completion_message'])
 
     def test_cancel_preserves_all_pending_store_rows(self):
         result=self.run_batch(['Shop-TH','Shop-MY'],is_cancelled=lambda:True)
@@ -158,6 +159,7 @@ class BatchIntegrityTests(unittest.TestCase):
         FixturePage.failures={}
         retry=self.service.retry_batch(result['manifest_path'])
         self.assertTrue(retry['is_complete'])
+        self.assertEqual(retry['completion_message'], '任务完成')
         self.assertEqual(retry['run_id'],result['run_id'])
         self.assertEqual(retry['workbook_path'],result['workbook_path'])
         self.assertEqual(FixturePage.calls,['3','2','2'])
@@ -201,6 +203,8 @@ class BatchIntegrityTests(unittest.TestCase):
         retry=self.service.retry_batch(result['manifest_path'])
         self.assertTrue(retry['ok'])
         self.assertEqual(FixturePage.calls,['3'])
+        self.assertEqual(retry['completion_message'], '任务完成')
+        self.assertNotIn('error', json.loads(Path(retry['manifest_path']).read_text(encoding='utf8')))
 
     def test_wrong_country_rejected_before_open(self):
         with self.assertRaises(ValueError):

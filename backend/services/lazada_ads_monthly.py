@@ -468,6 +468,7 @@ class LazadaAdsMonthlyService:
         try:
             export_ads_monthly_workbook(output,manifest['stores'],run_meta=manifest)
             manifest['workbook_path']=str(output)
+            manifest.pop('error', None)
         except Exception as exc:
             manifest['status'],manifest['error']='failed',str(exc)
             manifest['workbook_path']=''
@@ -475,7 +476,7 @@ class LazadaAdsMonthlyService:
         atomic_json(manifest_path,manifest)
         event('batch_finish',status=manifest['status'],manifest=str(manifest_path))
         complete=manifest['status']=='success'
-        return {'ok':complete,'is_complete':complete,'completion_message':manifest.get('error') or '仍有店铺未完成，请查看说明并重试',
+        return {'ok':complete,'is_complete':complete,'completion_message':'任务完成' if complete else (manifest.get('error') or '仍有店铺未完成，请查看说明并重试'),
                 'run_id':manifest['run_id'],'status':manifest['status'],'batch_dir':str(batch_dir),
                 **period_metadata(manifest['start_date'], manifest['end_date']),
                 'workbook_path':manifest['workbook_path'],'manifest_path':str(manifest_path),'stores':manifest['stores']}
