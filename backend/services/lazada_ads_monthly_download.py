@@ -206,6 +206,7 @@ class ParseAudit:
     audit_notes: list[str] = field(default_factory=list)
     start_date: str | None = None
     end_date: str | None = None
+    page_reconciliation: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -222,6 +223,7 @@ class ParseAudit:
             "audit_notes": self.audit_notes,
             "start_date": self.start_date,
             "end_date": self.end_date,
+            "page_reconciliation": self.page_reconciliation,
         }
 
 
@@ -250,6 +252,7 @@ def parse_coupon_file(
     target_month: str | None = None,  # Legacy "YYYY-MM" calls remain supported.
     *, filters_verified: bool = False, expected_count: int | None = None, currency: str = '',
     start_date: str | None = None, end_date: str | None = None,
+    page_evidence: dict | None = None,
 ) -> tuple[Decimal, ParseAudit]:
     """Parse downloaded coupon transaction history file and sum recharge Amount.
 
@@ -266,10 +269,10 @@ def parse_coupon_file(
 
     if suffix == ".xlsx":
         result = _parse_coupon_xlsx(path, legacy_month, sha256_hash, filters_verified=filters_verified, currency=currency,
-                                    start_date=start_date, end_date=end_date)
+                                    start_date=start_date, end_date=end_date, page_evidence=page_evidence)
     elif suffix == ".csv":
         result = _parse_coupon_csv(path, legacy_month, sha256_hash, filters_verified=filters_verified, currency=currency,
-                                   start_date=start_date, end_date=end_date)
+                                   start_date=start_date, end_date=end_date, page_evidence=page_evidence)
     else:
         raise DownloadError(f"不支持的优惠券文件类型: {suffix}", code="download_invalid")
     if expected_count is not None and result[1].detail_rows_count != expected_count:
@@ -330,6 +333,7 @@ def _parse_coupon_rows(
     sha256_hash: str,
     *, filters_verified: bool = False, currency: str = '',
     start_date: str | None = None, end_date: str | None = None,
+    page_evidence: dict | None = None,
 ) -> tuple[Decimal, ParseAudit]:
     start_date, end_date = _coupon_period(target_month, start_date, end_date)
     # Locate Amount column
@@ -357,6 +361,11 @@ def _parse_coupon_rows(
     status_dist: dict[str, int] = {}
     audit_notes: list[str] = []
     dates_found: list[str] = []
+    reconciliation = {}
+    if page_evidence is not None:
+        from backend.services.lazada_ads_monthly_verify import reconcile_coupon_rows
+        reconciliation = reconcile_coupon_rows(headers, [r for r in rows if not _is_summary_row(r)],
+                                                page_evidence, start_date, end_date)
 
     for row_idx, row in enumerate(rows, start=1):
         # Pad row to headers length
@@ -383,13 +392,17 @@ def _parse_coupon_rows(
             if not date_val:
                 raise DownloadError(f"第 {row_idx} 行交易日期无法核实", code="date_unverified")
             if date_val:
-                dates_found.append(date_val)
                 if not start_date <= date_val <= end_date:
+                    if reconciliation.get('all_fields_match'):
+                        excluded_count += 1
+                        audit_notes.append(f'第 {row_idx} 行日期 {date_val} 超出所选范围，已排除；范围内全部页面明细已逐项核对，原件保留')
+                        continue
                     target = f'目标月份 {target_month}' if target_month else f'目标日期范围 {start_date} 至 {end_date}'
                     raise DownloadError(
                         f"第 {row_idx} 行交易日期 {date_val} 不属于{target}",
                         code="date_unverified",
                     )
+                dates_found.append(date_val)
 
         for column, accepted, label in (
             (wallet_col, {'coupon', 'coupons', '优惠券', '优惠券钱包'}, '钱包'),
@@ -430,6 +443,7 @@ def _parse_coupon_rows(
         audit_notes=audit_notes,
         start_date=start_date,
         end_date=end_date,
+        page_reconciliation=reconciliation,
     )
     return total_amount, audit
 

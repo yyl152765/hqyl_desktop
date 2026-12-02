@@ -14,6 +14,9 @@ from backend.services.lazada_ads_monthly_page import SITE_PROFILES, SpendResult
 from backend.services.lazada_ads_monthly_download import DownloadError, parse_coupon_file
 
 
+from tests.lazada_ads_monthly_fixtures import daily_proof, coupon_row, COUPON_HEADERS
+
+
 class FixturePage:
     calls = []
     failures = {}
@@ -35,7 +38,7 @@ class FixturePage:
             raise failure
         if not self.missing_image:
             Image.new('RGB',(80,60),'white').save(path)
-        self.evidence['ads'] = {'dates': [start, end]}
+        self.evidence['ads'] = {'dates': [start, end], 'daily_export': daily_proof(path, start, end, self.ads, self.currency)}
         return SpendResult(self.ads, None if self.rounded else Decimal(self.ads), 'rounded_display' if self.rounded else 'exact', self.currency)
 
     def collect_affiliate_spend(self, start, end, path):
@@ -45,15 +48,17 @@ class FixturePage:
 
     def prepare_and_search_coupons(self, start, end, path):
         Image.new('RGB',(80,60),'white').save(path)
-        result = {'is_empty':self.empty,'has_download':not self.empty,'filters_verified':True,'expected_count':0 if self.empty else 8,
+        self.coupon_rows = [] if self.empty else [coupon_row(start, v) for v in ['2200','29.54','41.70','3305','16525','13.22','20.29','9.91']]
+        result = {'all_pages_verified':True, 'page_count':1, 'rows':self.coupon_rows, 'headers':COUPON_HEADERS, 'is_empty':self.empty,'has_download':not self.empty,'filters_verified':True,'expected_count':0 if self.empty else 8,
                   'start_date':start,'end_date':end,'country':self.country,'currency':self.currency}
         self.evidence['coupon'] = result
         return result
 
     def capture_coupon_download_blob(self, path, timeout):
         path = path.with_suffix('.csv')
-        values=['2200','29.54','41.70','3305','16525','13.22','20.29','9.91']
-        path.write_text('Date,Wallet,Type,Status,Amount\n'+''.join(f'2026-10-02,Coupon,Top up,Success,{v}\n' for v in values),encoding='utf8')
+        import csv
+        with path.open('w', encoding='utf8', newline='') as f:
+            csv.writer(f).writerows([COUPON_HEADERS, *self.coupon_rows])
         return path
 
 

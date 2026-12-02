@@ -14,7 +14,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
-from backend.services.lazada_ads_monthly_download import _parse_decimal
+from backend.services.lazada_ads_monthly_download import _parse_decimal, DownloadError
+from backend.services.lazada_ads_monthly_verify import verify_daily_spend
 
 from backend.core.ziniao_browser import ZiniaoBrowserError, ZiniaoPageNavigatingError
 from backend.services.lazada_ads_monthly_webdriver import ZiniaoMonthlyWebDriver
@@ -74,10 +75,17 @@ def get_site_profile(country_code: str) -> dict[str, Any]:
     raise ValueError(f"无法核实 Lazada 站点: {c}")
 
 
+def monthly_entry_host(store):
+    platform = store.get('platform', '').lower()
+    if store['country'] == 'TH' and ('全球' in platform or 'global' in platform):
+        return 'sellercenter-th.lazada-seller.cn'
+    return get_site_profile(store['country'])['host']
+
+
 def detect_country_from_url_or_name(url: str, store_name: str) -> str:
     hostname = urlparse(url).hostname
     for code, prof in SITE_PROFILES.items():
-        if prof["host"] == hostname:
+        if prof["host"] == hostname or (code == 'TH' and hostname == 'sellercenter-th.lazada-seller.cn'):
             return code
     # A trailing warehouse code can belong to another country; use the named
     # country first and reject names that explicitly contain several countries.
@@ -138,7 +146,10 @@ class LazadaMonthlyPageAdapter:
 
     def __init__(self, browser: ZiniaoMonthlyWebDriver, store_id: str, country: str):
         self.browser, self.store_id = browser, store_id
-        self.profile = get_site_profile(country)
+        self.profile = dict(get_site_profile(country))
+        store = getattr(browser, 'catalog', {}).get(store_id, {})
+        if isinstance(store, dict):
+            self.profile['host'] = monthly_entry_host({'country': country, 'platform': store.get('platform_name', '')})
         self.country = country
         self.evidence = {}
         self.coupon_scope = ''
@@ -162,14 +173,14 @@ class LazadaMonthlyPageAdapter:
             time.sleep(0.5)
         raise ZiniaoBrowserError(message)
 
-    def element(self, selector, texts=None, *, label=None, optional=False):
+    def element(self, selector, texts=None, *, label=None, label_selector='label', optional=False):
         # Return a unique selector for the observed node, without modifying the DOM.
         result = self.read('''(() => {
-            const selector = %s, texts = %s, label = %s;
+            const selector = %s, texts = %s, label = %s, labelSelector = %s;
             const visible = e => e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().height > 0 && getComputedStyle(e).visibility !== 'hidden';
             let found = [...document.querySelectorAll(selector)].filter(visible);
             if (texts) found = found.filter(e => texts.includes((e.innerText || '').trim()));
-            if (label) found = found.filter(e => label.includes((e.querySelector('label')?.innerText || '').trim()));
+            if (label) found = found.filter(e => label.includes((e.querySelector(labelSelector)?.innerText || '').trim()));
             if (found.length !== 1) return {count:found.length};
             let e = found[0], path = [];
             while(e && e.nodeType===1) {
@@ -179,7 +190,7 @@ class LazadaMonthlyPageAdapter:
                 e=e.parentElement;
             }
             return {count:1,selector:path.join(' > ')};
-        })()''' % (json.dumps(selector), json.dumps(texts), json.dumps(label)))
+        })()''' % (json.dumps(selector), json.dumps(texts), json.dumps(label), json.dumps(label_selector)))
         if result.get('count') != 1:
             if optional and result.get('count') == 0:
                 return None
@@ -193,6 +204,8 @@ class LazadaMonthlyPageAdapter:
 
     def ensure_logged_in(self):
         state = self.read('({path:location.pathname, host:location.hostname})')
+        crossborder = self.profile['host'] == 'sellercenter-th.lazada-seller.cn'
+        portal_hosts = ('gsp.lazada-seller.cn', 'gsp.lazada.com') if crossborder else ()
         if 'register' in state['path'].lower():
             self.assert_site()
             href = self.wait(lambda: self.read('document.querySelector("a.to-login-link")?.href'), '注册页登录入口未加载')
@@ -213,7 +226,8 @@ class LazadaMonthlyPageAdapter:
             self.wait_for_page_ready()
             state = self.read('({path:location.pathname, host:location.hostname})')
         if 'login' not in state['path'].lower():
-            self.assert_site()
+            if state['host'] not in portal_hosts:
+                self.assert_site()
             return
         state = self.read('''(() => {
             const v=e=>e&&e.getBoundingClientRect().width>0;
@@ -228,14 +242,15 @@ class LazadaMonthlyPageAdapter:
                   '紫鸟未自动填充完整登录信息，请检查店铺保存的账号',20)
         self.click('button.login-button')
         self.wait(lambda: 'login' not in str(self.read('location.pathname')).lower(), 'Lazada 登录未完成，请检查安全验证')
-        self.assert_site()
+        if not portal_hosts or self.read('location.hostname') not in portal_hosts:
+            self.assert_site()
 
     def assert_site(self):
         if self.read('location.hostname') != self.profile['host']:
             raise ZiniaoBrowserError('页面国家域名与店铺站点不一致，停止采集')
 
     def dismiss_overlays(self):
-        for selector in ('.next-dialog .next-dialog-close', 'button.ant-modal-close', '[data-testid="dialog-close"]'):
+        for selector in ('.next-dialog .next-dialog-close', 'button.ant-modal-close', '[data-testid="dialog-close"]', '.a-l-notification-operate-btn.icon-close'):
             self.click(selector, optional=True)
 
     def wait_for_page_ready(self, max_wait=25):
@@ -243,6 +258,10 @@ class LazadaMonthlyPageAdapter:
 
     def navigate(self, target_url):
         current = self.read('location.href')
+        if (self.profile['host'] == 'sellercenter-th.lazada-seller.cn'
+                and urlparse(current).hostname in ('gsp.lazada-seller.cn', 'gsp.lazada.com')):
+            self.ensure_logged_in()
+            current = self.read('location.href')
         if str(current).rstrip('/#') != target_url.rstrip('/#'):
             self.browser.visit(self.store_id, target_url, timeout=40)
         self.wait_for_page_ready()
@@ -297,9 +316,83 @@ class LazadaMonthlyPageAdapter:
         self.wait(lambda: not self.read('''[...document.querySelectorAll('.ant-spin-spinning,.next-loading-mask,.next-loading-tip')].some(e=>e.getBoundingClientRect().width>0)'''), '统计数据仍在加载')
         return container
 
+    def reselect_calendar_days(self, container, start, end):
+        """Trigger the calendar's real range selection after a stale-card mismatch."""
+        placeholder = self.read(f'document.querySelector({json.dumps(container + " input")})?.placeholder')
+        if not placeholder:
+            raise ZiniaoBrowserError('无法定位主日期范围的开始日期')
+        self.click(container + ' input[placeholder=' + json.dumps(placeholder) + ']')
+        for value in (start, end):
+            selector = '.ant-picker-panel td.ant-picker-cell-in-view[title=' + json.dumps(value) + ']:not(.ant-picker-cell-disabled)'
+            target = self.wait(lambda: self.element(selector, optional=True), f'日期 {value} 不可选择或日历未展开')
+            self.browser.click(self.store_id, target)
+        self.wait(lambda: self.read(f'[...document.querySelectorAll({json.dumps(container + " input")})].map(e=>e.value)') == [start, end],
+                  '日历点击后日期范围未生效')
+        time.sleep(2)
+
+    def input_calendar_endpoint(self, target, text, date_selector, index):
+        try:
+            self.browser.input_text(self.store_id, target, text, submit=True)
+        except ZiniaoBrowserError as exc:
+            # RC Calendar may commit and unmount the exact input during the last
+            # keystroke. Accept only an observed committed endpoint; never replay.
+            if exc.auth:
+                raise
+            actual = self.read(f'document.querySelector({json.dumps(date_selector)})?.value')
+            parts = str(actual or '').split(' - ')
+            if len(parts) != 2 or parts[index] != text or self.read('!!document.querySelector(".rc-calendar")'):
+                raise
+
+    def select_date_range_rc(self, date_selector, start, end, close_selector):
+        from datetime import date
+        dates = [date.fromisoformat(d).strftime('%d/%m/%Y') for d in (start, end)]
+        def displayed():
+            return str(self.read(f'document.querySelector({json.dumps(date_selector)})?.value') or '')
+        for index, (side, text) in enumerate(zip(('left', 'right'), dates)):
+            for attempt in range(2):
+                parts = displayed().split(' - ')
+                if len(parts) == 2 and parts[index] == text:
+                    break
+                if not self.read('!!document.querySelector(".rc-calendar")'):
+                    self.click(date_selector)
+                target = self.wait(lambda: self.element(f'.rc-calendar-range-{side} input', optional=True), '日期面板未打开')
+                self.input_calendar_endpoint(target, text, date_selector, index)
+                # Let RC Calendar commit its controlled value before blurring
+                # or reopening the other endpoint. DOM removal alone is early.
+                time.sleep(1)
+                if self.read('!!document.querySelector(".rc-calendar")'):
+                    self.click(close_selector)
+                self.wait(lambda: not self.read('!!document.querySelector(".rc-calendar")'), '日期面板未关闭')
+                until = time.monotonic() + 5
+                while time.monotonic() < until:
+                    parts = displayed().split(' - ')
+                    if len(parts) == 2 and parts[index] == text:
+                        break
+                    time.sleep(.5)
+                else:
+                    # A completed input whose displayed value did not change is
+                    # safely editable once more; downloads are never replayed.
+                    if attempt == 0:
+                        continue
+                    raise ZiniaoBrowserError('日期提交未生效，已停止本店采集')
+                break
+        expected = ' - '.join(dates)
+        if displayed() != expected:
+            raise ZiniaoBrowserError('日期范围回读不一致，已停止本店采集')
+        return expected
+
     def _collect_spend(self, kind, start, end, screenshot_path):
         route = 'report' if kind == 'ads' else 'cps'
         self.navigate(f'https://{self.profile["host"]}/sponsor/solutions/ads/{route}/')
+        if kind == 'affiliate':
+            state = self.wait(lambda: self.read('''(() => {
+                if(document.querySelector('.affiliate-performance__picker')) return 'performance';
+                if(/Join Lazada affiliate|加入Lazada联盟|加入 Lazada 联盟/.test(document.body.innerText)
+                   && document.querySelector('a[action_type="sa_report"]')) return 'unjoined';
+                return null;
+            })()'''), '联盟报表未加载或未开通，不能推定花费为零')
+            if state == 'unjoined':
+                return self.collect_affiliate_insight(start, end, screenshot_path)
         container = self.select_date_range_ant(start, end)
         selector = '.lzd-target-active-item,.lzd-target-unActive-item' if kind == 'ads' else '.affiliate-performance__card'
         label_selector = '.lzd-target-title-text' if kind == 'ads' else '.affiliate-performance__card-title-text'
@@ -328,11 +421,92 @@ class LazadaMonthlyPageAdapter:
         if state.get('country') and state['country'].upper() != self.country:
             raise ZiniaoBrowserError('联盟页面站点标识不一致')
         result = parse_spend_card_value(state['text'], state.get('exact') or '', self.profile['currency'])
+        export = None
+        self.evidence[kind] = {**state, 'currency':self.profile['currency'], 'precision':result.precision, 'verified':False}
+        daily_attempts = []
+        if kind == 'ads':
+            for attempt in range(2):
+                destination = Path(screenshot_path).parent.parent / 'raw' / f'ads-daily-{attempt + 1}.xlsx'
+                raw = self.browser.download_file(self.store_id, lambda: self.click('.sponsored-overview-download-btn button'), destination)
+                try:
+                    export = verify_daily_spend(raw, start, end, result.decimal_value, kind='ads', currency=self.profile['currency'])
+                    break
+                except DownloadError as exc:
+                    daily_attempts.append({'file':str(raw), 'card':str(result.decimal_value), 'error_code':exc.code})
+                    self.evidence[kind]['daily_attempts'] = daily_attempts
+                    if attempt or exc.code not in ('spend_mismatch', 'date_unverified'):
+                        raise
+                    self.reselect_calendar_days(container, start, end)
+                    state = self.wait(lambda: (r if (r := snapshot()).get('text') else None), '广告卡片重新加载失败')
+                    verify_spend_label_currency(state['label'], self.profile['currency'])
+                    if state['dates'] != [start, end] or state['host'] != self.profile['host']:
+                        raise ZiniaoBrowserError('重新选择日期后站点或范围不一致')
+                    result = parse_spend_card_value(state['text'], state.get('exact') or '', self.profile['currency'])
+            after = snapshot()
+            if after != state:
+                raise ZiniaoBrowserError('下载期间广告卡片或日期变化，停止使用本次金额')
         # Affiliate promotion dialogs can appear after the initial navigation.
         self.dismiss_overlays()
         self.wait(lambda: not self.read("[...document.querySelectorAll('.next-dialog.svc-container')].some(e=>e.getBoundingClientRect().width>0)"), '推广弹窗未关闭，无法保留清晰截图')
         self.browser.screenshot(self.store_id, screenshot_path, full_page=False)
-        self.evidence[kind] = {**state, 'currency':self.profile['currency'], 'precision':result.precision}
+        self.evidence[kind] = {**state, 'currency':self.profile['currency'], 'precision':result.precision,
+                               'source': 'Storewide Overview' if kind == 'ads' else 'Sponsored Affiliate Performance',
+                               'daily_export': export, 'daily_attempts': daily_attempts, 'verified':result.precision == 'exact'}
+        return result
+
+    def collect_affiliate_insight(self, start, end, screenshot_path):
+        if self.country != 'TH':
+            raise ZiniaoBrowserError('此站点未验收联盟备用数据来源，不能将未开通视为零')
+        href = self.read('document.querySelector(\'a[action_type="sa_report"]\')?.href')
+        link = urlparse(str(href))
+        if (link.scheme != 'https' or link.hostname != self.profile['host']
+                or link.path != '/sponsor/solutions/ads/sa-report/' or link.username or link.password):
+            raise ZiniaoBrowserError('联盟官方数据洞察入口未核实')
+        self.browser.screenshot(self.store_id, Path(screenshot_path).with_name('affiliate-entry.png'))
+        self.click('a[action_type="sa_report"]')
+        self.wait(lambda: self.read('location.pathname') == link.path, '未进入联盟数据洞察')
+        tab = '.sa-data-insight-new > .next-tabs > .next-tabs-bar .next-tabs-nav > li:nth-child(2)'
+        self.wait(lambda: self.read('!!document.querySelector(' + json.dumps(tab) + ')'), '投资洞察入口未加载')
+        self.click(tab, ['Investment Insight', '投资洞察'])
+        scope = '.investment-insight-card'
+        self.wait(lambda: self.read('!!document.querySelector(".investment-insight-card input.date-input")'), '投资洞察日期未加载')
+        expected = self.select_date_range_rc(scope + ' input.date-input', start, end, tab)
+        def snapshot():
+            return self.read('''(() => {
+                const c=document.querySelector('.investment-insight-card');
+                const cards=[...c.querySelectorAll('.metric-card')].filter(e=>/^(Spend|花费)(\\s*[（(](THB|泰铢)[)）])?$/.test(e.querySelector('.metric-card-label')?.innerText.trim()));
+                return {date:c.querySelector('input.date-input')?.value, host:location.hostname,
+                    path:location.pathname, count:cards.length, label:cards[0]?.querySelector('.metric-card-label')?.innerText,
+                    text:cards[0]?.querySelector('.metric-card-value')?.innerText,
+                    busy:[...c.querySelectorAll('.next-loading-mask,.next-loading-tip')].some(e=>e.getBoundingClientRect().width>0)};
+            })()''')
+        time.sleep(2)
+        state = self.wait(lambda: (s if (s := snapshot())['date'] == expected and s['count'] == 1 and s.get('text') and not s['busy'] else None), '投资洞察数据未加载')
+        self.assert_site()
+        text = state['text'].strip()
+        if not (re.match(r'^(THB|泰铢)\s+', text) or '泰铢' in state['label'] or 'THB' in state['label']):
+            raise ZiniaoBrowserError('投资洞察 Spend 币种未核实')
+        result = parse_spend_card_value(re.sub(r'^泰铢\s+', 'THB ', text), '', 'THB')
+        spend_scope = self.element(scope + ' .metric-card', label=['Spend', '花费', 'Spend(THB)', '花费(泰铢)'], label_selector='.metric-card-label')
+        self.browser.hover(self.store_id, self.element(spend_scope + ' .metric-card-info'))
+        definitions = (
+            'Estimated total commission you will pay during the selected period, based on commissionable GMV × effective commission rate.',
+            '在所选时间段内，基于可计佣GMV × 有效佣金率估算的您将支付的总佣金。',
+        )
+        definition = self.wait(lambda: self.read('''(() => {
+            const text=[...document.querySelectorAll('.next-balloon,.next-overlay-wrapper,.ant-tooltip')].filter(e=>e.getBoundingClientRect().width>0).map(e=>e.innerText).join('\\n');
+            return %s.find(t=>text.includes(t)) || null;
+        })()''' % json.dumps(definitions, ensure_ascii=False)), '投资洞察指标定义不是所选范围的预计总佣金')
+        self.browser.screenshot(self.store_id, Path(screenshot_path).with_name('affiliate-definition.png'))
+        raw = self.browser.download_file(self.store_id, lambda: self.click(scope + ' button.download-btn'),
+                                         Path(screenshot_path).parent.parent / 'raw' / 'affiliate-daily.xlsx')
+        export = verify_daily_spend(raw, start, end, result.decimal_value, kind='affiliate_insight', currency='THB')
+        if snapshot() != state:
+            raise ZiniaoBrowserError('投资洞察下载期间金额或范围变化')
+        self.browser.screenshot(self.store_id, screenshot_path, full_page=False)
+        self.evidence['affiliate'] = {**state, 'dates': [start, end], 'currency': 'THB', 'precision': result.precision,
+            'source': 'Sponsored Affiliate Investment Insight', 'definition': definition,
+            'estimated_commission': True, 'daily_export': export}
         return result
 
     def collect_ads_spend(self, start_date, end_date, screenshot_path):
@@ -354,7 +528,6 @@ class LazadaMonthlyPageAdapter:
         return selected
 
     def prepare_and_search_coupons(self, start_date, end_date, screenshot_path):
-        from datetime import date
         self.navigate(f'https://{self.profile["host"]}/sponsor/solutions/ads/sd-account/#!/ads/1')
         self.wait(lambda: self.read('document.querySelectorAll("[action_type=transaction_history_tab]").length') == 1, '交易历史入口未加载')
         self.click('[action_type="transaction_history_tab"]')
@@ -365,41 +538,42 @@ class LazadaMonthlyPageAdapter:
                   (['交易类型','Transaction Type','Type'], ['充值','Top up','Top Up','Recharge']),
                   (['状态','Status'], ['全部','All']))
         selected = [self._filter(labels, values) for labels, values in fields]
-        dates = [date.fromisoformat(d).strftime('%d/%m/%Y') for d in (start_date,end_date)]
-        for side, text in zip(('left','right'), dates):
-            if not self.read('!!document.querySelector(".rc-calendar")'):
-                self.click('input.date-input')
-            self.wait(lambda: self.read(f'!!document.querySelector(".rc-calendar-range-{side} input")'), '交易日期面板未打开')
-            target = self.element(f'.rc-calendar-range-{side} input')
-            self.browser.input_text(self.store_id, target, text, submit=True)
-            # Enter commits one side and asynchronously unmounts the popover.
-            # Finish that transition before opening it for the other endpoint;
-            # an immediate presence check can otherwise observe a closing panel.
-            self.click('[action_type="transaction_history_tab"]')
-            self.wait(lambda: not self.read('!!document.querySelector(".rc-calendar")'), '日期提交后面板未关闭')
-        expected = ' - '.join(dates)
-        if self.read('document.querySelector("input.date-input").value') != expected:
-            raise ZiniaoBrowserError('交易历史日期核实失败')
-        if self.read('!!document.querySelector(".rc-calendar")'):
-            self.click('[action_type="transaction_history_tab"]')
-            self.wait(lambda: not self.read('!!document.querySelector(".rc-calendar")'), '日期面板未关闭')
+        expected = self.select_date_range_rc(self.coupon_scope + ' input.date-input', start_date, end_date,
+                                             '[action_type="transaction_history_tab"]')
         self.click(self.coupon_scope+' button', ['搜索','Search'])
-        time.sleep(1.5)
+        # The filters change before the async query replaces the old rows and
+        # pagination, sometimes without a visible loading mask. Match the live
+        # CLI-observed settling interval, then require repeated stable rows.
+        time.sleep(7)
         def table_state():
             return self.read('''(() => {
                 const c=document.querySelector(%s), table=c?.querySelector('.next-table');
                 if(!table) return null;
-                const text=table.innerText, busy=!!c.querySelector('.next-loading-mask');
-                const empty=/暂无数据|No Data|没有找到数据|No records|无记录/i.test(text);
+                const text=table.innerText, busy=[...c.querySelectorAll('.next-loading-mask,.next-loading-tip')].some(e=>e.getBoundingClientRect().width>0);
+                const emptyMessage=/暂无数据|No Data|没有找到数据|No records|无记录|没有数据/i.test(text);
                 const pagination=c.querySelector('.next-pagination')?.innerText || '';
-                const rows=[...table.querySelectorAll('tbody tr')].filter(e=>e.querySelector('td')&&!/next-table-empty/.test(e.className));
+                const rows=[...table.querySelectorAll('tbody tr')].filter(e=>e.querySelectorAll('td').length>=8&&!/next-table-empty/.test(e.className));
+                const empty=emptyMessage && rows.length===0;
                 return {empty, busy, headers:[...table.querySelectorAll('thead th')].map(e=>e.innerText.trim()),
-                    rowCount:rows.length,pagination,date:c.querySelector('input.date-input')?.value,
+                    rowCount:rows.length,rows:rows.map(e=>[...e.querySelectorAll('td')].map(c=>c.innerText.trim())),pagination,date:c.querySelector('input.date-input')?.value,
                     filters:[...c.querySelectorAll('.next-select em')].map(e=>e.innerText),
-                    lastPageDisabled:!!c.querySelector('.next-pagination .next-next[disabled]'),
+                    lastPageDisabled:!!c.querySelector('.next-pagination .next-next[disabled],.next-pagination .next-next.disabled'),
                     host:location.hostname};
             })()''' % json.dumps(self.coupon_scope))
         state = self.wait(lambda: (s if (s := table_state()) and not s['busy'] and (s['rowCount'] or s['empty']) else None), '交易记录未加载完成')
+        stable_samples = 0
+        for _ in range(30):
+            time.sleep(1)
+            current = table_state()
+            if current == state and current and not current['busy']:
+                stable_samples += 1
+                if stable_samples >= 2:
+                    break
+            else:
+                stable_samples = 0
+            state = current
+        else:
+            raise ZiniaoBrowserError('优惠券明细未稳定')
         if state['date'] != expected or state['filters'] != selected or state['host'] != self.profile['host']:
             raise ZiniaoBrowserError('交易历史筛选回读不一致')
         if not any(h in ('金额','Amount') for h in state['headers']):
@@ -408,8 +582,6 @@ class LazadaMonthlyPageAdapter:
         count = int(total_match.group(1).replace(',','')) if total_match else (state['rowCount'] if state['lastPageDisabled'] else None)
         if state['empty']:
             count = 0
-        if count is None:
-            raise ZiniaoBrowserError('未能核实优惠券总记录数，无法确认导出完整性')
         # Keep the verified filters and result table inside the original
         # viewport screenshot, including the empty-result state.
         visible_scope = self.read('''(() => {
@@ -420,42 +592,44 @@ class LazadaMonthlyPageAdapter:
         if visible_scope is not True:
             raise ZiniaoBrowserError('交易历史截图区域已变化，无法保留结果证据')
         self.browser.screenshot(self.store_id, screenshot_path, full_page=False)
+        all_rows, pages, seen = list(state['rows']), 1, {json.dumps(state['rows'], ensure_ascii=False)}
+        current = state
+        while not current['empty'] and not current['lastPageDisabled']:
+            if table_state() != current:
+                raise ZiniaoBrowserError('优惠券列表在分页前发生变化，请重试该店铺')
+            if pages >= 100:
+                raise ZiniaoBrowserError('优惠券分页超过核对上限')
+            previous = current
+            self.click(self.coupon_scope + ' .next-pagination .next-next')
+            current = self.wait(lambda: (s if (s := table_state()) and not s['busy'] and s['rows'] != previous['rows'] else None), '优惠券下一页未加载')
+            time.sleep(.5)
+            if table_state() != current:
+                raise ZiniaoBrowserError('优惠券分页数据未稳定')
+            if (current['date'] != expected or current['filters'] != selected or current['host'] != self.profile['host']
+                    or current['headers'] != state['headers'] or current['empty']):
+                raise ZiniaoBrowserError('优惠券分页筛选或表头发生变化')
+            signature = json.dumps(current['rows'], ensure_ascii=False)
+            if signature in seen:
+                raise ZiniaoBrowserError('优惠券分页重复，无法确认完整性')
+            seen.add(signature)
+            all_rows.extend(current['rows'])
+            pages += 1
+            self.browser.screenshot(self.store_id, Path(screenshot_path).with_name(f'coupons-page-{pages}.png'))
+        if count is not None and count != len(all_rows):
+            raise ZiniaoBrowserError('优惠券全部页面行数与总记录数不一致')
+        count = len(all_rows)
         result = {'is_empty':state['empty'], 'has_download':not state['empty'], 'filters_verified':True,
                   'expected_count':count, 'start_date':start_date,'end_date':end_date,'country':self.country,
-                  'currency':self.profile['currency'], 'state':state}
+                  'currency':self.profile['currency'], 'state':state, 'rows':all_rows, 'headers':state['headers'],
+                  'all_pages_verified':True, 'page_count':pages}
         self.evidence['coupon'] = result
         return result
 
     def capture_coupon_download_blob(self, dest_path, timeout=30):
-        """Capture only the blob attached to this export's download link; click once."""
-        import base64
-        self.read('''(() => {
-            if(window.__hqylDownload) throw new Error('download already armed');
-            const state=window.__hqylDownload={blobs:new Map(),result:null,origURL:URL.createObjectURL,origClick:HTMLAnchorElement.prototype.click};
-            URL.createObjectURL=function(blob){const u=state.origURL.call(URL,blob);state.blobs.set(u,blob);return u;};
-            HTMLAnchorElement.prototype.click=function(){
-                const blob=state.blobs.get(this.href);
-                if(this.download && blob){const name=this.download;const reader=new FileReader();reader.onload=()=>{state.result={filename:name,size:blob.size,base64:String(reader.result).split(',')[1]};};reader.readAsDataURL(blob);}
-                return state.origClick.call(this);
-            };
-            return true;
-        })()''', retry=False)
-        try:
-            self.trigger_coupon_download()
-            result = self.wait(lambda: self.read('window.__hqylDownload.result'), '优惠券导出未返回可核实的文件，请检查下载后重试', timeout)
-            data = base64.b64decode(result['base64'], validate=True)
-            if len(data) != result['size'] or not data:
-                raise ZiniaoBrowserError('导出文件大小校验失败')
-            ext = '.xlsx' if data.startswith(b'PK\x03\x04') else '.csv'
-            path = Path(dest_path).with_suffix(ext)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-            self.evidence['download'] = {'method':'anchor_blob','file_name':Path(result['filename']).name,'size':len(data)}
-            return path
-        finally:
-            # Restore hooks even on timeouts; never click Download again as a fallback.
-            if not self.browser.auth_failed:
-                self.read('''(() => {const s=window.__hqylDownload;if(s){URL.createObjectURL=s.origURL;HTMLAnchorElement.prototype.click=s.origClick;delete window.__hqylDownload;}return true;})()''')
+        """Keep the compatibility entry point; capture the native original file."""
+        path = self.browser.download_file(self.store_id, self.trigger_coupon_download, dest_path, timeout=timeout)
+        self.evidence['download'] = {'method':'native_download','file':str(path),'size':path.stat().st_size}
+        return path
 
     def trigger_coupon_download(self):
         self.click(self.coupon_scope+' button', ['下载','Download','Export','导出'])

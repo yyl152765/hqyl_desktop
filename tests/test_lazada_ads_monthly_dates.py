@@ -67,6 +67,9 @@ class DateRequestTests(unittest.TestCase):
                 self.request(month='2026-11', **value)
 
 
+from tests.lazada_ads_monthly_fixtures import daily_proof, coupon_row, COUPON_HEADERS
+
+
 class RangePage:
     calls = []
     export_dates = []
@@ -82,6 +85,7 @@ class RangePage:
 
     def collect_ads_spend(self, start, end, path):
         self._capture('ads', start, end, path)
+        self.evidence['ads']['daily_export'] = daily_proof(path, start, end, '10')
         return SpendResult('10', Decimal('10'), 'exact', 'THB')
 
     def collect_affiliate_spend(self, start, end, path):
@@ -90,7 +94,7 @@ class RangePage:
 
     def prepare_and_search_coupons(self, start, end, path):
         self._capture('coupon', start, end, path)
-        result = {'is_empty': not self.export_dates, 'has_download': bool(self.export_dates),
+        result = {'all_pages_verified':True, 'page_count':1, 'headers':COUPON_HEADERS, 'rows':[coupon_row(d, '2') for d in self.export_dates], 'is_empty': not self.export_dates, 'has_download': bool(self.export_dates),
                   'filters_verified': True, 'expected_count': len(self.export_dates),
                   'start_date': start, 'end_date': end, 'country': 'TH', 'currency': 'THB'}
         self.evidence['coupon'] = result
@@ -98,8 +102,9 @@ class RangePage:
 
     def capture_coupon_download_blob(self, path, timeout):
         target = path.with_suffix('.csv')
-        target.write_text('Date,Wallet,Type,Status,Amount\n' + ''.join(
-            f'{value},Coupon,Top up,Success,2\n' for value in self.export_dates), encoding='utf8')
+        import csv
+        with target.open('w', encoding='utf8', newline='') as f:
+            csv.writer(f).writerows([COUPON_HEADERS, *[coupon_row(d, '2') for d in self.export_dates]])
         return target
 
 

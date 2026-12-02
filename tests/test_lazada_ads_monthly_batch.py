@@ -57,17 +57,21 @@ class TestLazadaAdsMonthlyBatch(unittest.TestCase):
             adapter = mock_page_cls.return_value
             # Store 1: 903.15 - 49.59 - 0 = 853.56
             from PIL import Image
-            def spend(value):
+            def spend(value, kind):
                 def collect(start, end, path):
                     Image.new('RGB',(50,50),'white').save(path)
+                    adapter.evidence[kind] = {'dates':[start,end]}
+                    if kind == 'ads':
+                        from tests.lazada_ads_monthly_fixtures import daily_proof
+                        adapter.evidence[kind]['daily_export'] = daily_proof(path, start, end, value)
                     return SpendResult(value, Decimal(value), 'exact', 'THB')
                 return collect
             def coupons(start,end,path):
                 Image.new('RGB',(50,50),'white').save(path)
-                return {'is_empty':True,'filters_verified':True,'expected_count':0,
+                return {'all_pages_verified':True, 'is_empty':True,'filters_verified':True,'expected_count':0,
                         'start_date':start,'end_date':end,'country':'TH','currency':'THB'}
-            adapter.collect_ads_spend.side_effect = spend('903.15')
-            adapter.collect_affiliate_spend.side_effect = spend('49.59')
+            adapter.collect_ads_spend.side_effect = spend('903.15', 'ads')
+            adapter.collect_affiliate_spend.side_effect = spend('49.59', 'affiliate')
             adapter.prepare_and_search_coupons.side_effect = coupons
             adapter.evidence = {'fixture':True}
 

@@ -9,7 +9,7 @@ Columns A to H:
   E: 联盟截图 (Embedded image)
   F: 优惠金额 (Numeric coupon recharge amount sum or verified 0)
   G: 优惠券截图 (Embedded image)
-  H: 真实花费 (Numeric ads - affiliate - coupon, or blank)
+  H: 按原公式计算（广告－联盟－券） (Numeric ads - affiliate - coupon, or blank)
 Columns I to O:
   I: 站点
   J: 币种
@@ -43,7 +43,7 @@ HEADERS = [
     "联盟截图",
     "优惠金额",
     "优惠券截图",
-    "真实花费",
+    "按原公式计算（广告－联盟－券）",
     "站点",
     "币种",
     "统计日期范围",
@@ -141,7 +141,8 @@ def create_ads_monthly_workbook(rows: list[dict[str, Any]], run_meta: dict[str, 
         cell.font = Font(color="FFFFFF", bold=True)
         sheet.column_dimensions[get_column_letter(col_idx)].width = 20
 
-    sheet.row_dimensions[1].height = 30
+    sheet.row_dimensions[1].height = 48
+    sheet.column_dimensions["H"].width = 30
     sheet.freeze_panes = "B2"
     sheet.sheet_view.showGridLines = True
 
@@ -155,7 +156,7 @@ def create_ads_monthly_workbook(rows: list[dict[str, Any]], run_meta: dict[str, 
                     proof.verify()
             values = [Decimal(str(data.get(k))) for k in ('ads_spend', 'affiliate_spend', 'coupon_amount', 'actual_spend')]
             if not all(v.is_finite() for v in values) or values[0] - values[1] - values[2] != values[3]:
-                raise ValueError('真实花费与 B-D-F 不一致')
+                raise ValueError('按原公式计算（广告－联盟－券）与 B-D-F 不一致')
         sheet.row_dimensions[row_idx].height = 28
 
         # A: 店铺名称
@@ -182,7 +183,7 @@ def create_ads_monthly_workbook(rows: list[dict[str, Any]], run_meta: dict[str, 
         # G: 优惠券截图
         _embed_image(sheet, row_idx, 7, data.get("evidence_coupon"))
 
-        # H: 真实花费
+        # H: 按原公式计算（广告－联盟－券）
         actual_spend = data.get("actual_spend") if data.get('status') == 'success' else None
         _set_numeric_cell(sheet, row_idx, 8, actual_spend)
 

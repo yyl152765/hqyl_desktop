@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from selenium.common.exceptions import NoSuchWindowException, TimeoutException
 from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.common.action_chains import ActionChains
 
 from backend.core.ziniao_browser import ZiniaoBrowser, ZiniaoBrowserError
 from backend.core.ziniao_ip_check import ensure_ziniao_ip_check
@@ -67,8 +68,12 @@ class ZiniaoMonthlyWebDriver(ZiniaoBrowser):
         ensure_ziniao_ip_check(driver, detection_url, timeout=180)
 
     def open_store(self, store_id: str, store_name: str, entry_url: str = '') -> dict:
-        super().open_store({'store_id': store_id, 'store_name': store_name}, url=entry_url)
-        self.expected_urls[store_id] = entry_url
+        # Cross-border saved credentials belong to GSP. Opening the country
+        # report first redirects to a different, unfilled local login form.
+        launch_url = ('https://gsp.lazada-seller.cn/page/login'
+                      if urlsplit(entry_url).hostname == 'sellercenter-th.lazada-seller.cn' else entry_url)
+        super().open_store({'store_id': store_id, 'store_name': store_name}, url=launch_url)
+        self.expected_urls[store_id] = launch_url
         return {'reused': False}
 
     def visit(self, store_id: str, url: str, timeout: int = 40) -> None:
@@ -118,7 +123,9 @@ class ZiniaoMonthlyWebDriver(ZiniaoBrowser):
     def login_prefilled(self, store_id: str) -> bool:
         try:
             # Return only a boolean; credentials never cross the browser boundary.
-            state = self._driver(store_id).execute_script(PREFILLED_STATE_SCRIPT, False)
+            driver = self._driver(store_id)
+            is_gsp = urlsplit(driver.current_url).hostname in ('gsp.lazada-seller.cn', 'gsp.lazada.com')
+            state = driver.execute_script(PREFILLED_STATE_SCRIPT, is_gsp)
             return isinstance(state, dict) and state.get('filled') is True
         except Exception:
             raise ZiniaoBrowserError('无法核实紫鸟自动填充状态') from None
@@ -162,3 +169,44 @@ class ZiniaoMonthlyWebDriver(ZiniaoBrowser):
             return path
         except Exception:
             raise ZiniaoBrowserError('原始页面截图保存失败') from None
+
+    def hover(self, store_id, selector):
+        driver = self._driver(store_id)
+        elements = driver.find_elements('css selector', selector)
+        if len(elements) != 1 or not elements[0].is_displayed():
+            raise ZiniaoBrowserError('无法唯一确认指标说明图标')
+        ActionChains(driver).move_to_element(elements[0]).pause(.7).perform()
+
+    def download_file(self, store_id, trigger, destination, *, timeout=60):
+        """Native download into a new per-export directory; never reuse an old file."""
+        import shutil
+        import tempfile
+        from backend.services.lazada_ads_monthly_download import wait_for_download, compute_sha256
+        destination = Path(destination).resolve()
+        # Native Lazada filenames contain seller/name/report/date. Keep their
+        # staging path short on Windows, then preserve bytes under a short name.
+        incoming = Path(tempfile.mkdtemp(prefix='hqyl-lazada-export-')).resolve()
+        driver = self._driver(store_id)
+        try:
+            driver.execute_cdp_cmd('Browser.setDownloadBehavior', {
+                'behavior': 'allow', 'downloadPath': str(incoming)})
+            trigger()
+            original = wait_for_download(incoming, {}, timeout=timeout)
+            target = destination.with_suffix(original.suffix.lower())
+            if target.exists():
+                raise ZiniaoBrowserError('本次下载目标已存在，停止覆盖原件')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(original, target)
+            if compute_sha256(original) != compute_sha256(target):
+                raise ZiniaoBrowserError('下载原件复制校验失败')
+            # Only remove the exact directory created by this call after hashing
+            # the retained original. Failed exports stay available for diagnosis.
+            if incoming.parent == Path(tempfile.gettempdir()).resolve() and incoming.name.startswith('hqyl-lazada-export-'):
+                shutil.rmtree(incoming)
+            return target
+        finally:
+            # Restore Chromium's normal per-profile download location.
+            try:
+                driver.execute_cdp_cmd('Browser.setDownloadBehavior', {'behavior': 'default'})
+            except Exception:
+                pass  # Store lifecycle cleanup remains responsible for lost sessions.

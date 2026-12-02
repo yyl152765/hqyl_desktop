@@ -37,6 +37,7 @@ from backend.services.lazada_ads_monthly_page import (
     SpendResult,
     detect_country_from_url_or_name,
     get_site_profile,
+    monthly_entry_host,
 )
 from backend.services.lazada_ads_monthly_workbook import export_ads_monthly_workbook
 
@@ -291,6 +292,16 @@ class LazadaAdsMonthlyService:
                 return False
             expected_dates = [row['start_date'], row['end_date']]
             metrics = json.loads(Path(row['metrics_path']).read_text(encoding='utf8'))
+            if row.get('verification_version') != 1:
+                return False
+            for kind in ('ads', 'affiliate'):
+                proof = metrics.get(kind, {}).get('daily_export')
+                required = kind == 'ads' or metrics.get(kind, {}).get('estimated_commission')
+                if required and (not isinstance(proof, dict) or proof.get('verified') is not True
+                                 or proof.get('dates') != expected_dates or proof.get('file') not in hashes
+                                 or proof.get('sha256') != hashes[proof['file']]
+                                 or Decimal(proof['spend_sum']) != Decimal(row[kind + '_spend'])):
+                    return False
             if any(metrics.get(kind, {}).get('dates') != expected_dates for kind in ('ads', 'affiliate')):
                 return False
             coupon = metrics.get('coupon', {})
@@ -301,6 +312,8 @@ class LazadaAdsMonthlyService:
             if [audit_dates.get('start_date'), audit_dates.get('end_date')] != expected_dates:
                 return False
             if Decimal(audit['total_amount']) != values[2]:
+                return False
+            if row.get('raw_file') and not audit.get('page_reconciliation', {}).get('all_fields_match'):
                 return False
             if not row.get('raw_file') and not (audit.get('verified_empty') is True and values[2] == 0):
                 return False
@@ -344,8 +357,9 @@ class LazadaAdsMonthlyService:
             event('store_start',index=idx,total=len(manifest['stores']),store_name=row['store_name'])
             atomic_json(manifest_path,manifest)
             stop = False
+            adapter = None
             try:
-                opened = browser.open_store(row['store_id'],row['store_name'],entry_url=f'https://{get_site_profile(row["country"])["host"]}/sponsor/solutions/ads/report/')
+                opened = browser.open_store(row['store_id'],row['store_name'],entry_url=f'https://{monthly_entry_host(row)}/sponsor/solutions/ads/report/')
                 if isinstance(opened,dict):
                     row['window_reused'] = opened.get('reused')
                     atomic_json(manifest_path,manifest)
@@ -360,12 +374,21 @@ class LazadaAdsMonthlyService:
                     if result.decimal_value is not None and result.decimal_value.is_finite() and result.precision == 'exact':
                         row[key] = str(result.decimal_value)
                     row['evidence_'+kind] = str(screenshot)
+                    metric = adapter.evidence.get(kind, {})
+                    row[kind + '_source'] = metric.get('source', '')
+                    if kind == 'ads' or metric.get('estimated_commission'):
+                        proof = metric.get('daily_export')
+                        if not isinstance(proof, dict) or proof.get('verified') is not True:
+                            raise DownloadError('缺少已核实的逐日原件')
+                    if metric.get('estimated_commission'):
+                        row['note'] += '联盟来源：投资洞察预计总佣金（非已结算佣金）；'
                 checkpoint()
                 event('store_step',store_name=row['store_name'],step='coupon_history')
                 screenshot = attempt/'evidence'/'coupons.png'
                 filters = adapter.prepare_and_search_coupons(manifest['start_date'],manifest['end_date'],screenshot)
                 row['evidence_coupon'] = str(screenshot)
-                if filters.get('filters_verified') is not True or filters.get('expected_count') is None:
+                if (filters.get('filters_verified') is not True or filters.get('expected_count') is None
+                        or filters.get('all_pages_verified') is not True):
                     raise ValueError('优惠券筛选或完整记录数未核实')
                 if filters.get('start_date') != manifest['start_date'] or filters.get('end_date') != manifest['end_date'] or filters.get('country') != row['country'] or filters.get('currency') != row['currency']:
                     raise ValueError('优惠券日期/国家/币种不一致')
@@ -378,9 +401,13 @@ class LazadaAdsMonthlyService:
                     if not isinstance(raw, Path) or not raw.resolve().is_relative_to((attempt/'raw').resolve()):
                         raise DownloadError('导出文件未返回可核实的本批次路径')
                     amount, parsed = parse_coupon_file(raw, start_date=manifest['start_date'], end_date=manifest['end_date'],
-                                                       filters_verified=True,expected_count=filters['expected_count'],currency=row['currency'])
+                                                       filters_verified=True,expected_count=filters['expected_count'],currency=row['currency'],
+                                                       page_evidence=filters)
                     row['coupon_amount'],row['raw_file']=str(amount),str(raw)
                     audit=parsed.to_dict()
+                    excluded = len(audit.get('page_reconciliation', {}).get('excluded_out_of_range', []))
+                    if excluded:
+                        row['note'] += f'原件含 {excluded} 条范围外记录，已排除并逐项核对范围内全部明细；'
                 else:
                     raise DownloadError('优惠券记录存在，但没有可用导出入口')
                 checkpoint()
@@ -388,12 +415,16 @@ class LazadaAdsMonthlyService:
                 atomic_json(Path(row['parse_audit_path']),audit)
                 row['metrics_path']=str(attempt/'metrics.json')
                 atomic_json(Path(row['metrics_path']),adapter.evidence)
+                row['verification_version'] = 1
                 for key in ('evidence_ads','evidence_affiliate','evidence_coupon'):
                     if not image_valid(Path(row[key])):
                         raise ValueError('原始截图缺失或损坏，无法完成该店报表')
                 for filename in (row['evidence_ads'],row['evidence_affiliate'],row['evidence_coupon'],row['metrics_path'],row['parse_audit_path'],row['raw_file']):
                     if filename:
                         row['artifacts'][filename]=compute_sha256(Path(filename))
+                for proof in attempt.rglob('*'):
+                    if proof.is_file() and proof.name != 'result.json':
+                        row['artifacts'][str(proof)] = compute_sha256(proof)
                 if all(row[k] is not None for k in ('ads_spend','affiliate_spend','coupon_amount')):
                     values=[Decimal(row[k]) for k in ('ads_spend','affiliate_spend','coupon_amount')]
                     result=values[0]-values[1]-values[2]
@@ -407,12 +438,18 @@ class LazadaAdsMonthlyService:
                     row['status'],row['note']='partial','precision_unverified：广告或联盟金额未精确获取'
             except Exception as exc:
                 row['status']='cancelled' if isinstance(exc,DownloadError) and exc.code=='cancelled' else 'failed'
-                row['note'],row['actual_spend']=str(exc),None
+                row['note'],row['actual_spend']=row['note'] + str(exc),None
                 if row['status']=='cancelled':
                     manifest['status'],stop='cancelled',True
                 if (isinstance(exc,ZiniaoBrowserError) and exc.auth) or browser.cleanup_failed:
                     manifest['status'],stop='blocked',True
             finally:
+                if adapter is not None:
+                    row['metrics_path'] = str(attempt/'metrics.json')
+                    atomic_json(Path(row['metrics_path']), adapter.evidence)
+                    for proof in attempt.rglob('*'):
+                        if proof.is_file() and proof.name != 'result.json':
+                            row['artifacts'][str(proof)] = compute_sha256(proof)
                 try:
                     browser.close_store(row['store_id'])
                 except Exception as exc:

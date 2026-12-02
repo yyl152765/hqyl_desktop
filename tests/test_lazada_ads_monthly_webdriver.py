@@ -25,6 +25,7 @@ class WebDriverTransportTests(unittest.TestCase):
         self.transport.expected_urls = {'1': 'https://sellercenter.lazada.co.th/apps/seller/login'}
         self.transport.auth_failed = False
         self.driver.current_window_handle = 'original'
+        self.driver.current_url = 'https://sellercenter.lazada.co.th/apps/seller/login'
         self.driver.window_handles = ['original']
 
     def test_read_rebinds_closed_tab_before_one_script_dispatch(self):
@@ -66,6 +67,44 @@ class WebDriverTransportTests(unittest.TestCase):
         self.assertIs(self.transport.login_prefilled('1'), True)
         self.driver.execute_script.return_value = {'filled': 'not-a-boolean'}
         self.assertIs(self.transport.login_prefilled('1'), False)
+
+    def test_crossborder_uses_gsp_saved_login_selectors(self):
+        self.driver.current_url = 'https://gsp.lazada-seller.cn/page/login'
+        self.driver.execute_script.return_value = {'filled':True}
+        self.assertTrue(self.transport.login_prefilled('1'))
+        self.assertIs(self.driver.execute_script.call_args.args[1], True)
+
+    def test_native_download_retains_bytes_and_restores_default(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder)/'deep'/'coupon.xlsx'
+            staged = []
+            def trigger():
+                config = self.driver.execute_cdp_cmd.call_args.args[1]
+                path = Path(config['downloadPath'])
+                staged.append(path)
+                self.assertNotEqual(path.parent, target.parent)
+                from openpyxl import Workbook
+                book = Workbook()
+                book.active.append(['Amount'])
+                book.active.append(['10'])
+                book.save(path/'Long native report name.xlsx')
+                book.close()
+            from backend.services.lazada_ads_monthly_download import wait_for_download
+            def quick_wait(folder, snapshot, **kwargs):
+                return wait_for_download(folder, snapshot, check_interval=.001, **kwargs)
+            with patch('backend.services.lazada_ads_monthly_download.wait_for_download', side_effect=quick_wait):
+                result = self.transport.download_file('1', trigger, target, timeout=1)
+            self.assertEqual(result, target)
+            self.assertTrue(target.is_file())
+            self.assertFalse(staged[0].exists())
+            self.driver.execute_cdp_cmd.assert_called_with('Browser.setDownloadBehavior', {'behavior':'default'})
+
+    def test_failed_download_does_not_repeat_click(self):
+        trigger = MagicMock(side_effect=ZiniaoBrowserError('download click failed'))
+        with tempfile.TemporaryDirectory() as folder, self.assertRaises(ZiniaoBrowserError):
+            self.transport.download_file('1', trigger, Path(folder)/'coupon.xlsx', timeout=1)
+        trigger.assert_called_once()
+        self.driver.execute_cdp_cmd.assert_called_with('Browser.setDownloadBehavior', {'behavior':'default'})
 
     def test_native_input_waits_for_same_fading_element_before_dispatch(self):
         element = MagicMock()

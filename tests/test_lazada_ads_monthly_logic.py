@@ -149,7 +149,7 @@ class TestLazadaAdsMonthlyLogic(unittest.TestCase):
                 "联盟截图",
                 "优惠金额",
                 "优惠券截图",
-                "真实花费",
+                "按原公式计算（广告－联盟－券）",
             ],
         )
 
@@ -189,7 +189,7 @@ class TestLazadaAdsMonthlyLogic(unittest.TestCase):
             wb = load_workbook(out_file, data_only=True)
             sheet = wb["广告报表"]
             self.assertEqual(sheet.cell(1, 1).value, "店铺名称")
-            self.assertEqual(sheet.cell(1, 8).value, "真实花费")
+            self.assertEqual(sheet.cell(1, 8).value, "按原公式计算（广告－联盟－券）")
             self.assertEqual(sheet.cell(2, 1).value, "TestStore-TH")
             self.assertEqual(sheet.cell(2, 2).value, 903.15)
             self.assertEqual(sheet.cell(2, 4).value, 49.59)
