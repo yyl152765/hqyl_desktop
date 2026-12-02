@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 from openpyxl import Workbook
 from backend.services.lazada_ads_monthly_download import DownloadError, parse_coupon_file, compute_sha256
 from backend.services.lazada_ads_monthly_verify import verify_daily_spend
-from backend.core.ziniao_browser import ZiniaoBrowserError
+from backend.core.ziniao_browser import ZiniaoBrowserError, ZiniaoClickNotDispatchedError
 from backend.services.lazada_ads_monthly_page import monthly_entry_host, LazadaMonthlyPageAdapter
 from tests.lazada_ads_monthly_fixtures import COUPON_HEADERS, coupon_row
 
@@ -198,6 +198,89 @@ class NativeExportTests(unittest.TestCase):
 
     def test_rc_calendar_stops_after_two_unapplied_edits(self):
         self.assertEqual(self.simulate_rc_calendar(never_commit=True)['inputs'], 2)
+
+    def test_late_promotion_allows_same_date_to_be_reentered_after_dismissal(self):
+        browser = MagicMock()
+        browser.input_text.side_effect = [ZiniaoBrowserError('covered'), None]
+        page = LazadaMonthlyPageAdapter(browser, 'example', 'ID')
+        page.element = MagicMock(side_effect=['#old-input', '#replacement-input'])
+        page.dismiss_overlays = MagicMock()
+        page.read = MagicMock(side_effect=[True, False, '2026-11-01'])
+        with patch('backend.services.lazada_ads_monthly_page.time.sleep'):
+            page.input_date_ant('#range input', '2026-11-01')
+        self.assertEqual(browser.input_text.call_count, 2)
+        self.assertEqual(browser.input_text.call_args.args, ('example', '#replacement-input', '2026-11-01'))
+        self.assertEqual(page.evidence['date_input_recoveries'], [{'value':'2026-11-01','reason':'late_dialog'}])
+
+    def test_date_input_without_observed_dialog_or_with_auth_failure_is_not_replayed(self):
+        for auth in (False, True):
+            browser = MagicMock()
+            browser.input_text.side_effect = ZiniaoBrowserError('failed', auth=auth)
+            page = LazadaMonthlyPageAdapter(browser, 'example', 'ID')
+            page.element = MagicMock(return_value='#input')
+            page.dismiss_overlays = MagicMock()
+            page.read = MagicMock(return_value=False)
+            with self.subTest(auth=auth), self.assertRaises(ZiniaoBrowserError):
+                page.input_date_ant('#range input', '2026-11-01')
+            browser.input_text.assert_called_once()
+            if auth:
+                page.read.assert_not_called()
+
+    def test_late_dialog_date_recovery_is_bounded(self):
+        browser = MagicMock()
+        browser.input_text.side_effect = ZiniaoBrowserError('covered')
+        page = LazadaMonthlyPageAdapter(browser, 'example', 'ID')
+        page.element = MagicMock(return_value='#input')
+        page.dismiss_overlays = MagicMock()
+        page.read = MagicMock(side_effect=[True, False])
+        with self.assertRaises(ZiniaoBrowserError):
+            page.input_date_ant('#range input', '2026-11-01')
+        self.assertEqual(browser.input_text.call_count, 2)
+
+    def test_disappeared_promotion_close_is_rechecked_only_before_click_dispatch(self):
+        page = LazadaMonthlyPageAdapter(MagicMock(), 'example', 'VN')
+        page.element = MagicMock(side_effect=['#old-close', None, None, None, None])
+        page.browser.click.side_effect = ZiniaoClickNotDispatchedError('detached')
+        with patch('backend.services.lazada_ads_monthly_page.time.sleep'):
+            page.dismiss_overlays()
+        page.browser.click.assert_called_once()
+        self.assertEqual(page.element.call_count, 5)
+
+    def test_uncertain_close_click_is_not_replayed(self):
+        page = LazadaMonthlyPageAdapter(MagicMock(), 'example', 'VN')
+        page.element = MagicMock(return_value='#close')
+        page.browser.click.side_effect = ZiniaoBrowserError('unknown dispatch result')
+        with self.assertRaises(ZiniaoBrowserError):
+            page.dismiss_overlays()
+        page.browser.click.assert_called_once()
+
+    def test_ant_date_waits_for_commit_and_bounds_reverted_edits(self):
+        for mode, expected_calls in (('delayed', 1), ('reverted', 2), ('never_commits', 2)):
+            state = {'time':0, 'calls':0, 'pending':None, 'value':'2026-11-25'}
+            page = LazadaMonthlyPageAdapter(MagicMock(), 'example', 'TH')
+            page.element = MagicMock(return_value='#input')
+            page.dismiss_overlays = MagicMock()
+            def enter(*args, **kwargs):
+                state['calls'] += 1
+                if mode == 'delayed' or (mode == 'reverted' and state['calls'] == 2):
+                    state['pending'] = state['time'] + 1
+            def read(script):
+                if state['pending'] is not None and state['time'] >= state['pending']:
+                    state['value'] = '2026-11-01'
+                return state['value']
+            def sleep(seconds):
+                state['time'] += seconds
+            page.browser.input_text.side_effect = enter
+            page.read = read
+            with self.subTest(mode=mode), patch('backend.services.lazada_ads_monthly_page.time.sleep', side_effect=sleep), patch(
+                    'backend.services.lazada_ads_monthly_page.time.monotonic', side_effect=lambda: state['time']):
+                if mode == 'never_commits':
+                    with self.assertRaisesRegex(ZiniaoBrowserError, '日期输入未生效'):
+                        page.input_date_ant('#range input', '2026-11-01')
+                else:
+                    page.input_date_ant('#range input', '2026-11-01')
+                    self.assertEqual(state['value'], '2026-11-01')
+            self.assertEqual(state['calls'], expected_calls)
 
 
 if __name__ == '__main__':

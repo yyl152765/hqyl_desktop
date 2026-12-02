@@ -133,6 +133,10 @@ class DateRangeContractTests(unittest.TestCase):
                 return ['Start date', 'End date']
             if 'map(e=>e.value)' in expression:
                 return actual_dates if actual_dates is not None else ['2026-11-01', '2026-11-30']
+            if 'document.querySelector(' in expression and '?.value' in expression:
+                # Individual input commits succeed; actual_dates can model a
+                # later controlled-range rollback at the final readback.
+                return '2026-11-01' if 'Start date' in expression else '2026-11-30'
             if '.ant-spin-spinning' in expression:
                 return False
             self.fail('Unexpected page read')

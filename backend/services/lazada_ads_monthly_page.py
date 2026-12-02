@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 from backend.services.lazada_ads_monthly_download import _parse_decimal, DownloadError
 from backend.services.lazada_ads_monthly_verify import verify_daily_spend
 
-from backend.core.ziniao_browser import ZiniaoBrowserError, ZiniaoPageNavigatingError
+from backend.core.ziniao_browser import ZiniaoBrowserError, ZiniaoPageNavigatingError, ZiniaoClickNotDispatchedError
 from backend.services.lazada_ads_monthly_webdriver import ZiniaoMonthlyWebDriver
 
 logger = logging.getLogger(__name__)
@@ -136,9 +136,17 @@ def verify_spend_label_currency(label: str, expected_currency: str) -> None:
         raise ZiniaoBrowserError('无法核实 Spend 卡片标题')
     token = (match.group(1) or '').strip()
     if token:
-        code = {'泰铢': 'THB'}.get(token, token.upper())
+        aliases = {
+            'PHP': ('PHP', '₱', '菲律宾比索', '菲律宾披索'),
+            'MYR': ('MYR', 'RM', '马币', '马来币', '林吉特', '马来西亚林吉特', '令吉', '马来西亚令吉'),
+            'THB': ('THB', '฿', '泰铢', '泰銖'),
+            'IDR': ('IDR', 'RP', '印尼盾', '印尼卢比', '印度尼西亚盾', '印度尼西亚卢比'),
+            'VND': ('VND', '₫', 'Đ', '越南盾'),
+            'SGD': ('SGD', 'S$', 'SG$', '新加坡元', '新加坡币', '新币', '新加坡美元'),
+        }
+        code = next((currency for currency, names in aliases.items() if token.upper() in names), None)
         if code != expected_currency:
-            raise ZiniaoBrowserError('Spend 币种与站点不一致或币种标识无法核实')
+            raise ZiniaoBrowserError(f'Spend 币种与站点不一致或币种标识无法核实：页面“{token}”，站点应为 {expected_currency}')
 
 
 class LazadaMonthlyPageAdapter:
@@ -251,7 +259,46 @@ class LazadaMonthlyPageAdapter:
 
     def dismiss_overlays(self):
         for selector in ('.next-dialog .next-dialog-close', 'button.ant-modal-close', '[data-testid="dialog-close"]', '.a-l-notification-operate-btn.icon-close'):
-            self.click(selector, optional=True)
+            for attempt in range(2):
+                try:
+                    self.click(selector, optional=True)
+                    break
+                except ZiniaoClickNotDispatchedError as exc:
+                    # A late promotion may replace/remove its close button
+                    # while Lazada finishes rendering. No click was dispatched;
+                    # resolve only this optional dismissal control once again.
+                    if exc.auth or attempt:
+                        raise
+                    time.sleep(.2)
+
+    def input_date_ant(self, selector, value):
+        visible_dialog = '''[...document.querySelectorAll('.next-dialog,.ant-modal,[role="dialog"]')].some(e=>e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0&&getComputedStyle(e).visibility!=='hidden')'''
+        for attempt in range(2):
+            self.dismiss_overlays()
+            target = self.element(selector)
+            try:
+                self.browser.input_text(self.store_id, target, value, submit=True)
+            except ZiniaoBrowserError as exc:
+                if exc.auth or attempt or not self.read(visible_dialog):
+                    raise
+                # Retry only the same date value after an observed late dialog
+                # is dismissed. Never replay downloads or business buttons.
+                self.dismiss_overlays()
+                self.wait(lambda: not self.read(visible_dialog), '联盟推广弹窗未关闭，停止设置日期')
+                self.evidence.setdefault('date_input_recoveries', []).append({'value':value, 'reason':'late_dialog'})
+                continue
+            # The next endpoint must not reopen the picker before its controlled
+            # state commits. A completed edit whose value visibly reverted can
+            # be re-entered once; unknown input failures are never replayed.
+            time.sleep(1)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if self.read(f'document.querySelector({json.dumps(selector)})?.value') == value:
+                    return
+                time.sleep(.5)
+            if attempt:
+                raise ZiniaoBrowserError(f'日期输入未生效：请求 {value}，已停止本店采集')
+            self.evidence.setdefault('date_input_recoveries', []).append({'value':value, 'reason':'unapplied_edit'})
 
     def wait_for_page_ready(self, max_wait=25):
         self.wait(lambda: self.read('document.readyState') in ('complete', 'interactive'), '页面加载超时', max_wait)
@@ -297,9 +344,7 @@ class LazadaMonthlyPageAdapter:
         if before[1] < start_date:
             order.reverse()
         for idx, value in order:
-            self.dismiss_overlays()
-            selector = self.element(container + ' input[placeholder=' + json.dumps(selectors[idx], ensure_ascii=False) + ']')
-            self.browser.input_text(self.store_id, selector, value, submit=True)
+            self.input_date_ant(container + ' input[placeholder=' + json.dumps(selectors[idx], ensure_ascii=False) + ']', value)
         deadline = time.monotonic() + 25
         actual = []
         while time.monotonic() < deadline:
@@ -415,9 +460,14 @@ class LazadaMonthlyPageAdapter:
             state = next_state
         else:
             raise ZiniaoBrowserError('Spend 卡片未稳定')
+        self.evidence[kind] = {**state, 'currency':self.profile['currency'], 'verified':False}
         if state['count'] != 1 or state['dates'] != [start, end] or state['host'] != self.profile['host']:
             raise ZiniaoBrowserError('Spend 日期、站点或卡片范围核实失败')
-        verify_spend_label_currency(state['label'], self.profile['currency'])
+        try:
+            verify_spend_label_currency(state['label'], self.profile['currency'])
+        except ZiniaoBrowserError:
+            self.browser.screenshot(self.store_id, screenshot_path, full_page=False)
+            raise
         if state.get('country') and state['country'].upper() != self.country:
             raise ZiniaoBrowserError('联盟页面站点标识不一致')
         result = parse_spend_card_value(state['text'], state.get('exact') or '', self.profile['currency'])

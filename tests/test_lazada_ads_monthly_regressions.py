@@ -64,6 +64,38 @@ class MonthlyRegressionTests(unittest.TestCase):
         with self.assertRaises(ZiniaoBrowserError):
             verify_spend_label_currency('花费(泰铢)', 'MYR')
 
+    def test_six_site_currency_labels_accept_only_the_corresponding_currency(self):
+        labels = {
+            'PHP': ('PHP', '菲律宾比索', '₱'),
+            'MYR': ('MYR', '马来西亚林吉特', '马币', '马来币', 'RM'),
+            'THB': ('THB', '泰铢', '฿'),
+            'IDR': ('IDR', '印尼盾', '印尼卢比', '印度尼西亚卢比', 'Rp'),
+            'VND': ('VND', '越南盾', '₫'),
+            'SGD': ('SGD', '新加坡元', '新币', 'S$'),
+        }
+        for expected, tokens in labels.items():
+            for token in tokens:
+                for title in (f'Spend({token})', f'花费（{token}）'):
+                    with self.subTest(expected=expected, title=title):
+                        verify_spend_label_currency(title, expected)
+                        for wrong in labels.keys() - {expected}:
+                            with self.assertRaises(ZiniaoBrowserError) as error:
+                                verify_spend_label_currency(title, wrong)
+                            self.assertIn(token, str(error.exception))
+                            self.assertIn(wrong, str(error.exception))
+
+    def test_ambiguous_or_foreign_currency_remains_rejected(self):
+        for token in ('$', '美元', 'USD', 'INR', '未知币种', 'IDR/USD'):
+            for expected in ('PHP', 'MYR', 'THB', 'IDR', 'VND', 'SGD'):
+                with self.subTest(token=token, expected=expected), self.assertRaises(ZiniaoBrowserError):
+                    verify_spend_label_currency(f'Spend({token})', expected)
+
+    def test_indonesian_abbreviated_display_uses_exact_attribute(self):
+        result = parse_spend_card_value('128,34 K', '128345.67', 'IDR')
+        self.assertEqual(result.decimal_value, Decimal('128345.67'))
+        self.assertEqual(result.precision, 'exact')
+        self.assertIsNone(parse_spend_card_value('128,34 K', '', 'IDR').decimal_value)
+
     def test_non_amount_text_cannot_be_parsed_as_amount(self):
         for text in ('2026-10-01 Spend 500', '500 20%', 'Spend 42 orders 10'):
             with self.subTest(text=text):
