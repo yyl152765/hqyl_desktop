@@ -286,15 +286,16 @@ def _prices(sheet: Any, layout: dict[str, Any], row: int, job: CampaignWorkbookJ
     columns = layout["columns"]
     base = _read_price(sheet.cell(row, columns["base_price"]))
     campaign_cell = sheet.cell(row, columns["campaign_price"])
+    selected_cell, recommended = campaign_cell, False
     if campaign_cell.data_type == "f":
         # Read a verified extraction directly from its literal recommendation.
         # Other formulas still need conversion to values in Excel/WPS.
         if layout["mode"] in {"regular", "invited"} and "recommended_price" in columns:
             candidate = sheet.cell(row, columns["recommended_price"])
             if _is_recommended_textafter(campaign_cell, candidate):
-                return base, _read_price(candidate, recommended=True), True
-        _read_price(campaign_cell)
-    selected_cell, recommended = campaign_cell, False
+                selected_cell, recommended = candidate, True
+        if selected_cell is campaign_cell:
+            _read_price(campaign_cell)
     if layout["mode"] == "invited":
         candidate = sheet.cell(row, columns["recommended_price"])
         if candidate.value is not None and str(candidate.value).strip():
@@ -310,10 +311,9 @@ def _prices(sheet: Any, layout: dict[str, Any], row: int, job: CampaignWorkbookJ
     elif layout["mode"] == "plain" and (campaign_cell.value is None or not str(campaign_cell.value).strip()):
         raise ValueError(f"{campaign_cell.coordinate} 缺少活动价，请在源 Excel 中填写后再筛选")
     price = _read_price(selected_cell, recommended=recommended)
-    if selected_cell is not campaign_cell:
-        return base, price, True
+    updated = selected_cell is not campaign_cell
     if not job.reprice_equal_prices or price != base or job.threshold == 1:
-        return base, price, False
+        return base, price, updated
 
     # Round up only when the product exceeds Excel's numeric precision. This
     # keeps the saved price at or above the exact minimum used for screening.
@@ -323,7 +323,7 @@ def _prices(sheet: Any, layout: dict[str, Any], row: int, job: CampaignWorkbookJ
         discounted = base * job.threshold
     if float(discounted) < float_info.min:
         raise ValueError(f"{campaign_cell.coordinate} 改价结果太小，无法保存为有效的 Excel 价格")
-    return base, discounted, discounted != price
+    return base, discounted, updated or discounted != price
 
 
 def _book(source: Path):

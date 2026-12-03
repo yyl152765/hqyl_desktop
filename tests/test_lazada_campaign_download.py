@@ -690,7 +690,7 @@ class CampaignExportFlow(unittest.TestCase):
 
     def test_desktop_original_price_mode_applies_the_custom_discount(self):
         self._check_desktop_download("reprice_equal_prices", [
-            ("A", 100, 95, 92.75), ("B", 100, 94.99, 92.74), ("D", 132, 122.43, None), ("E", 100, 100, 100),
+            ("A", 100, 95, 92.75), ("B", 100, 94.99, 92.74), ("D", 132, 122.43, None), ("E", 100, 92.75, 100),
         ])
 
     def _check_desktop_download(self, processing_mode, expected_rows):

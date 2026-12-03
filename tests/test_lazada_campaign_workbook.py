@@ -89,11 +89,47 @@ class CampaignWorkbookTests(unittest.TestCase):
                          [3, 4, 1, 1])
         sheet = self.output(result).active
         self.assertEqual([(row[0], row[6]) for row in sheet.iter_rows(min_row=3, values_only=True)],
-                         [("same", 125.4), ("above", 97), ("at-threshold", 95), ("fill", 100)])
+                         [("same", 125.4), ("above", 97), ("at-threshold", 95), ("fill", 95)])
         self.assertEqual(sheet["G3"].data_type, "n")
         removed = result["files"][0]["removed_sku_preview"]
         self.assertEqual([(row["sku"], row["activity_price"]) for row in removed], [("sku-floor", "113.05")])
         self.assertEqual(source.read_bytes(), original)
+
+    def test_filled_equal_prices_use_custom_discount_before_sku_comparison(self):
+        reference = self.reference([["sku-floor", 90.01], ["below", 1000]])
+        for source_kind in ("recommended", "maximum", "invited", "extraction"):
+            with self.subTest(source_kind=source_kind):
+                source = self.root / f"{source_kind}.xlsx"
+                book = Workbook()
+                sheet = book.active
+                base_header = "当前价格" if source_kind == "invited" else "售价"
+                fill_header = "最高活动价" if source_kind == "maximum" else "推荐价格"
+                sheet.append(["卖家SKU", base_header, "大促价格 (必填)", fill_header])
+                for row, (sku, base, recommended) in enumerate([
+                    ("equal", 352, 352), ("sku-floor", 100, 100), ("above", 100, 94),
+                    ("boundary", 100, 90), ("below", 100, 89.99),
+                ], 2):
+                    price = f'=TEXTAFTER(D{row},"<=")' if source_kind == "extraction" else None
+                    value = recommended if source_kind == "maximum" else f"<= {recommended}"
+                    sheet.append([sku, base, price, value])
+                book.save(source)
+                book.close()
+                original = source.read_bytes()
+
+                default = self.run_job([source], threshold="0.90", sku_price_file=reference)
+                self.assertEqual(self.output(default).active["C2"].value, 352)
+                result = self.run_job([source], threshold="0.90", reprice_equal_prices=True,
+                                      sku_price_file=reference)
+                self.assertTrue(result["is_complete"], result)
+                self.assertEqual((result["kept_rows"], result["removed_rows"], result["sku_removed_rows"]), (3, 1, 1))
+                output = self.output(result).active
+                self.assertEqual([(r[0], r[2]) for r in output.iter_rows(min_row=2, values_only=True)],
+                                 [("equal", 316.8), ("above", 94), ("boundary", 90)])
+                self.assertTrue(all(output.cell(row, 3).data_type == "n" for row in range(2, 5)))
+                removed = result["files"][0]["removed_sku_preview"]
+                self.assertEqual([(r["sku"], Decimal(r["activity_price"])) for r in removed],
+                                 [("sku-floor", Decimal("90"))])
+                self.assertEqual(source.read_bytes(), original)
 
     def test_repriced_excel_values_pass_the_same_threshold_when_read_back(self):
         source = self.write(mode="regular", rows=[

@@ -43,7 +43,7 @@
               </div>
               <div class="campaign-rule">
                 <div>折扣率 = 活动价 ÷ 原价。低于 <strong id="thresholdLabel">95%</strong> 的行移出结果。</div>
-                <label id="repriceEqualPricesOption" class="checkbox-field" hidden><input id="repriceEqualPrices" type="checkbox" disabled /><span>已有活动价等于原价时，按最低折扣率改价</span></label>
+                <label id="repriceEqualPricesOption" class="checkbox-field" hidden><input id="repriceEqualPrices" type="checkbox" disabled /><span>活动价等于原价时，按最低折扣率改价（含推荐价补填）</span></label>
               </div>
               <p class="campaign-note">通用表头：原价、活动价，推荐价选填。普通活动模板中活动价为空时，自动取推荐价格上限填入，例如 0 &lt; Price &lt;= 95 按 95 计算。通用表按已有活动价筛选；缺失价格或无法核算的行另存异常明细。</p>
               <label class="campaign-output-field" for="campaignOutputDir"><span>结果保存目录</span><div class="input-action"><input id="campaignOutputDir" placeholder="输入或选择本地保存目录" required disabled /><button id="chooseOutputBtn" type="button" class="secondary" disabled>选择</button></div></label>
