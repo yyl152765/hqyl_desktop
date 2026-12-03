@@ -631,9 +631,17 @@ class MonthlyWithdrawalRegistrar:
                 if record.get("currency") != COUNTRY_CURRENCIES[mapping["country"]]:
                     raise MonthlySheetError("币种与国家不一致")
                 usd = self.operator._withdrawal_usd_total(record)
-                if usd is None:
+                vnd_without_usd = mapping["country"] == "VN" and usd is None
+                if usd is None and not vnd_without_usd:
                     raise MonthlySheetError("逐笔备注缺少唯一可核实的美元实付金额")
+                # Vietnam's withdrawal statements can confirm VND without a paid
+                # USD value. Blank deliberately replaces any stale prior USD;
+                # it must never be estimated from an exchange rate or set to 0.
+                if vnd_without_usd:
+                    usd = ""
                 status = "已确认无提现" if record["status"] == "no_withdrawal" else "已登记"
+                if vnd_without_usd:
+                    status = "已登记（VND，美元未确认）"
                 original_row = list(mapping["expected"])
                 original_meta = copy.deepcopy(previous)
                 receipt_start = len(self.receipts)
@@ -648,9 +656,11 @@ class MonthlyWithdrawalRegistrar:
                 self._write_meta(mapping, status="登记中", merchant_id=merchant_id)
                 self._write_cells(mapping, updates, "withdrawal_result")
                 self._write_meta(mapping, status=status, merchant_id=merchant_id, evidence_id=evidence_id)
-                result = {"status": "written", "reason": "写表及回读成功", "sheet_id": mapping["sheet_id"],
+                reason = "越南盾金额登记及回读成功；美元实付未确认" if vnd_without_usd else "写表及回读成功"
+                result = {"status": "written", "reason": reason, "sheet_id": mapping["sheet_id"],
                           "row_number": mapping["row_number"], "amount": str(decision["amount"]),
-                          "usd_total": usd, "evidence_url": evidence_url, "receipt_file": str(self.receipt_file),
+                          "currency": record["currency"], "usd_total": usd,
+                          "evidence_url": evidence_url, "receipt_file": str(self.receipt_file),
                           "online_sheet_url": f"https://alidocs.dingtalk.com/i/nodes/{self.doc_id}"}
             except Exception as exc:
                 result = {"status": "write_failed" if not isinstance(exc, MonthlySheetError) else "blocked_registration",
@@ -682,7 +692,7 @@ class MonthlyWithdrawalRegistrar:
                 old_evidence = current[columns["来源凭证"] - 1]
                 old_updated = current[columns["更新时间"] - 1]
                 meta_status = self.meta[(self.month, mapping["country"], mapping["store_id"])]["status"]
-                success_states = {"已登记", "已确认无提现"}
+                success_states = {"已登记", "已确认无提现", "已登记（VND，美元未确认）"}
                 # A legacy amount or successful timestamp is also evidence of
                 # a prior result, even if its source link was manually cleared.
                 prior_result = (old_status in success_states or meta_status in success_states

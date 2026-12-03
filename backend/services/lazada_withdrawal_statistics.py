@@ -521,6 +521,75 @@ return true;
     return dismissed
 
 
+def _clear_withdrawal_overlays(driver: Any, withdrawal: Any) -> None:
+    """Use the existing observed dismiss controls before any page interaction."""
+    withdrawal.close_lazada_popups(driver)
+    _dismiss_balance_update_modal(driver)
+    _dismiss_guided_tours(driver)
+
+
+def _prepare_withdrawal_language(driver: Any, withdrawal: Any, logger: logging.Logger,
+                                 *, timeout: float = 20) -> dict:
+    from backend.services.lazada_balance_language import LazadaLanguageError, ensure_lazada_chinese
+
+    # The page can show its onboarding overlay after document.readyState becomes
+    # complete. Only retry a blocked entry: once Chinese has been selected, its
+    # reload/language checks must finish or fail without another selection.
+    for attempt in range(3):
+        _clear_withdrawal_overlays(driver, withdrawal)
+        try:
+            result = ensure_lazada_chinese(driver, timeout=timeout)
+        except LazadaLanguageError as exc:
+            if str(exc) != "Lazada 语言菜单入口被遮挡或不可操作" or attempt == 2:
+                raise
+            logger.warning("语言菜单入口暂不可操作，清理已知弹窗后重试（%s/3）", attempt + 2)
+            time.sleep(.5)
+            continue
+        # Selecting a language reloads the document and can show those same
+        # overlays again. Clear them before capturing context or selecting dates.
+        _clear_withdrawal_overlays(driver, withdrawal)
+        return result
+    raise AssertionError("unreachable language preparation state")
+
+
+def _withdrawal_login_retry_location(driver: Any) -> bool:
+    """Retries stay on the launcher or an observed, trusted Lazada origin."""
+    try:
+        page = urlsplit(str(driver.current_url or ""))
+        if page.scheme == "chrome-extension" and page.path == "/index.html":
+            return True
+        hosts = {item["domain"] for item in COUNTRIES.values()}
+        hosts.update(f"sellercenter-{country.lower()}.lazada-seller.cn" for country in COUNTRIES)
+        hosts.update({"gsp.lazada.com", "gsp.lazada-seller.cn"})
+        path = page.path.rstrip("/").lower()
+        return (page.scheme == "https" and page.hostname in hosts and page.port in (None, 443)
+                and not page.username and not page.password
+                and path != "/apps/register" and not path.startswith("/apps/register/"))
+    except (ValueError, TypeError):
+        return False
+
+
+def _ensure_withdrawal_login(util: Any, withdrawal: Any, logger: logging.Logger) -> None:
+    """Recheck login after a launcher handoff, before any collection or write."""
+    transient_messages = {
+        "未识别到 Lazada 已登录页面，请人工确认当前店铺状态",
+        "当前疑似登录页，但未找到登录按钮，请人工确认",
+    }
+    for attempt in range(3):
+        try:
+            withdrawal._ensure_lazada_login(util)
+            return
+        except RuntimeError as exc:
+            if (str(exc) not in transient_messages or attempt == 2
+                    or not _withdrawal_login_retry_location(util.driver)):
+                raise
+            # The original wait can observe a transition from the extension to
+            # the login form without attempting its button. Start a fresh login
+            # check on the current page, never replay an SSO URL or a collection.
+            logger.warning("登录页面尚未就绪，等待后重新检查当前页面（%s/3）", attempt + 2)
+            time.sleep(2)
+
+
 def _scroll_to_balance_transactions(driver: Any) -> bool:
     try:
         moved = bool(
@@ -1096,7 +1165,7 @@ def _process_ph_my(
                 if time.monotonic() >= deadline:
                     raise RuntimeError("紫鸟 Lazada 登录交接页面未完成跳转，请稍后补跑")
                 time.sleep(.2)
-        withdrawal._ensure_lazada_login(util)
+        _ensure_withdrawal_login(util, withdrawal, logger)
         # Sign in at the saved GSP launcher first, then select the actual country
         # origin. GSP's default MY menu is not the selected store's country.
         driver.get(f"https://{COUNTRIES[job.country]['domain']}/")
@@ -1152,12 +1221,13 @@ def _process_ph_my(
             result.merchant_id = str(merchant)
             evidence.scope["merchant_id"] = result.merchant_id
         if job.collect_evidence:
-            from backend.services.lazada_balance_language import ensure_lazada_chinese
-            ensure_lazada_chinese(driver)
+            _prepare_withdrawal_language(driver, withdrawal, logger)
+            after_language_merchant = driver.execute_script("return String(window.dadaConfig && window.dadaConfig.sellerId || '');")
+            if str(after_language_merchant or "") != result.merchant_id:
+                raise RuntimeError("语言准备后实际商户身份变化，停止采集")
             evidence.capture_page_context()
-        withdrawal.close_lazada_popups(driver)
-        _dismiss_balance_update_modal(driver)
-        _dismiss_guided_tours(driver)
+        else:
+            _clear_withdrawal_overlays(driver, withdrawal)
 
         selected, before, after = _select_withdrawal_filter(driver)
         if not selected:

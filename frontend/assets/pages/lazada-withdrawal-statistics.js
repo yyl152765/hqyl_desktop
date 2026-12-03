@@ -139,11 +139,13 @@
   function renderCatalog(result, fromTask = false) {
     const stores = Array.isArray(result.stores) ? result.stores : [];
     const pending = Array.isArray(result.pending) ? result.pending : [];
+    const legacyRows = Array.isArray(result.legacy_unbound_rows) ? result.legacy_unbound_rows : [];
     catalog = { stores, pending };
     const counts = selectedCountries().map((code) => `${COUNTRY_NAMES[code]} ${result.counts?.[code] ?? stores.filter((store) => store.country === code).length}`);
     const prefix = result.preview ? "演示名单 · " : fromTask ? "本批次名单 · " : "";
     const scope = fromTask ? "名单按本批次执行账号的授权范围保存。" : "名单仅覆盖当前账号的授权范围。";
-    $("lazadaCatalogStatus").textContent = `${prefix}${counts.join(" / ")}；待核对 ${pending.length}。${scope}`;
+    const legacyNote = legacyRows.length ? `；旧表待核对 ${legacyRows.length} 行` : "";
+    $("lazadaCatalogStatus").textContent = `${prefix}${counts.join(" / ")}；目录待核对 ${pending.length}${legacyNote}。${scope}`;
     const body = $("lazadaCatalogBody");
     body.textContent = "";
     stores.forEach((store) => {
@@ -159,7 +161,12 @@
       item.textContent = `${store.store_name || store.name || store.store_id || "未识别店铺"}：${store.reason || store.message || "身份或站点需核对"}`;
       list.appendChild(item);
     });
-    $("lazadaPendingDetails").hidden = pending.length === 0;
+    legacyRows.forEach((store) => {
+      const item = document.createElement("li");
+      item.textContent = `旧表第 ${store.row_number} 行 · ${store.store_name || "未识别店铺"}：${store.reason || "店铺身份需核对"}`;
+      list.appendChild(item);
+    });
+    $("lazadaPendingDetails").hidden = pending.length + legacyRows.length === 0;
     updateStoreCount();
   }
 
@@ -326,7 +333,7 @@
       }
       if (!store.evidence_dir && !evidenceUrl) evidenceCell.textContent = "未生成";
       appendCell(row, store.updated_at || store.finished_at || "—");
-      const archiveNote = store.balance_page_unavailable ? "未取得提现流水，收入账单仅归档；" : "";
+      const archiveNote = store.balance_page_unavailable ? "My Balance 未开放，未取得提现流水；" : "";
       appendCell(row, archiveNote + (store.message || store.sheet_write_reason || "—"));
       body.appendChild(row);
     });
@@ -382,11 +389,12 @@
       restoreRunScope(result);
       const stores = Array.isArray(result.stores) ? result.stores : [];
       const pending = Array.isArray(result.pending) ? result.pending : [];
+      const legacyRows = Array.isArray(result.legacy_unbound_rows) ? result.legacy_unbound_rows : [];
       const written = stores.filter(registered).length;
       const unavailable = stores.filter((store) => store.balance_page_unavailable || store.status === "page_unavailable").length;
       $("matchedCount").textContent = String(result.matched_store_count ?? stores.length);
       $("recordCount").textContent = String(written);
-      $("failedCount").textContent = result.preview || result.is_preview ? "界面演示，未登记真实数据" : `已登记 ${written} / 未完成 ${stores.length - written} / 待核对 ${pending.length} / 页面受限 ${unavailable}`;
+      $("failedCount").textContent = result.preview || result.is_preview ? "界面演示，未登记真实数据" : `已登记 ${written} / 未完成 ${stores.length - written} / 目录待核对 ${pending.length} / 旧表待核对 ${legacyRows.length} 行 / My Balance 未开放 ${unavailable}`;
       outputDir = result.output_dir || outputDir;
       $("outputFile").textContent = result.output_file ? "结果已生成" : "未生成";
       $("lazadaOpenOutputBtn").disabled = !outputDir;

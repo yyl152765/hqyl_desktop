@@ -174,6 +174,23 @@ const submit = () => element("lazadaWithdrawalForm").listeners.submit({ preventD
   await delayedPreview;
   assert.equal(element("lazadaPendingList").children.length, 0);
   assert.equal(element("lazadaPendingDetails").hidden, true);
+
+  // A verified VND-only result has no invented USD; unresolved legacy rows are
+  // visible even when the browser catalog itself has no pending candidates.
+  page.applyResult({ stores: [
+    { country: "VN", store_id: "vnd-done", store_name: "越南合成店", status: "success", sheet_write_status: "written", amount: "250000", usd_total: "", message: "按越南盾 VND 登记，美元实付未确认" },
+    { country: "VN", store_id: "vn-unavailable", store_name: "越南受限店", status: "page_unavailable", balance_page_unavailable: true, message: "平台未开放" }
+  ], pending: [], legacy_unbound_rows: [
+    { country: "TH", sheet_id: "legacy", row_number: 2, store_name: "旧负责人合成店", reason: "店铺身份需核对" }
+  ] });
+  assert.equal(element("recordCount").textContent, "1");
+  assert.equal(element("lazadaResultBody").children[0].children[2].textContent, "250000 VND");
+  assert.equal(element("lazadaResultBody").children[0].children[3].textContent, "—");
+  assert.match(element("failedCount").textContent, /目录待核对 0 \/ 旧表待核对 1 行 \/ My Balance 未开放 1/);
+  assert.equal(element("lazadaPendingDetails").hidden, false);
+  assert.equal(element("lazadaPendingList").children[0].textContent, "旧表第 2 行 · 旧负责人合成店：店铺身份需核对");
+  assert.match(element("lazadaCatalogStatus").textContent, /目录待核对 0；旧表待核对 1 行/);
+  assert.doesNotMatch(element("lazadaResultBody").children[1].children[7].textContent, /收入账单仅归档/);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 '''
         with tempfile.TemporaryDirectory() as directory:

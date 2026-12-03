@@ -254,6 +254,57 @@ class MonthlyBatchTests(unittest.TestCase):
         self.assertEqual(result["success_store_count"], 1)
         self.assertTrue(result["errors"])
 
+    def test_legacy_row_review_counts_do_not_double_count_blocked_store_ids(self):
+        self.rows.append({"store_id": "99", "store_name": "合成-未识别Lazada店铺", "platform_name": "Lazada - 全球(CN)"})
+        legacy = {"country": "PH", "sheet_id": "synthetic-sheet", "row_number": 2,
+                  "store_name": "旧负责人-LZ跨境菲律宾1", "reason": "旧表店铺行无法建立唯一稳定身份"}
+        self.registrar.errors = [legacy, dict(legacy), {"country": "PH", "store_id": "1", "reason": "禁止追加"}]
+        self.registrar.blocked_ids.add("1")
+        result = self.run_batch()
+        self.assertFalse(result["success"])
+        self.assertEqual(result["legacy_unbound_row_count"], 1)
+        self.assertEqual(result["legacy_unbound_rows"], [legacy])
+        self.assertEqual(result["pending_review_count"], 2)
+        self.assertIn("目录待核对 1，旧表待核对 1 行", result["message"])
+        self.assertEqual(result["failed_store_count"], 1)
+        self.assertEqual(self.collect_calls, [])
+
+    def test_vietnam_paid_vnd_is_successful_without_inventing_usd(self):
+        self.rows = [catalog_row("1", "VN")]
+        self.registrar.outcome = {"status": "written", "amount": "100.00", "currency": "VND", "usd_total": ""}
+        result = self.run_batch()
+        self.assertTrue(result["success"], result)
+        row = result["stores"][0]
+        self.assertEqual((row["amount"], row["usd_total"]), ("100.00", ""))
+        self.assertIn("按越南盾 VND 登记，美元实付未确认", row["message"])
+
+    def test_unavailable_stores_have_separate_durable_record_and_remain_incomplete(self):
+        self.rows = [catalog_row("1", "VN"), catalog_row("2", "MY")]
+        def collect(transport, store, *args):
+            current, result = self.collect(transport, store, *args)
+            if store["store_id"] == "1":
+                result.status = "page_unavailable"
+                result.balance_page_unavailable = True
+                result.evidence_complete = False
+                result.message = "My Balance 尚未开放，未取得提现流水"
+            else:
+                result.status, result.evidence_complete = "failed", False
+                result.message = "synthetic login failed"
+            return current, result
+        result = self.run_batch(collect_func=collect)
+        self.assertFalse(result["success"])
+        self.assertEqual((result["success_store_count"], result["failed_store_count"]), (0, 2))
+        self.assertEqual(result["unavailable_store_count"], 1)
+        self.assertEqual(self.registrar.registered, [])
+        saved = json.loads(Path(result["unavailable_stores_file"]).read_text(encoding="utf-8"))
+        self.assertEqual(saved["month"], "2026-11")
+        self.assertEqual(saved["stores"], result["unavailable_stores"])
+        row = saved["stores"][0]
+        self.assertEqual((row["store_id"], row["country"], row["month"]), ("1", "VN", "2026-11"))
+        self.assertEqual(row["store_name"], self.rows[0]["store_name"])
+        self.assertEqual(row["reason"], "My Balance 尚未开放，未取得提现流水")
+        self.assertIn("My Balance 未开放 1 家", result["message"])
+
     def test_failure_diagnostics_are_exposed_without_authorizing_money_registration(self):
         def collect(*args):
             current, result = self.collect(*args)

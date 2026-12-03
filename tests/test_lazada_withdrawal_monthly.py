@@ -296,6 +296,85 @@ class MonthlyTests(unittest.TestCase):
         self.assertEqual(self.register(registrar, entry, evidence_url="https://example.test/file?signature=temporary")["status"], "blocked_registration")
         self.assertEqual(self.register(registrar, entry, merchant_id="")["status"], "blocked_registration")
 
+    def test_vietnam_registers_verified_vnd_without_usd_and_clears_stale_usd(self):
+        entry, registrar = store(country="VN"), self.registrar()
+        mapping = registrar.prepare([entry])["1"]
+        self.assertEqual(self.register(registrar, entry)["usd_total"], "3.00")
+        data = collection(entry)
+        data["remark"] = "提现成功，银行处理中"
+        data["transaction_records"][0].update(raw_remark=data["remark"], remark=data["remark"])
+        result = self.register(registrar, entry, data)
+        self.assertEqual((result["status"], result["currency"], result["usd_total"]), ("written", "VND", ""))
+        self.assertEqual(self.api.read(mapping["sheet_id"], "C2:E2")[0][::2], ["100.00", ""])
+        self.assertEqual(self.api.read(mapping["sheet_id"], "F2"), [["已登记（VND，美元未确认）"]])
+        self.assertIn("美元实付未确认", result["reason"])
+        before = self.api.read(mapping["sheet_id"], "C2:H2")[0]
+        failure = registrar.record_failure(entry, "synthetic later failure")
+        self.assertTrue(failure["preserved_previous_result"])
+        after = self.api.read(mapping["sheet_id"], "C2:H2")[0]
+        self.assertEqual(after[:3], before[:3])
+        self.assertEqual(after[4:], before[4:])
+
+    def test_vietnam_missing_usd_does_not_relax_amount_currency_or_evidence_validation(self):
+        entry, registrar = store(country="VN"), self.registrar()
+        mapping = registrar.prepare([entry])["1"]
+        for mutation in (lambda data: data.update(record_count=2),
+                         lambda data: data.update(amount="0.00"),
+                         lambda data: data.update(currency="THB")):
+            with self.subTest(mutation=mutation):
+                data = collection(entry)
+                data["remark"] = "提现成功"
+                data["transaction_records"][0].update(raw_remark=data["remark"], remark=data["remark"])
+                mutation(data)
+                self.assertEqual(self.register(registrar, entry, data)["status"], "blocked_registration")
+        self.assertEqual(self.register(registrar, entry, evidence_complete=False)["status"], "blocked_registration")
+        self.assertEqual(self.api.read(mapping["sheet_id"], "C2:E2"), [["", "", ""]])
+
+    def test_other_countries_still_require_paid_usd_in_every_transaction(self):
+        entries = [store(str(index), country) for index, country in enumerate(("PH", "MY", "TH"), 1)]
+        registrar = self.registrar()
+        mappings = registrar.prepare(entries)
+        for entry in entries:
+            with self.subTest(country=entry["country"]):
+                data = collection(entry)
+                data["remark"] = "提现成功"
+                data["transaction_records"][0].update(raw_remark=data["remark"], remark=data["remark"])
+                result = self.register(registrar, entry, data)
+                self.assertEqual(result["status"], "blocked_registration")
+                self.assertIn("美元实付", result["reason"])
+                self.assertEqual(self.api.read(mappings[entry["store_id"]]["sheet_id"], "C2:E2"), [["", "", ""]])
+
+    def test_vietnam_confirmed_empty_still_records_proven_zero(self):
+        entry, registrar = store(country="VN"), self.registrar()
+        mapping = registrar.prepare([entry])["1"]
+        data = collection(entry, empty=True)
+        data["empty_confirmed"] = False
+        self.assertEqual(self.register(registrar, entry, data)["status"], "blocked_registration")
+        result = self.register(registrar, entry, collection(entry, empty=True))
+        self.assertEqual((result["status"], result["usd_total"]), ("written", "0.00"))
+        self.assertEqual(self.api.read(mapping["sheet_id"], "C2:E2")[0][::2], ["0.00", "0.00"])
+
+    def test_failed_vietnam_split_write_restores_previous_usd_and_vnd(self):
+        entry = store(country="VN")
+        identity = self.api.add("越南2026-11", [HEADERS + ["人工列"], [entry["store_name"], PERIOD, "", "", "", "keep"]])
+        registrar = self.registrar()
+        registrar.prepare([entry])
+        self.assertEqual(self.register(registrar, entry)["status"], "written")
+        before = self.api.read(identity, "A2:I2")
+        data = collection(entry)
+        data["remark"] = "提现成功"
+        data["transaction_records"][0].update(raw_remark=data["remark"], remark=data["remark"])
+        original_write = self.api.write
+        def fail_status(sid, target, values):
+            if sid == identity and target.startswith("G2:"):
+                raise TimeoutError("synthetic status write failed")
+            return original_write(sid, target, values)
+        self.api.write = fail_status
+        result = self.register(registrar, entry, data)
+        self.assertTrue(result.get("restored_previous_result"), result)
+        self.assertNotEqual(result["status"], "written")
+        self.assertEqual(self.api.read(identity, "A2:I2"), before)
+
     def test_same_merchant_in_two_browser_configs_is_not_double_counted(self):
         one, two = store("1"), store("2")
         registrar = self.registrar()
