@@ -1,11 +1,13 @@
 """Account-bound WebDriver transport for the monthly advertising report."""
 from __future__ import annotations
 
+import os
 import re
 import time
 import unicodedata
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from selenium.common.exceptions import NoSuchWindowException, TimeoutException
 from selenium.webdriver.common.keys import Keys
@@ -13,6 +15,7 @@ from selenium.webdriver.common.action_chains import ActionChains
 
 from backend.core.ziniao_browser import ZiniaoBrowser, ZiniaoBrowserError
 from backend.core.ziniao_ip_check import ensure_ziniao_ip_check
+from backend.services.balance_evidence import BalanceEvidenceError, capture_balance_evidence
 from backend.services.lazada_balance_login import PREFILLED_STATE_SCRIPT
 
 
@@ -161,14 +164,37 @@ class ZiniaoMonthlyWebDriver(ZiniaoBrowser):
 
     def screenshot(self, store_id: str, save_path: Path | str,
                    full_page: bool = False, timeout: int = 15) -> Path:
+        """Preserve the verified store's native browser chrome and visible page."""
+        store_name = getattr(self, 'catalog', {}).get(store_id, {}).get('store_name')
+        if not isinstance(store_name, str) or not store_name.strip():
+            raise ZiniaoBrowserError('截图所需的店铺完整名称缺失，请重新匹配店铺')
         path = Path(save_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f'.{path.stem}.{uuid4().hex}.png')
         try:
-            if not self._driver(store_id).save_screenshot(str(path)) or not path.is_file():
+            driver = self._driver(store_id)
+            page_handle = driver.current_window_handle
+            if not page_handle or page_handle != self.targets.get(store_id):
+                raise ZiniaoBrowserError('截图前无法确认目标店铺页签')
+            path.parent.mkdir(parents=True, exist_ok=True)
+            capture_balance_evidence(driver, temporary, store_name, '广告月报')
+            # The shared capture verifies the window identity, URL and page
+            # visibility. A different tab can have the same URL, so verify its
+            # handle too before publishing this image as successful evidence.
+            if (driver.current_window_handle != page_handle
+                    or self.targets.get(store_id) != page_handle):
+                raise ZiniaoBrowserError('截图期间目标店铺页签发生变化，请重试该店铺')
+            if not temporary.is_file() or temporary.stat().st_size == 0:
                 raise ValueError()
+            os.replace(temporary, path)
             return path
+        except ZiniaoBrowserError:
+            raise
+        except BalanceEvidenceError as exc:
+            raise ZiniaoBrowserError(f'含店铺名的原始窗口截图失败：{exc}') from None
         except Exception:
-            raise ZiniaoBrowserError('原始页面截图保存失败') from None
+            raise ZiniaoBrowserError('含店铺名的原始窗口截图保存失败') from None
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def hover(self, store_id, selector):
         driver = self._driver(store_id)

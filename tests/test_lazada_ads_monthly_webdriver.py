@@ -10,6 +10,7 @@ from selenium.common.exceptions import StaleElementReferenceException
 
 from backend.core.ziniao_browser import ZiniaoBrowserError
 from backend.core import ziniao_ip_check
+from backend.services.balance_evidence import BalanceEvidenceError
 from backend.services.lazada_ads_monthly import LazadaAdsMonthlyService, validate_ads_monthly_request
 from backend.services.lazada_ads_monthly_page import detect_country_from_url_or_name
 from backend.services.lazada_ads_monthly_webdriver import ZiniaoMonthlyWebDriver
@@ -22,6 +23,7 @@ class WebDriverTransportTests(unittest.TestCase):
         self.driver = MagicMock()
         self.transport.drivers = {'1': self.driver}
         self.transport.targets = {'1': 'original'}
+        self.transport.catalog = {'1': {'store_id': '1', 'store_name': 'Fixture-LZ泰国店铺'}}
         self.transport.expected_urls = {'1': 'https://sellercenter.lazada.co.th/apps/seller/login'}
         self.transport.auth_failed = False
         self.driver.current_window_handle = 'original'
@@ -138,13 +140,78 @@ class WebDriverTransportTests(unittest.TestCase):
                 element.click.assert_not_called()
                 element.send_keys.assert_not_called()
 
-    def test_screenshot_failure_is_not_replaced(self):
-        self.driver.save_screenshot.return_value = False
-        with tempfile.TemporaryDirectory() as root:
+    def test_screenshot_keeps_native_window_bytes_and_verified_store_name(self):
+        original = b'original window pixels, including native store toolbar'
+        def capture(driver, path, store_name, label):
+            self.assertIs(driver, self.driver)
+            self.assertEqual(store_name, 'Fixture-LZ泰国店铺')
+            Path(path).write_bytes(original)
+        with tempfile.TemporaryDirectory() as root, patch(
+                'backend.services.lazada_ads_monthly_webdriver.capture_balance_evidence',
+                side_effect=capture) as capture_window:
             path = Path(root) / 'evidence.png'
-            with self.assertRaises(ZiniaoBrowserError):
+            self.assertEqual(self.transport.screenshot('1', path), path)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(Path(root).iterdir()), [path])
+            capture_window.assert_called_once()
+            self.driver.save_screenshot.assert_not_called()
+
+    def test_screenshot_requires_catalog_name_before_capturing(self):
+        for catalog in ({}, {'1': {}}, {'1': {'store_name': '  '}}):
+            with self.subTest(catalog=catalog), tempfile.TemporaryDirectory() as root, patch(
+                    'backend.services.lazada_ads_monthly_webdriver.capture_balance_evidence') as capture_window:
+                self.transport.catalog = catalog
+                path = Path(root) / 'evidence.png'
+                with self.assertRaisesRegex(ZiniaoBrowserError, '店铺完整名称缺失'):
+                    self.transport.screenshot('1', path)
+                capture_window.assert_not_called()
+                self.driver.save_screenshot.assert_not_called()
+                self.assertFalse(path.exists())
+
+    def test_screenshot_failure_is_not_replaced(self):
+        def fail_capture(driver, path, store_name, label):
+            Path(path).write_bytes(b'incomplete native capture')
+            raise BalanceEvidenceError('店铺窗口已最小化')
+        with tempfile.TemporaryDirectory() as root, patch(
+                'backend.services.lazada_ads_monthly_webdriver.capture_balance_evidence',
+                side_effect=fail_capture):
+            path = Path(root) / 'evidence.png'
+            with self.assertRaisesRegex(ZiniaoBrowserError, '店铺窗口已最小化'):
                 self.transport.screenshot('1', path)
             self.assertFalse(path.exists())
+            self.assertEqual(list(Path(root).iterdir()), [])
+            self.driver.save_screenshot.assert_not_called()
+
+    def test_same_url_tab_or_target_change_rejects_and_removes_staged_screenshot(self):
+        for change_target in (False, True):
+            with self.subTest(change_target=change_target), tempfile.TemporaryDirectory() as root:
+                self.driver.current_window_handle = 'original'
+                self.transport.targets['1'] = 'original'
+                original_url = self.driver.current_url
+                def changed_capture(driver, path, store_name, label):
+                    Path(path).write_bytes(b'native capture before tab switch')
+                    if change_target:
+                        self.transport.targets['1'] = 'other-tab'
+                    else:
+                        driver.current_window_handle = 'other-tab'
+                with patch('backend.services.lazada_ads_monthly_webdriver.capture_balance_evidence',
+                           side_effect=changed_capture):
+                    path = Path(root) / 'evidence.png'
+                    with self.assertRaisesRegex(ZiniaoBrowserError, '页签发生变化'):
+                        self.transport.screenshot('1', path)
+                self.assertEqual(self.driver.current_url, original_url)
+                self.assertFalse(path.exists())
+                self.assertEqual(list(Path(root).iterdir()), [])
+                self.driver.save_screenshot.assert_not_called()
+
+    def test_screenshot_without_a_native_output_is_rejected(self):
+        with tempfile.TemporaryDirectory() as root, patch(
+                'backend.services.lazada_ads_monthly_webdriver.capture_balance_evidence'):
+            path = Path(root) / 'evidence.png'
+            with self.assertRaisesRegex(ZiniaoBrowserError, '原始窗口截图保存失败'):
+                self.transport.screenshot('1', path)
+            self.assertFalse(path.exists())
+            self.driver.save_screenshot.assert_not_called()
 
     def test_open_store_uses_monthly_ip_budget_before_launcher(self):
         runtime = MagicMock()

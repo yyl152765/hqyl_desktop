@@ -405,7 +405,7 @@ def _parse_coupon_rows(
                 dates_found.append(date_val)
 
         for column, accepted, label in (
-            (wallet_col, {'coupon', 'coupons', '优惠券', '优惠券钱包'}, '钱包'),
+            (wallet_col, {'coupon', 'coupons', 'voucher', '优惠券', '优惠券钱包'}, '钱包'),
             (type_col, {'topup', 'top up', 'top-up', 'recharge', '充值'}, '类型'),
         ):
             if column is not None and _clean_header(row[column]).lower() not in accepted:

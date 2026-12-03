@@ -84,7 +84,7 @@ COUPON_FIELDS = (
     ('Amount', '金额'),
     ('type', 'Category', '类目'),
     ('subType', 'Sub Category', 'Subcategory', '子类目'),
-    ('Method', 'Top Up Method', 'Top-up Method', 'Recharge Method', '充值方式'),
+    ('Method', 'Top Up Method', 'Top-up Method', 'Top-up Methods', 'Recharge Method', '充值方式'),
     ('Status', '状态'),
 )
 
@@ -107,7 +107,7 @@ def coupon_record(headers, row):
         raise DownloadError('优惠券交易时间必须精确到秒', code='date_unverified')
     values[0], values[3] = timestamp, str(_parse_decimal(values[3]).normalize())
     mappings = {
-        1: {'coupon': 'coupon', 'coupons': 'coupon', '优惠券': 'coupon', '优惠券钱包': 'coupon'},
+        1: {'coupon': 'coupon', 'coupons': 'coupon', 'voucher': 'coupon', '优惠券': 'coupon', '优惠券钱包': 'coupon'},
         2: {'topup': 'recharge', 'top up': 'recharge', 'top-up': 'recharge', 'recharge': 'recharge', '充值': 'recharge'},
         7: {'success': 'success', '成功': 'success', 'failed': 'failed', '失败': 'failed', 'pending': 'pending', '待处理': 'pending'},
     }

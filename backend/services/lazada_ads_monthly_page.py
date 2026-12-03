@@ -570,11 +570,14 @@ class LazadaMonthlyPageAdapter:
         selected = self.read(f'document.querySelector({json.dumps(selector)})?.querySelector("em")?.innerText')
         if selected not in values:
             self.browser.click(self.store_id, selector)
-            self.wait(lambda: self.read('document.querySelectorAll(".next-select-menu-item").length') > 0, '筛选选项未展开')
-            self.click('.next-select-menu-item', values)
-        selected = self.read(f'document.querySelector({json.dumps(selector)})?.querySelector("em")?.innerText')
-        if selected not in values:
-            raise ZiniaoBrowserError('优惠券筛选没有生效')
+            # Hidden menus can remain mounted. Wait for the exact visible
+            # option, keeping duplicate matches an error and dispatching once.
+            target = self.wait(lambda: self.element('.next-select-menu-item', values, optional=True),
+                               f'优惠券筛选选项未就绪（{labels[0]}：{" / ".join(values)}）')
+            self.browser.click(self.store_id, target)
+        selected = self.wait(lambda: (value if (value := self.read(
+            f'document.querySelector({json.dumps(selector)})?.querySelector("em")?.innerText')) in values else None),
+            f'优惠券筛选没有生效（{labels[0]}）')
         return selected
 
     def prepare_and_search_coupons(self, start_date, end_date, screenshot_path):
@@ -584,7 +587,8 @@ class LazadaMonthlyPageAdapter:
         self.wait(lambda: self.read('!!document.querySelector("input.date-input")'), '交易历史筛选未加载')
         # The innermost tab panel containing this unique date field owns all filters/table.
         self.coupon_scope = self.element('.next-tabs-tabpane:has(input.date-input):not(:has(.next-tabs-tabpane input.date-input))')
-        fields = ((['钱包','Wallet'], ['优惠券','Coupon']),
+        # PH's English wallet label is Voucher; Coupon remains in other sites.
+        fields = ((['钱包','Wallet'], ['优惠券','Coupon','Voucher']),
                   (['交易类型','Transaction Type','Type'], ['充值','Top up','Top Up','Recharge']),
                   (['状态','Status'], ['全部','All']))
         selected = [self._filter(labels, values) for labels, values in fields]
