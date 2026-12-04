@@ -200,7 +200,7 @@ from backend.update_service import (
 )
 
 
-APP_VERSION = "1.0.32"
+APP_VERSION = "1.0.33"
 APP_NAME = "寰球云联自动化平台"
 
 
