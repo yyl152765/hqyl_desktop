@@ -30,6 +30,10 @@ try:
 except ImportError:
     from backend.services.bigseller_benchmark_workbook import XLS_WARNING, _read_xls
 from backend.services.erp_sku_earliest_store_checkpoint import empty_row
+from backend.services.erp_sku_earliest_store_repository import (
+    DEFAULT_METRIC,
+    normalize_metric,
+)
 
 MAX_SKUS = 10_000
 HEADER_SEARCH_ROWS = 10
@@ -37,26 +41,93 @@ SKU_HEADERS = ("库存SKU编号", "库存SKU", "SKU")  # priority order
 PREFERRED_SHEET = "动销总表"
 GENERATED_AUTHOR = "HQYL ERP SKU earliest store"
 GENERATED_MARKER = "HQYL_ERP_SKU_EARLIEST_V1"
-OUTPUT_HEADERS = {
-    "shop": "创建时间第一店铺",
-    "time": "最早平台创建时间",
-    "status": "创建时间对标状态",
-    "note": "创建时间对标说明",
+METRIC_WORKBOOK_CONFIG: dict[str, dict[str, Any]] = {
+    "create_time": {
+        "headers": {
+            "shop": "创建时间第一店铺",
+            "time": "最早平台创建时间",
+            "status": "创建时间对标状态",
+            "note": "创建时间对标说明",
+        },
+        "marker_keys": {"shop": "shop", "time": "time", "status": "status", "note": "note"},
+        "widths": {"shop": 30, "time": 24, "status": 20, "note": 60},
+        "detail_title": "ERP创建时间对标明细",
+        "summary_title": "ERP创建时间对标汇总",
+        "detail_kind": "detail",
+        "summary_kind": "summary",
+        "file_tag": "ERP创建时间对标",
+        "value_key": "time",
+        "value_field": "create_time",
+        "value_kind": "datetime",
+    },
+    "views": {
+        "headers": {
+            "shop": "浏览量TOP1店铺",
+            "value": "最高单商品浏览量",
+            "status": "浏览量对标状态",
+            "note": "浏览量对标说明",
+        },
+        "marker_keys": {
+            "shop": "views:shop",
+            "value": "views:value",
+            "status": "views:status",
+            "note": "views:note",
+        },
+        "widths": {"shop": 30, "value": 20, "status": 20, "note": 60},
+        "detail_title": "ERP浏览量对标明细",
+        "summary_title": "ERP浏览量对标汇总",
+        "detail_kind": "detail:views",
+        "summary_kind": "summary:views",
+        "file_tag": "ERP浏览量对标",
+        "value_key": "value",
+        "value_field": "item_views",
+        "value_kind": "int",
+    },
+    "sales": {
+        "headers": {
+            "shop": "销量TOP1店铺",
+            "value": "最高单商品销量",
+            "status": "销量对标状态",
+            "note": "销量对标说明",
+        },
+        "marker_keys": {
+            "shop": "sales:shop",
+            "value": "sales:value",
+            "status": "sales:status",
+            "note": "sales:note",
+        },
+        "widths": {"shop": 30, "value": 20, "status": 20, "note": 60},
+        "detail_title": "ERP销量对标明细",
+        "summary_title": "ERP销量对标汇总",
+        "detail_kind": "detail:sales",
+        "summary_kind": "summary:sales",
+        "file_tag": "ERP销量对标",
+        "value_key": "value",
+        "value_field": "item_sale",
+        "value_kind": "int",
+    },
 }
-COLUMN_WIDTHS = {"shop": 30, "time": 24, "status": 20, "note": 60}
+OUTPUT_HEADERS = dict(METRIC_WORKBOOK_CONFIG[DEFAULT_METRIC]["headers"])
+COLUMN_WIDTHS = dict(METRIC_WORKBOOK_CONFIG[DEFAULT_METRIC]["widths"])
 STATUS_LABELS = {"matched": "已匹配", "not_found": "ERP留存范围未找到", "incomplete": "数据待核验",
                  "failed": "查询失败", "not_run": "未执行"}
-DETAIL_TITLE = "ERP创建时间对标明细"
-SUMMARY_TITLE = "ERP创建时间对标汇总"
+DETAIL_TITLE = METRIC_WORKBOOK_CONFIG[DEFAULT_METRIC]["detail_title"]
+SUMMARY_TITLE = METRIC_WORKBOOK_CONFIG[DEFAULT_METRIC]["summary_title"]
 DETAIL_HEADERS = (
     "来源工作表", "来源行号", "输入SKU", "对标状态", "匹配SKU", "匹配来源", "Shop ID", "店名", "站点", "Item ID",
-    "Model ID", "平台创建时间", "商品状态", "商品归档", "变体归档", "匹配商品数", "匹配店铺数", "并列店铺数",
-    "并列店铺", "数据问题数", "基础采集时间", "变体采集时间", "查询时间", "说明",
+    "Model ID", "平台创建时间", "单商品浏览量", "单商品销量", "商品状态", "商品归档", "变体归档", "匹配商品数",
+    "匹配店铺数", "并列店铺数", "并列店铺", "数据问题数", "基础采集时间", "变体采集时间", "指标采集时间", "查询时间", "说明",
 )
-DETAIL_WIDTHS = (20, 10, 28, 18, 28, 18, 16, 28, 8, 18, 18, 22, 16, 10, 10, 10, 10, 10, 40, 10, 22, 22, 22, 60)
-TEXT_DETAIL_COLUMNS = {3, 5, 7, 8, 10, 11, 19}
-TIME_DETAIL_COLUMNS = {12, 21, 22, 23}
+DETAIL_WIDTHS = (
+    20, 10, 28, 18, 28, 18, 16, 28, 8, 18,
+    18, 22, 14, 14, 16, 10, 10, 10,
+    10, 10, 40, 10, 22, 22, 22, 22, 60,
+)
+TEXT_DETAIL_COLUMNS = {3, 5, 7, 8, 10, 11, 21}
+TIME_DETAIL_COLUMNS = {12, 23, 24, 25, 26}
+INT_DETAIL_COLUMNS = {13, 14}
 DATE_FORMAT = "yyyy-mm-dd hh:mm:ss"
+INT_FORMAT = "#,##0"
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 
@@ -257,15 +328,27 @@ def _time(value: Any) -> datetime | None:
         return None
 
 
-def _normalize(sku: str, row: Mapping[str, Any] | None) -> dict[str, Any]:
+def _is_nonneg_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _normalize(sku: str, row: Mapping[str, Any] | None, metric: str = DEFAULT_METRIC) -> dict[str, Any]:
     if not row or row.get("sku") != sku:
         data = empty_row(sku, "本次未取得查询结果，请重新查询", "failed")
     else:
         data = dict(row)
+        data.setdefault("item_views", None)
+        data.setdefault("item_sale", None)
+        data.setdefault("extra_clean_time", "")
     if data["status"] not in STATUS_LABELS:
         data = empty_row(sku, "查询结果状态异常，请重新查询", "failed")
-    if data["status"] == "matched" and _time(data["create_time"]) is None:
-        data = empty_row(sku, "结果缺少有效创建时间，请重新查询", "failed")
+    if data["status"] == "matched":
+        if metric == "create_time" and _time(data["create_time"]) is None:
+            data = empty_row(sku, "结果缺少有效创建时间，请重新查询", "failed")
+        elif metric == "views" and not _is_nonneg_int(data.get("item_views")):
+            data = empty_row(sku, "结果缺少有效浏览量，请重新查询", "failed")
+        elif metric == "sales" and not _is_nonneg_int(data.get("item_sale")):
+            data = empty_row(sku, "结果缺少有效销量，请重新查询", "failed")
     return data
 
 
@@ -275,20 +358,24 @@ def _style_header(cell: Any) -> None:
     cell.alignment = Alignment(vertical="center", wrap_text=True)
 
 
-def _output_columns(sheet: Any, header_row: int) -> dict[str, int]:
+def _output_columns(sheet: Any, header_row: int, config: Mapping[str, Any]) -> dict[str, int]:
     columns: dict[str, int] = {}
-    for key, title in OUTPUT_HEADERS.items():
+    headers: Mapping[str, str] = config["headers"]
+    marker_keys: Mapping[str, str] = config["marker_keys"]
+    widths: Mapping[str, int] = config["widths"]
+    for slot, title in headers.items():
+        marker_key = marker_keys[slot]
         owned = [cell for cell in sheet[header_row]
-                 if cell.value == title and _owned_comment(cell.comment, kind="column", sheet_name=sheet.title, key=key)]
+                 if cell.value == title and _owned_comment(cell.comment, kind="column", sheet_name=sheet.title, key=marker_key)]
         if len(owned) > 1:
             raise ValueError(f"检测到多列重复的模块标记：{title}，请保留一列后重试")
         # A header cell that is empty but has content below is never reused: always append.
         cell = owned[0] if owned else sheet.cell(header_row, sheet.max_column + 1)
         _write(cell, title)
-        cell.comment = Comment(_marker("column", sheet.title, key), GENERATED_AUTHOR)
+        cell.comment = Comment(_marker("column", sheet.title, marker_key), GENERATED_AUTHOR)
         _style_header(cell)
-        sheet.column_dimensions[get_column_letter(cell.column)].width = COLUMN_WIDTHS[key]
-        columns[key] = cell.column
+        sheet.column_dimensions[get_column_letter(cell.column)].width = widths[slot]
+        columns[slot] = cell.column
     return columns
 
 
@@ -313,59 +400,85 @@ def _generated_sheet(book: Any, kind: str, base_title: str, source_sheet: str, h
     return sheet
 
 
-def _append(sheet: Any, number: int, values: Sequence[Any], text_columns: set[int], time_columns: set[int]) -> None:
+def _append(
+    sheet: Any, number: int, values: Sequence[Any],
+    text_columns: set[int], time_columns: set[int], int_columns: set[int],
+) -> None:
     for column, value in enumerate(values, 1):
         cell = sheet.cell(number, column)
         _write(cell, value)
-        cell.number_format = DATE_FORMAT if column in time_columns else "@" if column in text_columns else "General"
+        if column in time_columns:
+            cell.number_format = DATE_FORMAT
+        elif column in text_columns:
+            cell.number_format = "@"
+        elif column in int_columns and _is_nonneg_int(value):
+            cell.number_format = INT_FORMAT
+        else:
+            cell.number_format = "General"
         cell.alignment = Alignment(vertical="top", wrap_text=True)
 
 
 def _detail_values(sheet_name: str, number: int, sku: str, row: Mapping[str, Any]) -> tuple[Any, ...]:
+    views = row.get("item_views")
+    sale = row.get("item_sale")
     return (
         sheet_name, number, sku, STATUS_LABELS[row["status"]], row["matched_sku"], row["match_source"],
         row["candidate_shop_id"], row["candidate_shop_name"], row["region"], row["item_id"], row["model_id"],
-        _time(row["create_time"]), row["item_status"], row["item_archived"], row["model_archived"],
+        _time(row["create_time"]),
+        views if _is_nonneg_int(views) else "",
+        sale if _is_nonneg_int(sale) else "",
+        row["item_status"], row["item_archived"], row["model_archived"],
         row["matched_item_count"], row["matched_shop_count"], row["tied_shop_count"], row["tied_shops"],
         row["data_issue_count"], _time(row["base_clean_time"]), _time(row["model_clean_time"]),
-        _time(row["queried_at"]), row["message"],
+        _time(row.get("extra_clean_time", "")), _time(row["queried_at"]), row["message"],
     )
 
 
-def _fill_result_cells(sheet: Any, number: int, key: str, column: int, lines_for: Sequence[tuple[str, dict]],
-                       skipped: Sequence[Mapping[str, Any]]) -> None:
+def _fill_result_cells(
+    sheet: Any, number: int, slot: str, column: int, lines_for: Sequence[tuple[str, dict]],
+    skipped: Sequence[Mapping[str, Any]], config: Mapping[str, Any],
+) -> None:
     cell = sheet.cell(number, column)
+    value_field = config["value_field"]
+    value_kind = config["value_kind"]
+    is_value_slot = slot == config["value_key"]
     multiple = len(lines_for) + len(skipped) > 1
     if multiple:
         lines = []
         for sku, row in lines_for:
-            if key == "shop":
-                shown = row["candidate_shop_name"] if row["status"] == "matched" else ""
-            elif key == "time":
-                shown = row["create_time"] if row["status"] == "matched" else ""
-            elif key == "status":
+            if slot == "shop":
+                shown: Any = row["candidate_shop_name"] if row["status"] == "matched" else ""
+            elif is_value_slot:
+                shown = row[value_field] if row["status"] == "matched" else None
+            elif slot == "status":
                 shown = STATUS_LABELS[row["status"]]
             else:
                 shown = row["message"]
-            lines.append(f"{sku}：{shown or '—'}")
-        if key in {"status", "note"}:
-            lines.extend(f"{item['value']}：{'未查询' if key == 'status' else item['reason']}" for item in skipped)
+            display = "—" if shown is None or shown == "" else str(shown)
+            lines.append(f"{sku}：{display}")
+        if slot in {"status", "note"}:
+            lines.extend(f"{item['value']}：{'未查询' if slot == 'status' else item['reason']}" for item in skipped)
         _write(cell, "\n".join(lines))
         cell.number_format = "@"
     elif lines_for:
         _, row = lines_for[0]
-        if key == "shop":
+        if slot == "shop":
             _write(cell, row["candidate_shop_name"] if row["status"] == "matched" else None)
             cell.number_format = "@"
-        elif key == "time":
-            _write(cell, _time(row["create_time"]) if row["status"] == "matched" else None)
-            cell.number_format = DATE_FORMAT
-        elif key == "status":
+        elif is_value_slot:
+            matched_val = row[value_field] if row["status"] == "matched" else None
+            if value_kind == "datetime":
+                _write(cell, _time(matched_val) if matched_val else None)
+                cell.number_format = DATE_FORMAT
+            else:
+                _write(cell, matched_val if _is_nonneg_int(matched_val) else None)
+                cell.number_format = INT_FORMAT
+        elif slot == "status":
             _write(cell, STATUS_LABELS[row["status"]])
         else:
             _write(cell, row["message"])
     elif skipped:
-        _write(cell, "未查询" if key == "status" else skipped[0]["reason"] if key == "note" else None)
+        _write(cell, "未查询" if slot == "status" else skipped[0]["reason"] if slot == "note" else None)
     cell.alignment = Alignment(vertical="top", wrap_text=True)
 
 
@@ -374,9 +487,11 @@ def export_workbook(input_data: SkuInput, rows: Sequence[Mapping[str, Any]] | Ma
     destination = Path(output_dir).expanduser().resolve()
     if destination.exists() and not destination.is_dir():
         raise ValueError("输出目录不能是文件")
-    lookup = dict(rows) if isinstance(rows, Mapping) else {str(row.get("sku", "")): row for row in rows}
-    results = {sku: _normalize(sku, lookup.get(sku)) for sku in input_data.skus}
     metadata = dict(metadata or {})
+    metric = normalize_metric(metadata.get("metric"))
+    config = METRIC_WORKBOOK_CONFIG[metric]
+    lookup = dict(rows) if isinstance(rows, Mapping) else {str(row.get("sku", "")): row for row in rows}
+    results = {sku: _normalize(sku, lookup.get(sku), metric) for sku in input_data.skus}
     source = input_data.source_path
     if source is not None:
         source = _source_path(source)
@@ -401,8 +516,8 @@ def export_workbook(input_data: SkuInput, rows: Sequence[Mapping[str, Any]] | Ma
         sheet = book[input_data.sheet_name]
         if _find_header(sheet) != (input_data.header_row, input_data.sku_column):
             raise ValueError("来源表头已变化，请重新选择文件")
-        columns = _output_columns(sheet, input_data.header_row)
-        detail = _generated_sheet(book, "detail", DETAIL_TITLE, sheet.title, DETAIL_HEADERS)
+        columns = _output_columns(sheet, input_data.header_row, config)
+        detail = _generated_sheet(book, config["detail_kind"], config["detail_title"], sheet.title, DETAIL_HEADERS)
         for index, width in enumerate(DETAIL_WIDTHS, 1):
             detail.column_dimensions[get_column_letter(index)].width = width
         detail.freeze_panes = "D2"
@@ -417,18 +532,19 @@ def export_workbook(input_data: SkuInput, rows: Sequence[Mapping[str, Any]] | Ma
             skus = input_data.row_skus.get(number, ())
             skipped = skipped_by_row.get(number, [])
             pairs = [(sku, results[sku]) for sku in skus]
-            for key, column in columns.items():
-                _fill_result_cells(sheet, number, key, column, pairs, skipped)
+            for slot, column in columns.items():
+                _fill_result_cells(sheet, number, slot, column, pairs, skipped, config)
             for sku, row in pairs:
-                _append(detail, next_row, _detail_values(sheet.title, number, sku, row), TEXT_DETAIL_COLUMNS, TIME_DETAIL_COLUMNS)
+                _append(detail, next_row, _detail_values(sheet.title, number, sku, row),
+                        TEXT_DETAIL_COLUMNS, TIME_DETAIL_COLUMNS, INT_DETAIL_COLUMNS)
                 next_row += 1
             for item in skipped:
                 blank = empty_row(item["value"], item["reason"], "not_run")
                 _append(detail, next_row, _detail_values(sheet.title, number, item["value"], blank),
-                        TEXT_DETAIL_COLUMNS, TIME_DETAIL_COLUMNS)
+                        TEXT_DETAIL_COLUMNS, TIME_DETAIL_COLUMNS, INT_DETAIL_COLUMNS)
                 next_row += 1
         detail.auto_filter.ref = f"A1:{get_column_letter(len(DETAIL_HEADERS))}{max(detail.max_row, 1)}"
-        summary = _generated_sheet(book, "summary", SUMMARY_TITLE, sheet.title)
+        summary = _generated_sheet(book, config["summary_kind"], config["summary_title"], sheet.title)
         summary.column_dimensions["A"].width = 26
         summary.column_dimensions["B"].width = 100
         counts = {status: sum(row["status"] == status for row in results.values()) for status in STATUS_LABELS}
@@ -441,13 +557,13 @@ def export_workbook(input_data: SkuInput, rows: Sequence[Mapping[str, Any]] | Ma
             summary.cell(index, 1).font = Font(name="微软雅黑", bold=True)
             _write(summary.cell(index, 2), value if isinstance(value, (int, float)) else str(value))
             summary.cell(index, 2).alignment = Alignment(vertical="top", wrap_text=True)
-        summary["A1"].comment = Comment(_marker("summary", sheet.title), GENERATED_AUTHOR)
+        summary["A1"].comment = Comment(_marker(config["summary_kind"], sheet.title), GENERATED_AUTHOR)
         if source is not None and input_data.source_sha256 and claim._sha256(source) != input_data.source_sha256:
             raise ValueError("源工作簿在导出期间已变化，请重新选择文件")
         destination.mkdir(parents=True, exist_ok=True)
         incomplete = metadata.get("is_complete") is False or any(
             row["status"] in {"failed", "not_run", "incomplete"} for row in results.values())
-        filename = (f"{stem}_ERP创建时间对标_{datetime.now().astimezone():%Y%m%d_%H%M%S}_{uuid4().hex[:8]}"
+        filename = (f"{stem}_{config['file_tag']}_{datetime.now().astimezone():%Y%m%d_%H%M%S}_{uuid4().hex[:8]}"
                     f"{'_结果不完整' if incomplete else ''}.xlsx")
         output_path = destination / filename
         with tempfile.NamedTemporaryFile(prefix=".erp-sku-", suffix=".xlsx", dir=destination, delete=False) as stream:

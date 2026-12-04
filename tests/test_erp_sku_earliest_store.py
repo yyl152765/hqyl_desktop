@@ -4,9 +4,9 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
-from unittest.mock import patch
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 from openpyxl import Workbook, load_workbook
 
@@ -23,6 +23,8 @@ from backend.services.erp_sku_earliest_store_repository import (
     QuerySpec,
     SkuQueryError,
     classify_database_error,
+    normalize_metric,
+    sql_for_metric,
 )
 from backend.services.erp_sku_earliest_store_workbook import (
     export_workbook,
@@ -44,11 +46,12 @@ def candidate(sku, status="MATCHED", **overrides):
         model_archived=False, match_source="model_sku", matched_item_count=35, matched_shop_count=35,
         data_issue_count=0, tied_shop_count=1, base_clean_time=datetime(2026, 11, 27, 8, 27, 17),
         model_clean_time=datetime(2026, 11, 27, 8, 27, 17), tied_shop_ids=("293688122",), tied_shop_names=("店铺A",),
+        item_views=120, item_sale=15, extra_clean_time=datetime(2026, 12, 3, 9, 30, 0),
     )
     if status == "NOT_FOUND":
         values.update(candidate_shop_id="", candidate_shop_name="", item_id="", model_id="", matched_sku="",
                       candidate_create_time=None, matched_item_count=0, matched_shop_count=0, tied_shop_count=0,
-                      tied_shop_ids=(), tied_shop_names=())
+                      tied_shop_ids=(), tied_shop_names=(), item_views=None, item_sale=None, extra_clean_time=None)
     values.update(overrides)
     return CandidateRow(**values)
 
@@ -205,6 +208,23 @@ class RepositoryTests(unittest.TestCase):
             ErpSkuRepository(SETTINGS, lambda _s: Short()).query_batch(QuerySpec(("A", "B"), COMPANY))
         self.assertEqual(raised.exception.code, "contract")
 
+    def test_metric_sql_selection_and_validation(self):
+        self.assertEqual(normalize_metric(None), "create_time")
+        self.assertEqual(normalize_metric(" VIEWS "), "views")
+        self.assertEqual(normalize_metric("sales"), "sales")
+        with self.assertRaises(ValueError):
+            normalize_metric("revenue")
+        views_sql = sql_for_metric("views")
+        sales_sql = sql_for_metric("sales")
+        self.assertIn("LEFT JOIN biz_shopee.shopee_item_extra_info x", views_sql)
+        self.assertIn("item_views DESC NULLS LAST", views_sql)
+        self.assertIn("x.views IS NULL OR x.views < 0", views_sql)
+        self.assertIn("item_sale DESC NULLS LAST", sales_sql)
+        self.assertIn("x.sale IS NULL OR x.sale < 0", sales_sql)
+        connection = FakeConnection()
+        ErpSkuRepository(SETTINGS, lambda _s: connection).query_batch(QuerySpec(("A",), COMPANY, metric="sales"))
+        self.assertIn("item_sale DESC NULLS LAST", connection.executed[0][0])
+
 
 class RowBuildingTests(unittest.TestCase):
     def build(self, row):
@@ -241,6 +261,28 @@ class RowBuildingTests(unittest.TestCase):
         old = self.build(candidate("S", candidate_create_time=datetime(1999, 1, 1)))
         missing = self.build(candidate("S", candidate_create_time=None))
         self.assertEqual({future["status"], old["status"], missing["status"]}, {"incomplete"})
+
+    def test_views_and_sales_allow_zero_and_missing_create_time(self):
+        zero_views = service.build_row(
+            candidate("S", item_views=0, item_sale=0, candidate_create_time=None),
+            "2026-12-03 12:00:00", NOW, metric="views",
+        )
+        self.assertEqual(zero_views["status"], "matched")
+        self.assertEqual(zero_views["item_views"], 0)
+        self.assertEqual(zero_views["create_time"], "")
+        zero_sales = service.build_row(
+            candidate("S", item_views=5, item_sale=0, candidate_create_time=None, tied_shop_count=2,
+                      tied_shop_ids=("1", "2"), tied_shop_names=("甲", "乙")),
+            "2026-12-03 12:00:00", NOW, metric="sales",
+        )
+        self.assertEqual(zero_sales["status"], "matched")
+        self.assertEqual(zero_sales["item_sale"], 0)
+        self.assertIn("单商品销量并列最高", zero_sales["message"])
+        missing_views = service.build_row(candidate("S", item_views=None), "2026-12-03 12:00:00", NOW, metric="views")
+        neg_sales = service.build_row(candidate("S", item_sale=-1), "2026-12-03 12:00:00", NOW, metric="sales")
+        self.assertEqual((missing_views["status"], neg_sales["status"]), ("incomplete", "incomplete"))
+        self.assertIn("浏览量TOP1店铺", missing_views["message"])
+        self.assertIn("销量TOP1店铺", neg_sales["message"])
 
 
 def make_job(directory: Path, skus="A\nB", **extra):
@@ -343,6 +385,31 @@ class ServiceRunTests(unittest.TestCase):
             make_job(self.dir, "A\nB\nC", resume_checkpoint=str(checkpoint))
         with self.assertRaises(CheckpointError):  # scope change must not reuse old results
             make_job(self.dir, "A\nB", resume_checkpoint=str(checkpoint), countries="PH")
+        with self.assertRaises(CheckpointError):  # metric change must not reuse old results
+            make_job(self.dir, "A\nB", resume_checkpoint=str(checkpoint), metric="views")
+
+    def test_views_and_sales_runs_export_and_preserve_zero(self):
+        job = make_job(self.dir, "A\nB", metric="views")
+        result, _ = self.run_job(job, lambda spec: [
+            candidate("A", item_views=0, item_sale=2, candidate_create_time=None),
+            candidate("B", item_views=999, item_sale=10),
+        ])
+        self.assertTrue(result["is_complete"])
+        self.assertEqual(result["metric"], "views")
+        book = load_workbook(result["output_file"])
+        self.assertIn("ERP浏览量对标明细", book.sheetnames)
+        self.assertIn("ERP浏览量对标汇总", book.sheetnames)
+        sheet = book["SKU查询"]
+        self.assertEqual([cell.value for cell in sheet[1]][1:], ["浏览量TOP1店铺", "最高单商品浏览量", "浏览量对标状态", "浏览量对标说明"])
+        self.assertEqual(sheet["C2"].value, 0)
+        self.assertEqual(sheet["C2"].number_format, "#,##0")
+        self.assertEqual(sheet["C3"].value, 999)
+        cp_rows = read_checkpoint(Path(result["checkpoint_file"]), service.checkpoint_identity(job))
+        self.assertEqual(cp_rows["A"]["item_views"], 0)
+        detail = book["ERP浏览量对标明细"]
+        self.assertEqual((detail["M1"].value, detail["N1"].value, detail["Y1"].value), ("单商品浏览量", "单商品销量", "指标采集时间"))
+        self.assertEqual((detail["M2"].value, detail["N2"].value), (0, 2))
+        self.assertEqual(detail.auto_filter.ref, "A1:AA3")
 
     def test_payload_validation(self):
         with self.assertRaises(ValueError):
@@ -430,6 +497,37 @@ class WorkbookTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_sku_text(" \n ")
 
+    def test_multi_metric_export_preserves_prior_columns_and_renders_zero_in_multi_sku_cell(self):
+        book = Workbook()
+        sheet = book.active
+        sheet.title = "动销总表"
+        sheet.append(["库存SKU编号"])
+        sheet.append(["SKU-A\nSKU-B"])
+        path = self.dir / "multi.xlsx"
+        book.save(path)
+        data = load_input(path, "动销总表")
+        rows_time = {
+            "SKU-A": {"sku": "SKU-A", **service.build_row(candidate("SKU-A", item_views=0), "2026-12-03 12:00:00", NOW, metric="create_time")},
+            "SKU-B": {"sku": "SKU-B", **service.build_row(candidate("SKU-B", item_views=12), "2026-12-03 12:00:00", NOW, metric="create_time")},
+        }
+        first = export_workbook(data, rows_time, self.dir / "out1", {"metric": "create_time"})
+        rows_views = {
+            "SKU-A": {"sku": "SKU-A", **service.build_row(candidate("SKU-A", item_views=0), "2026-12-03 12:00:00", NOW, metric="views")},
+            "SKU-B": {"sku": "SKU-B", **service.build_row(candidate("SKU-B", item_views=12), "2026-12-03 12:00:00", NOW, metric="views")},
+        }
+        second = export_workbook(load_input(first, "动销总表"), rows_views, self.dir / "out2", {"metric": "views"})
+        third = export_workbook(load_input(second, "动销总表"), rows_views, self.dir / "out3", {"metric": "views"})
+        final = load_workbook(third)
+        headers = [cell.value for cell in final["动销总表"][1]]
+        self.assertEqual(headers, [
+            "库存SKU编号",
+            "创建时间第一店铺", "最早平台创建时间", "创建时间对标状态", "创建时间对标说明",
+            "浏览量TOP1店铺", "最高单商品浏览量", "浏览量对标状态", "浏览量对标说明",
+        ])
+        self.assertEqual(final["动销总表"]["G2"].value, "SKU-A：0\nSKU-B：12")
+        self.assertIn("ERP创建时间对标明细", final.sheetnames)
+        self.assertIn("ERP浏览量对标明细", final.sheetnames)
+
 
 class BridgeTests(unittest.TestCase):
     ENV = {"ERP_SKU_DB_HOST": "h", "ERP_SKU_DB_DATABASE": "d", "ERP_SKU_DB_USERNAME": "u",
@@ -448,11 +546,18 @@ class BridgeTests(unittest.TestCase):
         import os
         from unittest.mock import patch
 
+        from backend.app_bridge import AppBridge
+
+        info_tools = {item["key"]: item for item in AppBridge().get_app_info()["tools"]}
+        self.assertEqual(info_tools["erp_sku_earliest_store"]["name"], "ERP SKU TOP1 店铺查询")
+
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, self.ENV):
             bridge = self.bridge()
-            bridge.start_erp_sku_earliest_store({"sku_text": "A", "output_dir": directory})
+            bridge.start_erp_sku_earliest_store({"sku_text": "A", "metric": "sales", "output_dir": directory})
             call = bridge.tasks.start.call_args
+            self.assertEqual(call.args[0], "ERP SKU TOP1 店铺查询")
             self.assertEqual(call.kwargs["tool"], "erp_sku_earliest_store")
+            self.assertEqual(call.kwargs["context"]["metric"], "sales")
             self.assertNotIn("private-secret", json.dumps(call.kwargs, default=str))
         bridge = self.bridge()  # build before clearing the environment (config paths need HOME/APPDATA)
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):

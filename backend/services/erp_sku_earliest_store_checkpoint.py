@@ -14,11 +14,12 @@ CONFIRMED_STATUSES = frozenset({"matched", "not_found", "incomplete"})
 TEXT_FIELDS = (
     "sku", "status", "message", "candidate_shop_id", "candidate_shop_name", "region", "item_id", "model_id",
     "matched_sku", "create_time", "item_status", "item_archived", "model_archived", "match_source", "tied_shops",
-    "base_clean_time", "model_clean_time", "queried_at",
+    "base_clean_time", "model_clean_time", "extra_clean_time", "queried_at",
 )
 INT_FIELDS = ("matched_item_count", "matched_shop_count", "data_issue_count", "tied_shop_count")
+OPTIONAL_INT_FIELDS = ("item_views", "item_sale")
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
-VERSION = "erp-sku-1"
+VERSION = "erp-sku-2"
 
 
 class CheckpointError(ValueError):
@@ -28,6 +29,7 @@ class CheckpointError(ValueError):
 def empty_row(sku: str, message: str, status: str = "not_run") -> dict[str, Any]:
     row: dict[str, Any] = {key: "" for key in TEXT_FIELDS}
     row.update({key: 0 for key in INT_FIELDS})
+    row.update({key: None for key in OPTIONAL_INT_FIELDS})
     row.update(sku=sku, status=status, message=message)
     return row
 
@@ -41,33 +43,50 @@ def _valid_time(value: str) -> bool:
         return False
 
 
-def validate_row(value: Any, skus: set[str]) -> dict[str, Any]:
-    if not isinstance(value, dict) or set(value) != set(TEXT_FIELDS) | set(INT_FIELDS):
+def validate_row(value: Any, skus: set[str], *, metric: str = "create_time") -> dict[str, Any]:
+    expected_keys = set(TEXT_FIELDS) | set(INT_FIELDS) | set(OPTIONAL_INT_FIELDS)
+    if not isinstance(value, dict) or set(value) != expected_keys:
         raise CheckpointError("进度结果格式异常，无法恢复")
     if any(not isinstance(value[key], str) for key in TEXT_FIELDS):
         raise CheckpointError("进度结果格式异常，无法恢复")
     if any(isinstance(value[key], bool) or not isinstance(value[key], int) or value[key] < 0 for key in INT_FIELDS):
         raise CheckpointError("进度结果数量字段异常，无法恢复")
-    row = {key: value[key] for key in (*TEXT_FIELDS, *INT_FIELDS)}
+    if any(
+        value[key] is not None and (isinstance(value[key], bool) or not isinstance(value[key], int) or value[key] < 0)
+        for key in OPTIONAL_INT_FIELDS
+    ):
+        raise CheckpointError("进度结果指标字段异常，无法恢复")
+    row = {key: value[key] for key in (*TEXT_FIELDS, *INT_FIELDS, *OPTIONAL_INT_FIELDS)}
     if row["sku"] not in skus or row["status"] not in STATUSES:
         raise CheckpointError("进度 SKU 或状态异常，无法恢复")
-    if not all(_valid_time(row[key]) for key in ("create_time", "base_clean_time", "model_clean_time", "queried_at")):
+    if not all(
+        _valid_time(row[key])
+        for key in ("create_time", "base_clean_time", "model_clean_time", "extra_clean_time", "queried_at")
+    ):
         raise CheckpointError("进度时间格式异常，无法恢复")
-    if row["status"] in {"failed", "not_run", "not_found"} and any(
-            row[key] for key in ("candidate_shop_id", "candidate_shop_name", "item_id", "create_time")):
+    if row["status"] in {"failed", "not_run", "not_found"} and (
+        any(row[key] for key in ("candidate_shop_id", "candidate_shop_name", "item_id", "create_time", "extra_clean_time"))
+        or any(row[key] is not None for key in OPTIONAL_INT_FIELDS)
+    ):
         raise CheckpointError("进度未完成或未找到结果含旧数据，无法恢复")
-    if row["status"] == "matched" and not all(
-            row[key] for key in ("candidate_shop_id", "candidate_shop_name", "item_id", "create_time")):
-        raise CheckpointError("进度已匹配结果缺少店铺或商品编号")
+    if row["status"] == "matched":
+        if not all(row[key] for key in ("candidate_shop_id", "candidate_shop_name", "item_id")):
+            raise CheckpointError("进度已匹配结果缺少店铺或商品编号")
+        if metric == "create_time" and not row["create_time"]:
+            raise CheckpointError("进度已匹配结果缺少创建时间")
+        if metric == "views" and row["item_views"] is None:
+            raise CheckpointError("进度已匹配结果缺少浏览量")
+        if metric == "sales" and row["item_sale"] is None:
+            raise CheckpointError("进度已匹配结果缺少销量")
     return row
 
 
 class Checkpoint:
-    def __init__(self, path: Path, connection: sqlite3.Connection, skus: set[str]) -> None:
-        self.path, self.connection, self.skus = path, connection, skus
+    def __init__(self, path: Path, connection: sqlite3.Connection, skus: set[str], metric: str = "create_time") -> None:
+        self.path, self.connection, self.skus, self.metric = path, connection, skus, metric
 
     def save_results(self, rows) -> None:
-        clean = [validate_row(row, self.skus) for row in rows]
+        clean = [validate_row(row, self.skus, metric=self.metric) for row in rows]
         try:
             encoded = [(row["sku"], json.dumps(row, ensure_ascii=False, allow_nan=False)) for row in clean]
             with self.connection:
@@ -111,7 +130,8 @@ def create_checkpoint(run_dir: Path, identity: dict[str, Any]) -> Checkpoint:
             connection.executemany("INSERT INTO metadata VALUES (?, ?)", [
                 ("version", VERSION), ("identity", json.dumps(identity, ensure_ascii=False, sort_keys=True)),
             ])
-        return Checkpoint(path, connection, set(identity["skus"]))
+        metric = str(identity.get("metric") or "create_time")
+        return Checkpoint(path, connection, set(identity["skus"]), metric=metric)
     except (sqlite3.Error, OSError):
         if connection is not None:
             connection.close()
@@ -134,8 +154,9 @@ def read_checkpoint(path: Path, identity: dict[str, Any]) -> dict[str, dict[str,
             raise CheckpointError("进度与当前输入、查询范围或查询口径不一致，无法恢复；如需最新结果请新建查询")
         rows: dict[str, dict[str, Any]] = {}
         allowed = set(identity["skus"])
+        metric = str(identity.get("metric") or "create_time")
         for sku, encoded in connection.execute("SELECT sku, row_json FROM results"):
-            row = validate_row(_decode(encoded), allowed)
+            row = validate_row(_decode(encoded), allowed, metric=metric)
             if row["sku"] != sku or sku in rows:
                 raise CheckpointError("进度 SKU 不一致，无法恢复")
             rows[sku] = row

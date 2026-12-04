@@ -200,7 +200,7 @@ from backend.update_service import (
 )
 
 
-APP_VERSION = "1.0.33"
+APP_VERSION = "1.0.34"
 APP_NAME = "寰球云联自动化平台"
 
 
@@ -486,8 +486,8 @@ class AppBridge:
                 },
                 {
                     "key": "erp_sku_earliest_store",
-                    "name": "ERP SKU 创建时间第一店铺",
-                    "description": "直连 ERP 只读库，按 SKU 精确匹配 Shopee 全部状态商品，找出平台创建时间最早的店铺。",
+                    "name": "ERP SKU TOP1 店铺查询",
+                    "description": "直连 ERP 只读库，按 SKU 精确匹配 Shopee 全部状态商品，按创建时间、浏览量或销量查询 TOP1 店铺。",
                     "status": "ready",
                     "vendor": "local",
                 },
@@ -3859,10 +3859,10 @@ class AppBridge:
         except Exception:
             return {"ok": False, "error": "读取参数或 Excel 失败，请检查输入文件和数据库配置"}
         return self.tasks.start(
-            "ERP SKU 创建时间第一店铺", lambda progress: run_erp_sku_earliest_store(job, progress),
+            "ERP SKU TOP1 店铺查询", lambda progress: run_erp_sku_earliest_store(job, progress),
             tool="erp_sku_earliest_store",
             context={"source_file": str(job.input.source_path or ""), "sheet_name": job.input.sheet_name,
-                     "sku_count": len(job.input.skus), "countries": list(job.countries),
+                     "sku_count": len(job.input.skus), "metric": job.metric, "countries": list(job.countries),
                      "shop_ids": list(job.shop_ids), "output_dir": str(job.output_dir),
                      "resume_checkpoint": str(job.resume_checkpoint or "")},
         )

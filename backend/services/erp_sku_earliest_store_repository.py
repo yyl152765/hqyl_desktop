@@ -1,9 +1,10 @@
 # ruff: noqa: S110
-"""Read-only PostgreSQL access for "SKU -> store with the earliest platform creation time".
+"""Read-only PostgreSQL access for "SKU -> TOP1 store" (by create_time, views, or sales).
 
 Design notes (see docs/ERP_SKU创建时间第一店铺开发说明.md):
 
-* Only the three base tables are read; no wide table, no writes, no DDL.
+* Only the four base tables are read (`shopee_model_list`, `shopee_item_base_info`,
+  `shopee_item_extra_info`, `api_shop_info`); no wide table, no writes, no DDL.
 * Every statement runs in a read-only autocommit session with explicit timeouts.
 * TLS is decided by configuration (``ERP_SKU_DB_SSLMODE``); a failed TLS
   handshake is never silently downgraded.
@@ -21,14 +22,34 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-QUERY_CONTRACT = "erp-sku-earliest-store-v2"
+QUERY_CONTRACT = "erp-sku-top1-store-v3"
+DEFAULT_METRIC = "create_time"
+VALID_METRICS = ("create_time", "views", "sales")
 APPLICATION_NAME = "hqyl_shopee_sku_earliest_store"
 ENV_PREFIX = "ERP_SKU_DB_"
 ALLOWED_SSL_MODES = frozenset({"require", "verify-ca", "verify-full", "disable"})
 
 BUILTIN_AUTHORIZED_SHOPS = "*"
 
-CORE_SQL = """
+_METRIC_SQL_PARTS: dict[str, dict[str, str]] = {
+    "create_time": {
+        "metric_issue": "i.create_time IS NULL OR NOT isfinite(i.create_time)",
+        "rank_order": "rank_time ASC NULLS LAST",
+        "tie_col": "rank_time",
+    },
+    "views": {
+        "metric_issue": "x.item_id IS NULL OR x.views IS NULL OR x.views < 0",
+        "rank_order": "item_views DESC NULLS LAST",
+        "tie_col": "item_views",
+    },
+    "sales": {
+        "metric_issue": "x.item_id IS NULL OR x.sale IS NULL OR x.sale < 0",
+        "rank_order": "item_sale DESC NULLS LAST",
+        "tie_col": "item_sale",
+    },
+}
+
+_SQL_TEMPLATE = """
 WITH requested AS (
     SELECT DISTINCT unnest(%(skus)s::text[]) AS input_sku
 ), raw_candidates AS (
@@ -64,13 +85,18 @@ WITH requested AS (
                     NULLIF(btrim(s.shop_name), '')) AS shop_name,
            CASE WHEN i.create_time IS NOT NULL AND isfinite(i.create_time)
                 THEN i.create_time END AS rank_time,
-           (NOT i.base_found OR i.create_time IS NULL
-            OR NOT isfinite(i.create_time)
+           x.views AS item_views,
+           x.sale AS item_sale,
+           x.clean_time AS extra_clean_time,
+           (NOT i.base_found
+            OR ({metric_issue})
             OR i.match_source = 'unknown_model_flag'
             OR s.shop_id IS NULL
             OR COALESCE(NULLIF(btrim(s.custom_name), ''),
                         NULLIF(btrim(s.shop_name), '')) IS NULL) AS data_issue
     FROM items i
+    LEFT JOIN biz_shopee.shopee_item_extra_info x
+      ON x.shop_id = i.shop_id AND x.item_id = i.item_id
     LEFT JOIN biz_shopee.api_shop_info s ON s.shop_id = i.shop_id
     WHERE (%(all_shops)s OR i.shop_id::text = ANY(%(shop_ids)s::text[]))
       AND (NOT %(filter_regions)s OR upper(btrim(s.region)) = ANY(%(regions)s::text[]))
@@ -81,7 +107,7 @@ WITH requested AS (
              OVER (PARTITION BY input_sku) AS data_issue_count,
            row_number() OVER (
              PARTITION BY input_sku, shop_id
-             ORDER BY data_issue ASC, rank_time ASC NULLS LAST, item_id, model_id
+             ORDER BY data_issue ASC, {rank_order}, item_id, model_id
            ) AS shop_rn
     FROM enriched e
 ), shop_best AS (
@@ -89,10 +115,10 @@ WITH requested AS (
 ), ranked AS (
     SELECT sb.*,
            count(*) FILTER (WHERE NOT data_issue) OVER (PARTITION BY input_sku) AS matched_shop_count,
-           count(*) FILTER (WHERE NOT data_issue) OVER (PARTITION BY input_sku, rank_time) AS tied_shop_count,
+           count(*) FILTER (WHERE NOT data_issue) OVER (PARTITION BY input_sku, {tie_col}) AS tied_shop_count,
            row_number() OVER (
              PARTITION BY input_sku
-             ORDER BY data_issue ASC, rank_time ASC NULLS LAST, shop_id, item_id, model_id
+             ORDER BY data_issue ASC, {rank_order}, shop_id, item_id, model_id
            ) AS overall_rn
     FROM shop_best sb
 )
@@ -107,8 +133,9 @@ SELECT q.input_sku,
        COALESCE(r.matched_item_count, 0) AS matched_item_count,
        COALESCE(r.matched_shop_count, 0) AS matched_shop_count,
        COALESCE(r.data_issue_count, 0) AS data_issue_count,
-       CASE WHEN NOT COALESCE(r.data_issue, TRUE) AND r.rank_time IS NOT NULL THEN r.tied_shop_count ELSE 0 END AS tied_shop_count,
+       CASE WHEN NOT COALESCE(r.data_issue, TRUE) AND r.{tie_col} IS NOT NULL THEN r.tied_shop_count ELSE 0 END AS tied_shop_count,
        r.base_clean_time, r.model_clean_time,
+       r.item_views, r.item_sale, r.extra_clean_time,
        ties.tied_shop_ids, ties.tied_shop_names
 FROM requested q
 LEFT JOIN ranked r ON r.input_sku = q.input_sku AND r.overall_rn = 1
@@ -116,11 +143,28 @@ LEFT JOIN LATERAL (
     SELECT array_agg(t.shop_id::text ORDER BY t.shop_id, t.item_id) AS tied_shop_ids,
            array_agg(COALESCE(t.shop_name, '') ORDER BY t.shop_id, t.item_id) AS tied_shop_names
     FROM ranked t
-    WHERE NOT COALESCE(r.data_issue, TRUE) AND r.rank_time IS NOT NULL
-      AND NOT t.data_issue AND t.input_sku = r.input_sku AND t.rank_time = r.rank_time
+    WHERE NOT COALESCE(r.data_issue, TRUE) AND r.{tie_col} IS NOT NULL
+      AND NOT t.data_issue AND t.input_sku = r.input_sku AND t.{tie_col} = r.{tie_col}
 ) ties ON TRUE
 ORDER BY q.input_sku
 """
+
+
+def normalize_metric(metric: Any) -> str:
+    value = str(metric or "").strip().lower()
+    if not value:
+        return DEFAULT_METRIC
+    if value not in VALID_METRICS:
+        raise ValueError("请选择有效的排名维度（创建时间、浏览量或销量）")
+    return value
+
+
+def sql_for_metric(metric: str = DEFAULT_METRIC) -> str:
+    key = normalize_metric(metric)
+    return _SQL_TEMPLATE.format(**_METRIC_SQL_PARTS[key])
+
+
+CORE_SQL = sql_for_metric(DEFAULT_METRIC)
 
 
 class SkuQueryError(RuntimeError):
@@ -262,6 +306,7 @@ class QuerySpec:
     scope: AuthorizedScope
     shop_ids: tuple[str, ...] = ()   # user filter; intersected with the scope
     countries: tuple[str, ...] = ()  # user filter on api_shop_info.region
+    metric: str = DEFAULT_METRIC
 
     def effective_shop_filter(self) -> tuple[bool, list[str]]:
         """Return (all_shops, shop_ids) after intersecting user filter with the authorised scope."""
@@ -295,6 +340,9 @@ class CandidateRow:
     model_clean_time: datetime | None
     tied_shop_ids: tuple[str, ...]
     tied_shop_names: tuple[str, ...]
+    item_views: int | None = None
+    item_sale: int | None = None
+    extra_clean_time: datetime | None = None
 
 
 def _text(value: Any) -> str:
@@ -303,6 +351,10 @@ def _text(value: Any) -> str:
 
 def _optional_bool(value: Any) -> bool | None:
     return None if value is None else bool(value)
+
+
+def _optional_int(value: Any) -> int | None:
+    return None if value is None else int(value)
 
 
 def _datetime(value: Any) -> datetime | None:
@@ -323,6 +375,9 @@ def _row_from_mapping(raw: Mapping[str, Any]) -> CandidateRow:
         base_clean_time=_datetime(raw.get("base_clean_time")), model_clean_time=_datetime(raw.get("model_clean_time")),
         tied_shop_ids=tuple(_text(item) for item in (raw.get("tied_shop_ids") or ())),
         tied_shop_names=tuple(_text(item) for item in (raw.get("tied_shop_names") or ())),
+        item_views=_optional_int(raw.get("item_views")),
+        item_sale=_optional_int(raw.get("item_sale")),
+        extra_clean_time=_datetime(raw.get("extra_clean_time")),
     )
 
 
@@ -405,10 +460,11 @@ class ErpSkuRepository:
         regions = [country.strip().upper() for country in spec.countries if country.strip()]
         params = {"skus": list(spec.skus), "all_shops": all_shops, "shop_ids": shop_ids,
                   "filter_regions": bool(regions), "regions": regions}
+        sql = sql_for_metric(spec.metric)
         connection = self._connect()
         cursor = connection.cursor()
         try:
-            cursor.execute(CORE_SQL, params)
+            cursor.execute(sql, params)
             names = [column[0] for column in cursor.description]
             return [dict(zip(names, record)) for record in cursor.fetchall()]
         finally:

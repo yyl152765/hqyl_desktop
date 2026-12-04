@@ -1,5 +1,5 @@
 # ruff: noqa: DTZ001, S110
-"""ERP SKU -> store with the earliest platform creation time (read-only, Shopee, all statuses)."""
+"""ERP SKU -> TOP1 store (read-only, Shopee, all statuses; create_time / views / sales)."""
 from __future__ import annotations
 
 import hashlib
@@ -22,6 +22,7 @@ from backend.services.erp_sku_earliest_store_checkpoint import (
 )
 from backend.services.erp_sku_earliest_store_repository import (
     APPLICATION_NAME,
+    DEFAULT_METRIC,
     QUERY_CONTRACT,
     AuthorizedScope,
     CandidateRow,
@@ -30,6 +31,7 @@ from backend.services.erp_sku_earliest_store_repository import (
     QuerySpec,
     SkuQueryError,
     chunked,
+    normalize_metric,
 )
 from backend.services.erp_sku_earliest_store_workbook import (
     MAX_SKUS,
@@ -45,9 +47,50 @@ SHANGHAI = timezone(timedelta(hours=8))  # Asia/Shanghai has no DST; avoids a tz
 MIN_PLAUSIBLE_CREATE_TIME = datetime(2010, 1, 1)
 FUTURE_TOLERANCE = timedelta(days=1)
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
-SCOPE_TEXT = "Shopee / 全部商品状态 / 包含 ERP 留存的归档记录 / 完整 SKU 精确匹配（区分大小写）/ 商品平台创建时间最早"
+METRIC_META: dict[str, dict[str, str]] = {
+    "create_time": {
+        "label": "创建时间最早",
+        "short_label": "创建时间",
+        "winner_label": "创建时间第一店铺",
+        "dir_tag": "ERP创建时间对标",
+        "tie_label": "创建时间并列最早",
+        "missing_field_label": "时间",
+        "scope_suffix": "商品平台创建时间最早",
+        "candidate_kind": "最早已知候选",
+        "missing_value_label": "时间缺失",
+    },
+    "views": {
+        "label": "浏览量 TOP1",
+        "short_label": "浏览量",
+        "winner_label": "浏览量TOP1店铺",
+        "dir_tag": "ERP浏览量对标",
+        "tie_label": "单商品浏览量并列最高",
+        "missing_field_label": "浏览量",
+        "scope_suffix": "按单商品浏览量 TOP1（每店取浏览量最高商品再跨店排名）",
+        "candidate_kind": "浏览量最高已知候选",
+        "missing_value_label": "浏览量缺失",
+    },
+    "sales": {
+        "label": "销量 TOP1",
+        "short_label": "销量",
+        "winner_label": "销量TOP1店铺",
+        "dir_tag": "ERP销量对标",
+        "tie_label": "单商品销量并列最高",
+        "missing_field_label": "销量",
+        "scope_suffix": "按单商品销量 TOP1（每店取销量最高商品再跨店排名）",
+        "candidate_kind": "销量最高已知候选",
+        "missing_value_label": "销量缺失",
+    },
+}
+SCOPE_PREFIX = "Shopee / 全部商品状态 / 包含 ERP 留存的归档记录 / 完整 SKU 精确匹配（区分大小写）"
+SCOPE_TEXT = f"{SCOPE_PREFIX} / {METRIC_META[DEFAULT_METRIC]['scope_suffix']}"
 TIME_TEXT = "时间为 ERP 存储的 Asia/Shanghai 业务本地时间，未额外换算；不是店铺账号创建时间，也不是商品同步到 ERP 的时间"
 ProgressCallback = Callable[[str], None]
+
+
+def scope_text_for_metric(metric: str) -> str:
+    key = normalize_metric(metric)
+    return f"{SCOPE_PREFIX} / {METRIC_META[key]['scope_suffix']}"
 
 
 @dataclass(frozen=True)
@@ -58,6 +101,7 @@ class SkuEarliestJob:
     db_settings: DatabaseSettings = field(repr=False)
     countries: tuple[str, ...] = ()
     shop_ids: tuple[str, ...] = ()
+    metric: str = DEFAULT_METRIC
     resume_checkpoint: Path | None = None
     batch_size: int = DEFAULT_BATCH_SIZE
 
@@ -74,7 +118,8 @@ def checkpoint_identity(job: SkuEarliestJob) -> dict[str, Any]:
     return {
         "input_kind": source.input_kind, "source_sha256": source.source_sha256, "sheet_name": source.sheet_name,
         "skus": list(source.skus), "platform": "shopee", "match_mode": "exact", "status_scope": "all",
-        "archive_scope": "include", "countries": sorted(job.countries), "shop_ids": sorted(job.shop_ids),
+        "archive_scope": "include", "metric": normalize_metric(job.metric),
+        "countries": sorted(job.countries), "shop_ids": sorted(job.shop_ids),
         "scope_digest": hashlib.sha256(job.scope.digest_text.encode("utf-8")).hexdigest(),
         "query_contract": QUERY_CONTRACT,
     }
@@ -85,6 +130,7 @@ def validate_payload(
     settings: DatabaseSettings | None = None, scope: AuthorizedScope | None = None,
 ) -> SkuEarliestJob:
     """Build a job from UI/CLI arguments. Raises ``ValueError`` (input) or ``SkuQueryError`` (configuration)."""
+    metric = normalize_metric(payload.get("metric"))
     sku_text = str(payload.get("sku_text") or "").strip()
     source_text = str(payload.get("source_file") or "").strip()
     if sku_text and source_text:
@@ -116,7 +162,7 @@ def validate_payload(
     resume = str(payload.get("resume_checkpoint") or "").strip()
     job = SkuEarliestJob(
         input=sku_input, output_dir=output_dir, scope=scope, db_settings=settings, countries=countries,
-        shop_ids=shop_ids, resume_checkpoint=Path(resume).expanduser().resolve() if resume else None,
+        shop_ids=shop_ids, metric=metric, resume_checkpoint=Path(resume).expanduser().resolve() if resume else None,
     )
     if job.resume_checkpoint:
         read_checkpoint(job.resume_checkpoint, checkpoint_identity(job))
@@ -134,7 +180,19 @@ def _yes_no(value: bool | None) -> str:
     return "" if value is None else "是" if value else "否"
 
 
-def build_row(candidate: CandidateRow, queried_at: str, now: datetime) -> dict[str, Any]:
+def _candidate_value_text(candidate: CandidateRow, row: Mapping[str, Any], metric: str, missing_label: str) -> str:
+    if metric == "create_time":
+        return str(row["create_time"] or missing_label)
+    if metric == "views":
+        return f"浏览量 {candidate.item_views}" if candidate.item_views is not None else missing_label
+    return f"销量 {candidate.item_sale}" if candidate.item_sale is not None else missing_label
+
+
+def build_row(
+    candidate: CandidateRow, queried_at: str, now: datetime, *, metric: str = DEFAULT_METRIC,
+) -> dict[str, Any]:
+    metric = normalize_metric(metric)
+    meta = METRIC_META[metric]
     sku = candidate.input_sku
     if candidate.result_status == "NOT_FOUND":
         row = empty_row(sku, "ERP 留存且在授权/筛选范围内的 Shopee 商品中没有该 SKU 的精确匹配"
@@ -152,33 +210,45 @@ def build_row(candidate: CandidateRow, queried_at: str, now: datetime) -> dict[s
         matched_item_count=candidate.matched_item_count, matched_shop_count=candidate.matched_shop_count,
         data_issue_count=candidate.data_issue_count, tied_shop_count=candidate.tied_shop_count,
         base_clean_time=_fmt(candidate.base_clean_time), model_clean_time=_fmt(candidate.model_clean_time),
+        extra_clean_time=_fmt(candidate.extra_clean_time),
+        item_views=candidate.item_views, item_sale=candidate.item_sale,
         queried_at=queried_at,
         tied_shops="；".join(f"{shop_id} {name}".strip() for shop_id, name in
                             zip(candidate.tied_shop_ids, candidate.tied_shop_names)) if candidate.tied_shop_count > 1 else "",
     )
     problems = []
     if candidate.result_status == "INCOMPLETE_DATA":
-        problems.append(f"{candidate.data_issue_count} 个匹配商品缺少基础信息、创建时间、店铺资料或变体标记")
+        problems.append(
+            f"{candidate.data_issue_count} 个匹配商品缺少基础信息、{meta['missing_field_label']}、店铺资料或变体标记"
+        )
     created = candidate.candidate_create_time
     if candidate.result_status == "MATCHED":
-        if created is None or created < MIN_PLAUSIBLE_CREATE_TIME or created > now.replace(tzinfo=None) + FUTURE_TOLERANCE:
+        if (
+            metric == "create_time"
+            and (created is None or created < MIN_PLAUSIBLE_CREATE_TIME or created > now.replace(tzinfo=None) + FUTURE_TOLERANCE)
+        ):
             problems.append("最早创建时间缺失或超出合理范围")
+        elif metric == "views" and (candidate.item_views is None or isinstance(candidate.item_views, bool) or candidate.item_views < 0):
+            problems.append("单商品浏览量缺失或无效")
+        elif metric == "sales" and (candidate.item_sale is None or isinstance(candidate.item_sale, bool) or candidate.item_sale < 0):
+            problems.append("单商品销量缺失或无效")
         if not (candidate.candidate_shop_id and candidate.candidate_shop_name and candidate.item_id):
             problems.append("获胜记录缺少店铺或商品编号")
         if candidate.matched_sku != sku:
             problems.append("匹配 SKU 与输入不一致")
     if problems:
-        known = f"最早已知候选：{candidate.candidate_shop_name or '—'}（{row['create_time'] or '时间缺失'}）" \
+        known_value = _candidate_value_text(candidate, row, metric, meta["missing_value_label"])
+        known = f"{meta['candidate_kind']}：{candidate.candidate_shop_name or '—'}（{known_value}）" \
             if candidate.candidate_shop_id or candidate.item_id else "无可用候选"
         row["status"] = "incomplete"
-        row["message"] = f"数据待核验：{'；'.join(problems)}；{known}，未作为“创建时间第一店铺”回填"
+        row["message"] = f"数据待核验：{'；'.join(problems)}；{known}，未作为“{meta['winner_label']}”回填"
         return row
     notes = []
     if candidate.tied_shop_count > 1:
-        notes.append(f"有 {candidate.tied_shop_count} 家店铺创建时间并列最早，按 Shop ID、Item ID、Model ID 升序稳定展示一家，"
-                     "不代表它比其他并列店铺更早（见明细）")
+        notes.append(f"有 {candidate.tied_shop_count} 家店铺{meta['tie_label']}，按 Shop ID、Item ID、Model ID 升序稳定展示一家，"
+                     "不代表它是唯一最优店铺（见明细）")
     if candidate.data_issue_count > 0:
-        notes.append(f"另有 {candidate.data_issue_count} 条缺基础商品/时间/店铺资料的历史记录未参与排名")
+        notes.append(f"另有 {candidate.data_issue_count} 条缺基础商品/{meta['missing_field_label']}/店铺资料的历史记录未参与排名")
     if not with_model:
         notes.append("无变体商品，按商品 SKU 匹配")
     row["message"] = "；".join(notes)
@@ -225,13 +295,16 @@ def run_erp_sku_earliest_store(
 ) -> dict[str, Any]:
     clock = clock or (lambda: datetime.now(SHANGHAI))
     source = job.input
+    metric = normalize_metric(job.metric)
+    meta = METRIC_META[metric]
+    scope_text = scope_text_for_metric(metric)
     if not source.skus or len(source.skus) > MAX_SKUS:
         raise ValueError(f"每次支持 1 至 {MAX_SKUS} 个不同 SKU")
     identity = checkpoint_identity(job)
     previous = read_checkpoint(job.resume_checkpoint, identity) if job.resume_checkpoint else {}
     results = {sku: dict(previous.get(sku) or empty_row(sku, "尚未查询，等待补查")) for sku in source.skus}
     resumed = sum(row["status"] in CONFIRMED_STATUSES for row in results.values())
-    run_dir = job.output_dir / f"ERP创建时间对标_{clock():%Y%m%d_%H%M%S}_{uuid4().hex[:8]}"
+    run_dir = job.output_dir / f"{meta['dir_tag']}_{clock():%Y%m%d_%H%M%S}_{uuid4().hex[:8]}"
     log_lines: list[str] = []
 
     def log(message: str) -> None:
@@ -241,7 +314,7 @@ def run_erp_sku_earliest_store(
     checkpoint: Checkpoint | None = None
     checkpoint_path, checkpoint_error, stop_reason = "", "", ""
     batch_times: list[str] = []
-    log(f"读取 {source.total_rows} 行、{len(source.skus)} 个不同 SKU；{SCOPE_TEXT}")
+    log(f"读取 {source.total_rows} 行、{len(source.skus)} 个不同 SKU；{scope_text}")
     log("授权范围：" + ("公司级全部店铺" if job.scope.company_wide else f"{len(job.scope.shop_ids)} 家授权店铺")
         + (f"；站点筛选 {','.join(job.countries)}" if job.countries else "")
         + (f"；店铺筛选 {len(job.shop_ids)} 家" if job.shop_ids else ""))
@@ -257,7 +330,9 @@ def run_erp_sku_earliest_store(
             log(f"沿用较早批次已确认的 {resumed} 个 SKU（查询时间见明细），本次补查 {len(pending)} 个")
 
         def make_spec(skus: tuple[str, ...]) -> QuerySpec:
-            return QuerySpec(skus=skus, scope=job.scope, shop_ids=job.shop_ids, countries=job.countries)
+            return QuerySpec(
+                skus=skus, scope=job.scope, shop_ids=job.shop_ids, countries=job.countries, metric=metric,
+            )
 
         if pending:
             repo = repository_factory() if repository_factory else ErpSkuRepository(job.db_settings)
@@ -277,7 +352,7 @@ def run_erp_sku_earliest_store(
                     if item.fatal or item.code == SkuQueryError.CODE_CONNECTION:
                         stop_error = stop_error or item
                 else:
-                    rows.append(build_row(item, queried_at, started))
+                    rows.append(build_row(item, queried_at, started, metric=metric))
             checkpoint.save_results(rows)  # commit before reporting progress
             for row in rows:
                 results[row["sku"]] = row
@@ -321,32 +396,38 @@ def run_erp_sku_earliest_store(
     if counts["failed"] or counts["not_run"]:
         parts.append(f"{counts['failed']} 个查询失败、{counts['not_run']} 个未执行，可从进度文件补查")
     if counts["incomplete"]:
-        parts.append(f"{counts['incomplete']} 个 SKU 数据待核验，未回填第一店铺")
+        parts.append(f"{counts['incomplete']} 个 SKU 数据待核验，未回填{meta['winner_label']}")
     message = "全部 SKU 已确认并回填" if complete else "结果不完整：" + "；".join(parts or ["存在未确认项"])
     if stop_reason or checkpoint_error:
         message += "；" + (checkpoint_error or stop_reason)
     query_times = sorted({row["queried_at"] for row in rows if row["queried_at"]})
     summary_items = [
-        ("查询口径", SCOPE_TEXT), ("时间口径", TIME_TEXT), ("查询逻辑版本", QUERY_CONTRACT),
+        ("排名维度", meta["label"]),
+        ("商品范围", "Shopee 全部状态（含归档记录）"),
+        ("查询口径", scope_text), ("时间口径", TIME_TEXT), ("查询逻辑版本", QUERY_CONTRACT),
         ("授权范围", "公司级全部店铺" if job.scope.company_wide else f"{len(job.scope.shop_ids)} 家授权店铺"),
         ("站点筛选", ",".join(job.countries) or "无"), ("店铺筛选", ",".join(job.shop_ids) or "无"),
         ("输入指纹(SHA-256)", source.source_sha256), ("结果是否完整", "是" if complete else "否"),
         ("批次查询时间", "、".join(query_times) or "无"),
         ("沿用较早批次", f"{resumed} 个 SKU（恢复任务，并非同一时刻快照）" if resumed else "无"),
-        ("数据时效说明", "各行基础/变体采集时间见明细；查询执行时间不代表平台数据刚刷新，最早商品的采集时间不代表全部候选"),
+        ("数据时效说明", "各行基础/变体/指标采集时间见明细；查询执行时间不代表平台数据刚刷新，获胜商品的采集时间不代表全部候选"),
         ("覆盖范围提醒", "仅 ERP 当前留存且 SKU 能匹配的记录；物理删除、从未同步、SKU 已被改写的历史无法还原"),
     ]
     output_file, export_error = "", ""
     try:
         run_dir.mkdir(parents=True, exist_ok=True)
-        output_file = str(export_workbook(source, rows, run_dir, {"is_complete": complete, "summary_items": summary_items}))
+        output_file = str(export_workbook(
+            source, rows, run_dir,
+            {"metric": metric, "is_complete": complete, "summary_items": summary_items},
+        ))
     except Exception:  # noqa: BLE001 - the checkpoint still allows re-export
         complete = False
         export_error = "结果导出失败，请检查输出目录权限及文件状态" + ("，可从进度文件恢复并重新导出" if checkpoint_path else "")
         message += "；" + export_error
     log(message)
     summary = {
-        "query_scope": SCOPE_TEXT, "time_semantics": TIME_TEXT, "query_contract": QUERY_CONTRACT,
+        "metric": metric, "metric_label": meta["label"],
+        "query_scope": scope_text, "time_semantics": TIME_TEXT, "query_contract": QUERY_CONTRACT,
         "application_name": APPLICATION_NAME, "input_kind": source.input_kind, "input_sha256": source.source_sha256,
         "sku_count": len(rows), "total_rows": source.total_rows, **counts, "confirmed_count": confirmed,
         "is_complete": complete, "completion_message": message, "batch_query_times": batch_times,
@@ -362,7 +443,7 @@ def run_erp_sku_earliest_store(
         pass
     return {
         **{key: summary[key] for key in ("sku_count", "total_rows", "confirmed_count", "is_complete",
-                                          "completion_message", "resumed_count")},
+                                          "completion_message", "resumed_count", "metric", "metric_label")},
         "matched_count": counts["matched"], "not_found_count": counts["not_found"],
         "incomplete_count": counts["incomplete"], "failed_count": counts["failed"], "not_run_count": counts["not_run"],
         "rows": rows[:PREVIEW_ROW_LIMIT], "preview_limited": len(rows) > PREVIEW_ROW_LIMIT,

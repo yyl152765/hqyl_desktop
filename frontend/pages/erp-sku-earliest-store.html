@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>ERP SKU 创建时间第一店铺</title>
+    <title>ERP SKU TOP1 店铺查询</title>
     <link rel="icon" type="image/png" href="../assets/logo.png" />
     <link rel="stylesheet" href="../assets/app.css?v=20260623-log-panel-bs-claim-20260930" />
   </head>
@@ -12,13 +12,13 @@
       <aside id="appSidebar" class="sidebar"></aside>
       <main class="main">
         <header class="page-header">
-          <div><div class="page-kicker">ERP 数据库 / Shopee / 只读查询</div><h1>ERP SKU 创建时间第一店铺</h1></div>
+          <div><div class="page-kicker">ERP 数据库 / Shopee / 只读查询</div><h1>ERP SKU TOP1 店铺查询</h1></div>
           <div id="taskBadge" class="status-pill idle">待运行</div>
         </header>
 
         <section class="overview-grid">
           <article class="overview-card accent-green"><span>SKU 数</span><strong id="skuCount">0</strong><small id="sourceRowsText">输入单个 SKU 或选择 Excel</small></article>
-          <article class="overview-card"><span>已匹配</span><strong id="matchedCount">0</strong><small>创建时间第一店铺</small></article>
+          <article class="overview-card"><span>已匹配</span><strong id="matchedCount">0</strong><small id="matchedCardHint">创建时间最早店铺</small></article>
           <article class="overview-card"><span>未找到 / 待核验 / 失败</span><strong id="unmatchedCount">0 / 0 / 0</strong><small>三类状态分别记录</small></article>
           <article class="overview-card file-card"><span>输出文件</span><strong id="outputFile">未生成</strong><small id="statusText">等待任务启动</small></article>
         </section>
@@ -41,19 +41,20 @@
                 <small id="sourceFileHint" role="status" aria-live="polite">支持 .xlsx / .xls，识别前 10 行中的“库存SKU编号”“库存SKU”“SKU”表头。</small>
               </label>
               <label><span>工作表</span><div class="input-action"><select id="sheetName" disabled><option value="">请选择工作表</option></select><button id="inspectFileBtn" class="secondary" type="button">读取</button></div></label>
+              <label><span>排名维度（三选一）</span><select id="metric"><option value="create_time" selected>创建时间最早</option><option value="views">浏览量 TOP1</option><option value="sales">销量 TOP1</option></select></label>
               <label><span>站点筛选（可选）</span><input id="countries" placeholder="两位国家代码，逗号分隔，如 PH,MY；留空为授权范围内全部" spellcheck="false" /></label>
               <label><span>店铺筛选（可选）</span><input id="shopIds" placeholder="Shop ID，逗号分隔；留空为授权范围内全部" spellcheck="false" /></label>
               <label class="output-field"><span>输出目录</span><div class="input-action"><input id="outputDir" placeholder="使用设置中的输出目录，或选择其他目录" /><button id="chooseDirBtn" class="secondary" type="button">选择</button></div></label>
             </div>
             <div class="query-rule-note" aria-label="查询规则">
-              <strong>查询口径</strong><span>Shopee</span><span>全部商品状态</span><span>包含留存归档记录</span><span>完整 SKU 精确匹配</span><span>商品平台创建时间最早</span>
+              <strong>查询口径</strong><span>Shopee</span><span>全部商品状态</span><span>包含留存归档记录</span><span>完整 SKU 精确匹配</span><span id="metricRule">商品平台创建时间最早</span>
             </div>
-            <div class="form-note" style="margin: 12px 18px 0">先求每家店铺最早的商品平台创建时间，再选所有店铺中最早者；并列时保留并列标记，稳定展示一家。时间为 ERP 业务本地时间（Asia/Shanghai），不是店铺账号创建时间。</div>
-            <div class="form-note" style="margin: 10px 18px 0">仅代表“ERP 当前留存且 SKU 能匹配的记录”。存在有效创建时间与店铺资料时直接回填第一店铺，少量历史无主表/时间的孤儿记录在说明中备注；仅当全部匹配记录均缺关键数据时标为“数据待核验”。连接失败、超时不会被当作“未找到”。</div>
+            <div id="metricNote" class="form-note" style="margin: 12px 18px 0">先求每家店铺最早的商品平台创建时间，再选所有店铺中最早者；并列时保留并列标记，稳定展示一家。时间为 ERP 业务本地时间（Asia/Shanghai），不是店铺账号创建时间。</div>
+            <div class="form-note" style="margin: 10px 18px 0">仅代表“ERP 当前留存且 SKU 能匹配的记录”。存在有效排名指标与店铺资料时直接回填 TOP1 店铺，少量历史无主表/缺失关键指标的孤儿记录在说明中备注；仅当全部匹配记录均缺关键数据时标为“数据待核验”。连接失败、超时不会被当作“未找到”。</div>
             <details style="margin: 16px 18px 0">
               <summary>从上次进度继续</summary>
               <label style="display: block; margin-top: 10px"><span>进度文件（可选）</span><div class="input-action"><input id="resumeCheckpoint" placeholder="不填写则开始全新查询" spellcheck="false" /><button id="chooseCheckpointBtn" class="secondary" type="button">选择</button></div></label>
-              <p class="form-note">仅补查失败/未执行项，须与原输入、范围和查询口径一致；需要最新结果请新建查询。恢复结果的批次查询时间不同，见明细。</p>
+              <p class="form-note">仅补查失败/未执行项，须与原输入、范围和排名维度一致；需要最新结果请新建查询。恢复结果的批次查询时间不同，见明细。</p>
             </details>
             <div class="actions">
               <button id="runBtn" class="primary" type="submit">查询并导出</button>
@@ -78,8 +79,8 @@
           <div id="failureNotice" class="collection-scope-note" role="status" hidden></div>
           <div id="retryActions" class="actions" hidden><button id="retryFailedBtn" class="primary" type="button" hidden>继续补查失败/未执行项</button></div>
           <div class="collection-table-wrap sku-inventory-table-wrap">
-            <table aria-label="ERP SKU 创建时间第一店铺结果">
-              <thead><tr><th scope="col">SKU</th><th scope="col">创建时间第一店铺</th><th scope="col">Shop ID</th><th scope="col">站点</th><th scope="col">Item ID</th><th scope="col">平台创建时间</th><th scope="col">商品状态</th><th scope="col">对标状态</th><th scope="col">说明</th></tr></thead>
+            <table aria-label="ERP SKU TOP1 店铺查询结果">
+              <thead><tr><th scope="col">SKU</th><th id="winnerShopCol" scope="col">创建时间第一店铺</th><th scope="col">Shop ID</th><th scope="col">站点</th><th scope="col">Item ID</th><th id="winnerValueCol" scope="col">平台创建时间</th><th scope="col">商品状态</th><th scope="col">对标状态</th><th scope="col">说明</th></tr></thead>
               <tbody id="resultTableBody"></tbody>
             </table>
             <div id="resultEmpty" class="developer-empty" hidden>暂无查询结果</div>
@@ -89,7 +90,7 @@
       </main>
     </div>
     <div id="toast" class="toast hidden"></div>
-    <script src="../assets/common.js?v=20261127-erp-sku"></script>
-    <script src="../assets/pages/erp-sku-earliest-store.js?v=20261127-erp-sku"></script>
+    <script src="../assets/common.js?v=20261203-1"></script>
+    <script src="../assets/pages/erp-sku-earliest-store.js?v=20261203-1"></script>
   </body>
 </html>

@@ -9,9 +9,42 @@
     failed: { label: "查询失败", className: "failed" },
     not_run: { label: "未执行", className: "failed" },
   };
+  const METRIC_UI = {
+    create_time: {
+      label: "创建时间最早",
+      cardHint: "创建时间最早店铺",
+      shopCol: "创建时间第一店铺",
+      valueCol: "平台创建时间",
+      rule: "商品平台创建时间最早",
+      note: "先求每家店铺最早的商品平台创建时间，再选所有店铺中最早者；并列时保留并列标记，稳定展示一家。时间为 ERP 业务本地时间（Asia/Shanghai），不是店铺账号创建时间。",
+      logDesc: "按商品平台创建时间最早排名",
+      valueField: "create_time",
+    },
+    views: {
+      label: "浏览量 TOP1",
+      cardHint: "单商品浏览量 TOP1 店铺",
+      shopCol: "浏览量TOP1店铺",
+      valueCol: "最高单商品浏览量",
+      rule: "单商品浏览量 TOP1",
+      note: "取 Shopee 全部商品状态（含归档记录）中每家店铺单商品浏览量最高者再跨店排名；并列时保留并列标记，按 Shop ID、Item ID、Model ID 升序稳定展示一家。",
+      logDesc: "按单商品浏览量 TOP1 排名",
+      valueField: "item_views",
+    },
+    sales: {
+      label: "销量 TOP1",
+      cardHint: "单商品销量 TOP1 店铺",
+      shopCol: "销量TOP1店铺",
+      valueCol: "最高单商品销量",
+      rule: "单商品销量 TOP1",
+      note: "取 Shopee 全部商品状态（含归档记录）中每家店铺单商品销量最高者再跨店排名；并列时保留并列标记，按 Shop ID、Item ID、Model ID 升序稳定展示一家。",
+      logDesc: "按单商品销量 TOP1 排名",
+      valueField: "item_sale",
+    },
+  };
   let outputDir = "";
   let resultOutputDir = "";
   let outputFile = "";
+  let resultMetric = "create_time";
   let resultRows = [];
   let resultPage = 1;
   let running = false;
@@ -30,9 +63,23 @@
     return String(value ?? "").replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]);
   }
 
+  function metricConfig(metric) {
+    return METRIC_UI[metric] || METRIC_UI.create_time;
+  }
+
+  function syncMetricUi(formMetric, tableMetric) {
+    const formMeta = metricConfig(formMetric || $("metric").value);
+    const tableMeta = metricConfig(tableMetric || ($("queryResult").hidden ? $("metric").value : resultMetric));
+    $("metricRule").textContent = formMeta.rule;
+    $("metricNote").textContent = formMeta.note;
+    $("matchedCardHint").textContent = tableMeta.cardHint;
+    $("winnerShopCol").textContent = tableMeta.shopCol;
+    $("winnerValueCol").textContent = tableMeta.valueCol;
+  }
+
   function updateControls() {
     const busy = running || inspecting || preparing;
-    ["runBtn", "skuText", "sourceFile", "chooseFileBtn", "inspectFileBtn", "countries", "shopIds", "outputDir", "chooseDirBtn", "resumeCheckpoint", "chooseCheckpointBtn"].forEach((id) => { $(id).disabled = busy; });
+    ["runBtn", "skuText", "sourceFile", "chooseFileBtn", "inspectFileBtn", "metric", "countries", "shopIds", "outputDir", "chooseDirBtn", "resumeCheckpoint", "chooseCheckpointBtn"].forEach((id) => { $(id).disabled = busy; });
     $("sheetName").disabled = busy || !$("sheetName").value;
     $("runBtn").textContent = running ? "正在查询…" : inspecting || preparing ? "正在读取文件…" : "查询并导出";
     $("retryFailedBtn").hidden = !resumeRequest;
@@ -129,7 +176,10 @@
   }
 
   function buildRequest() {
-    const request = { output_dir: $("outputDir").value.trim() || outputDir };
+    const request = {
+      metric: $("metric").value || "create_time",
+      output_dir: $("outputDir").value.trim() || outputDir,
+    };
     const skuText = $("skuText").value.trim();
     const sourcePath = $("sourceFile").value.trim();
     if (skuText) request.sku_text = skuText;
@@ -159,8 +209,9 @@
       outputDir = request.output_dir;
       lastRequest = { ...request };
       delete lastRequest.resume_checkpoint;
+      const meta = metricConfig(request.metric);
       const task = await HQYL.startTask(() => {
-        HQYL.appendLog(`准备查询：${sourcePath ? `${sourcePath} / ${request.sheet_name}` : "手动输入 SKU"}；Shopee 全部状态（含归档记录），SKU 精确匹配，选择商品平台创建时间最早的店铺。`);
+        HQYL.appendLog(`准备查询：${sourcePath ? `${sourcePath} / ${request.sheet_name}` : "手动输入 SKU"}；Shopee 全部状态（含归档记录），SKU 精确匹配，${meta.logDesc}。`);
         return HQYL.api().start_erp_sku_earliest_store(request);
       });
       if (!task) setProgress(progressCompleted, progressTotal, "任务启动失败，请查看运行日志后重试");
@@ -189,11 +240,18 @@
   function renderResultPage() {
     const pageCount = Math.max(1, Math.ceil(resultRows.length / RESULT_PAGE_SIZE));
     resultPage = Math.max(1, Math.min(resultPage, pageCount));
+    const meta = metricConfig(resultMetric);
+    syncMetricUi($("metric").value, resultMetric);
+    const displayText = (value) => (value === null || value === undefined || value === "" ? "—" : String(value));
     $("resultTableBody").innerHTML = resultRows.slice((resultPage - 1) * RESULT_PAGE_SIZE, resultPage * RESULT_PAGE_SIZE).map((row) => {
       const status = STATES[row.status] || { label: "未知状态", className: "" };
       const winner = row.status === "matched";
-      const cell = (value) => `<td title="${escapeHtml(value)}">${escapeHtml(value || "—")}</td>`;
-      return `<tr>${cell(row.sku)}${cell(winner ? row.candidate_shop_name : "")}${cell(winner ? row.candidate_shop_id : "")}${cell(winner ? row.region : "")}${cell(winner ? row.item_id : "")}${cell(winner ? row.create_time : "")}${cell(winner ? row.item_status : "")}<td><span class="collection-state ${status.className}">${status.label}</span></td>${cell(row.message)}</tr>`;
+      const cell = (value) => {
+        const text = displayText(value);
+        return `<td title="${escapeHtml(text === "—" ? "" : text)}">${escapeHtml(text)}</td>`;
+      };
+      const metricValue = winner ? row[meta.valueField] : "";
+      return `<tr>${cell(row.sku)}${cell(winner ? row.candidate_shop_name : "")}${cell(winner ? row.candidate_shop_id : "")}${cell(winner ? row.region : "")}${cell(winner ? row.item_id : "")}${cell(metricValue)}${cell(winner ? row.item_status : "")}<td><span class="collection-state ${status.className}">${status.label}</span></td>${cell(row.message)}</tr>`;
     }).join("");
     $("resultEmpty").hidden = resultRows.length > 0;
     $("resultPrevBtn").disabled = resultPage <= 1;
@@ -202,6 +260,8 @@
   }
 
   function restoreInputs(context) {
+    if (context.metric && METRIC_UI[context.metric]) $("metric").value = context.metric;
+    syncMetricUi($("metric").value);
     if (context.source_file) {
       const changed = $("sourceFile").value.trim() !== context.source_file;
       $("sourceFile").value = context.source_file;
@@ -220,14 +280,16 @@
   const page = {
     key: "erp_sku_earliest_store",
     taskKey: "erp_sku_earliest_store",
-    title: "ERP SKU 创建时间第一店铺",
+    title: "ERP SKU TOP1 店铺查询",
     async init(info) {
       outputDir = info.settings?.output_dir || "";
       $("outputDir").value = outputDir;
+      syncMetricUi($("metric").value);
       $("erpForm").addEventListener("submit", (event) => { event.preventDefault(); return runQuery(); });
       $("sourceFile").addEventListener("input", () => { inspectedPath = ""; $("resumeCheckpoint").value = ""; setSheets([], ""); $("sourceFileHint").textContent = "路径已更新，请读取工作表列表。"; });
       $("chooseFileBtn").addEventListener("click", chooseSource);
       $("inspectFileBtn").addEventListener("click", inspectSource);
+      $("metric").addEventListener("change", () => { $("resumeCheckpoint").value = ""; syncMetricUi($("metric").value); });
       ["sheetName", "countries", "shopIds", "skuText"].forEach((id) => $(id).addEventListener("change", () => { $("resumeCheckpoint").value = ""; }));
       $("chooseDirBtn").addEventListener("click", chooseOutputDir);
       $("chooseCheckpointBtn").addEventListener("click", chooseCheckpoint);
@@ -287,6 +349,7 @@
     },
     applyResult(result) {
       lastResult = result;
+      resultMetric = METRIC_UI[result.metric] ? result.metric : ($("metric").value || "create_time");
       outputFile = result.output_file || "";
       resultOutputDir = result.run_dir || result.output_dir || "";
       const allRows = Array.isArray(result.rows) ? result.rows : [];
@@ -315,8 +378,9 @@
       $("queryResult").hidden = false;
       $("previewNotice").hidden = !result.is_preview;
       $("failureNotice").hidden = !incomplete;
-      $("failureNotice").textContent = `已确认 ${confirmed} / ${total} 个 SKU：未找到 ${notFound}，数据待核验 ${incompleteData}，失败/未执行 ${failed}。失败、超时与未执行不等于“未找到”；数据待核验的 SKU 未回填第一店铺。${resumeRequest ? "点击“继续补查失败/未执行项”可沿用已确认结果。" : ""}`;
-      $("resultSummary").textContent = `查询 ${total} 个 SKU：已匹配 ${matched}，ERP留存范围未找到 ${notFound}，数据待核验 ${incompleteData}，失败/未执行 ${failed}。${Number(result.resumed_count) > 0 ? `沿用较早批次已确认 ${Number(result.resumed_count)} 个。` : ""}${outputFile ? "完整结果见 Excel。" : result.is_preview ? "演示模式未生成 Excel。" : "Excel 尚未生成，请查看运行日志。"}`;
+      const meta = metricConfig(resultMetric);
+      $("failureNotice").textContent = `已确认 ${confirmed} / ${total} 个 SKU：未找到 ${notFound}，数据待核验 ${incompleteData}，失败/未执行 ${failed}。失败、超时与未执行不等于“未找到”；数据待核验的 SKU 未回填 TOP1 店铺。${resumeRequest ? "点击“继续补查失败/未执行项”可沿用已确认结果。" : ""}`;
+      $("resultSummary").textContent = `维度「${meta.label}」，共查询 ${total} 个 SKU：已匹配 ${matched}，ERP留存范围未找到 ${notFound}，数据待核验 ${incompleteData}，失败/未执行 ${failed}。${Number(result.resumed_count) > 0 ? `沿用较早批次已确认 ${Number(result.resumed_count)} 个。` : ""}${outputFile ? "完整结果见 Excel。" : result.is_preview ? "演示模式未生成 Excel。" : "Excel 尚未生成，请查看运行日志。"}`;
       $("resultLimitNote").textContent = result.preview_limited || allRows.length > PREVIEW_LIMIT ? `预览前 ${resultRows.length} 个 SKU，完整内容见 Excel` : `共 ${resultRows.length} 条，每页 ${RESULT_PAGE_SIZE} 条`;
       setProgress(confirmed, total, incomplete ? (result.completion_message || "结果不完整") : result.is_preview ? "界面演示已完成，未连接 ERP" : "全部 SKU 已确认，查询完成");
       renderResultPage();

@@ -84,7 +84,7 @@
     { key: "bigseller_claim_query", name: "新品认领时间查询", description: "导入 Excel，查询主 SKU 最早创建商品的店铺和两个时间。", vendor: "bigseller" },
     { key: "bigseller_sku_benchmark", name: "滞销SKU爆款对标", description: "导入滞销 SKU 表，按浏览量或销量比较各店最高单商品指标并导出 Excel。", vendor: "bigseller" },
     { key: "bigseller_link_query", name: "BS 抓取链接", description: "批量输入 SKU，在售优先、无匹配再查下架，查询最早上架商品的店铺和链接。", vendor: "bigseller" },
-    { key: "erp_sku_earliest_store", name: "ERP SKU 创建时间第一店铺", description: "直连 ERP 只读库，按 SKU 精确匹配 Shopee 全部状态商品，查找平台创建时间最早的店铺。", vendor: "local" },
+    { key: "erp_sku_earliest_store", name: "ERP SKU TOP1 店铺查询", description: "直连 ERP 只读库，按 SKU 精确匹配 Shopee 全部状态商品，按创建时间、浏览量或销量查询 TOP1 店铺。", vendor: "local" },
     { key: "echotik_collect", name: "EchoTik 商品达人采集", description: "固定泰国站，按关键词采集商品库和商品达人列表。", vendor: "echotik" },
     { key: "kec_reconciliation", name: "KEC 对账", description: "核对 KEC 账单五项费用，仓租费改以实际体积为核算基数并回查马帮订单。", vendor: "mabang" },
     { key: "tax_declaration", name: "电子税务局申报", description: "批量导出申报记录，或在确认后执行正式申报并导出。", vendor: "local" },
