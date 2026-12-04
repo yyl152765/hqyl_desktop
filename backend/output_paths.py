@@ -8,14 +8,14 @@ from backend import config_store
 
 
 COUNTRY_NAMES = {"TH": "泰国", "PH": "菲律宾", "MY": "马来西亚", "ID": "印尼", "VN": "越南"}
-SUPPORTED_TOOLS = frozenset({"lazada_ads_data", "lazada_bill_detail", "lz_warehouse_inventory", "temu_fee_refund_export", "temu_activity_export", "temu_financial_export", "mabang_order_sku_export", "mabang_order_weight_export", "warehouse_sales_export", "ph_cancel_refund_sync", "shopee_id_monthly_invoice"})
+SUPPORTED_TOOLS = frozenset({"lazada_ads_data", "lazada_bill_detail", "lz_warehouse_inventory", "temu_fee_refund_export", "temu_activity_export", "temu_financial_export", "mabang_order_sku_export", "mabang_order_weight_export", "mabang_order_logistics_query", "warehouse_sales_export", "ph_cancel_refund_sync", "shopee_id_monthly_invoice"})
 
 
 def _scope(tool: str, country: str = "TH") -> tuple[str, str]:
     tool = str(tool or "").strip()
     if tool not in SUPPORTED_TOOLS:
         raise ValueError("不支持该功能的独立输出目录")
-    if tool in {"lz_warehouse_inventory", "temu_fee_refund_export", "temu_activity_export", "temu_financial_export", "mabang_order_sku_export", "mabang_order_weight_export", "warehouse_sales_export", "ph_cancel_refund_sync", "shopee_id_monthly_invoice"}:
+    if tool in {"lz_warehouse_inventory", "temu_fee_refund_export", "temu_activity_export", "temu_financial_export", "mabang_order_sku_export", "mabang_order_weight_export", "mabang_order_logistics_query", "warehouse_sales_export", "ph_cancel_refund_sync", "shopee_id_monthly_invoice"}:
         return tool, ""
     if tool == "lazada_ads_data":
         return tool, "TH"
@@ -52,6 +52,8 @@ def default_output_directories(tool: str, country: str = "TH") -> dict[str, str]
         return {"output_dir": str(root / "马帮订单SKU汇总")}
     if tool == "mabang_order_weight_export":
         return {"output_dir": str(root / "马帮出库订单重量核查")}
+    if tool == "mabang_order_logistics_query":
+        return {"output_dir": str(root / "马帮订单重量与物流查询")}
     if tool == "warehouse_sales_export":
         return {"output_dir": str(root / "商品仓库报表导出")}
     if tool == "ph_cancel_refund_sync":

@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>订单重量与物流渠道查询</title>
+    <link rel="icon" type="image/png" href="../assets/logo.png" />
+    <link rel="stylesheet" href="../assets/app.css?v=20260623-log-panel" />
+    <link rel="stylesheet" href="../assets/pages/mabang-order-logistics-query.css?v=20261204-order-logistics" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside id="appSidebar" class="sidebar"></aside>
+      <main class="main">
+        <header class="page-header">
+          <div>
+            <div class="page-kicker">马帮流程 / 订单管理 / 批量查询</div>
+            <h1>订单重量与物流渠道查询</h1>
+          </div>
+          <div id="taskBadge" class="status-pill idle">待运行</div>
+        </header>
+
+        <section class="overview-grid">
+          <article class="overview-card accent-green">
+            <span>执行方式</span><strong>HTTP 接口</strong><small>批量按订单编号查询，无浏览器操作</small>
+          </article>
+          <article class="overview-card">
+            <span>订单编号</span><strong id="orderCount">0</strong><small id="orderCountHint">粘贴最多 10,000 个 · 或导入文件</small>
+          </article>
+          <article class="overview-card">
+            <span>命中订单</span><strong id="matchedCount">0</strong><small id="matchedHint">未查询到 0 个</small>
+          </article>
+          <article class="overview-card file-card">
+            <span>输出文件</span><strong id="outputFile">未生成</strong><small id="statusText">等待任务启动</small>
+          </article>
+        </section>
+
+        <section class="layout-grid">
+          <form id="orderLogisticsForm" class="surface form-surface">
+            <div class="section-head">
+              <div>
+                <h2>批量订单编号</h2>
+                <p>粘贴最多 10,000 个订单号，或导入订单文件；按 2000 单/批自动分批查询，不含商品重量。</p>
+              </div>
+              <span class="section-badge">马帮 ERP</span>
+            </div>
+
+            <div class="flow-account-bar">
+              <span class="flow-account-icon">M</span>
+              <span class="flow-account-copy">
+                <small>本次运行账号</small>
+                <strong data-active-account-name data-vendor="mabang">尚未绑定马帮账号</strong>
+              </span>
+              <a class="account-link-button" href="settings.html?focus=mabang">管理账号</a>
+            </div>
+
+            <div class="form-grid">
+              <label class="sku-field">
+                <span>订单编号文件 <small>支持 xlsx / xls / csv / txt，自动识别"订单编号"列</small></span>
+                <div class="input-action">
+                  <input id="orderFilePath" placeholder="选择文件，或直接粘贴到下方文本框" readonly />
+                  <button id="chooseOrderFileBtn" class="secondary" type="button">选择文件</button>
+                </div>
+              </label>
+              <label class="output-field">
+                <span>输出目录 <small>文件命名：马帮订单重量与物流查询_日期_时间.xlsx</small></span>
+                <div class="input-action">
+                  <input id="orderOutputDir" />
+                  <button id="chooseOutputDirBtn" class="secondary" type="button">选择</button>
+                </div>
+              </label>
+            </div>
+
+            <div class="order-paste-field">
+              <span>或直接粘贴订单编号 <small>一行一个，也支持逗号/空格分隔（粘贴最多 10,000 个）</small></span>
+              <textarea id="orderText" spellcheck="false" placeholder="例如：&#10;586332999930381510&#10;586327051757847582&#10;586325532570649767"></textarea>
+            </div>
+
+            <div id="fileParseSummary" class="form-note">尚未读取订单编号文件；也可以直接在下方粘贴订单编号（最多 10,000 个）</div>
+
+            <div class="query-rule-note">
+              <strong>导出字段与规则</strong>
+              <span>输出字段：订单编号、店铺名、平台、订单重量(g)、物流渠道、物流公司、买家自选物流、货运单号、发货仓库、发货时间、订单状态</span>
+              <span>重量口径：仅导出订单重量（orderWeight），不含商品重量</span>
+              <span>分批上限：每批 2,000 个，粘贴最多 10,000 个</span>
+            </div>
+
+            <div class="inline-switches">
+              <label class="checkbox-field"><input id="includeNotFound" type="checkbox" checked /><span>输出「未查询到订单」工作表</span></label>
+            </div>
+
+            <div id="resultSummary" class="form-note">尚未生成文件</div>
+
+            <div class="actions">
+              <button id="runQueryBtn" class="primary" type="submit">开始查询并导出</button>
+              <button id="clearOrderInputBtn" class="secondary" type="button">清空输入</button>
+              <button id="openOutputBtn" class="secondary" type="button" disabled>打开输出目录</button>
+            </div>
+          </form>
+
+          <div class="right-stack">
+            <section class="surface log-surface">
+              <div class="section-head tight">
+                <div><h2>运行日志</h2><p>登录、分批查询、解析与导出进度</p></div>
+                <button id="copyLogBtn" class="secondary compact-btn" type="button" aria-label="复制全部运行日志">复制日志</button>
+              </div>
+              <pre id="logBox" class="log-box" tabindex="0"></pre>
+            </section>
+
+            <section class="surface result-surface">
+              <div class="section-head tight">
+                <div><h2>查询结果预览</h2><p id="resultTableHint">查询完成后展示前 200 条记录（完整结果见 Excel）</p></div>
+              </div>
+              <div class="result-table-wrap">
+                <table class="result-table">
+                  <thead>
+                    <tr>
+                      <th>订单编号</th>
+                      <th>订单重量(g)</th>
+                      <th>物流渠道</th>
+                      <th>物流公司</th>
+                      <th>买家自选物流</th>
+                      <th>货运单号</th>
+                      <th>店铺名</th>
+                      <th>发货仓库</th>
+                      <th>发货时间</th>
+                      <th>订单状态</th>
+                    </tr>
+                  </thead>
+                  <tbody id="resultTableBody">
+                    <tr><td colspan="10" class="result-empty">暂无数据</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+    <script src="../assets/common.js?v=20261204-order-logistics"></script>
+    <script src="../assets/pages/mabang-order-logistics-query.js?v=20261204-order-logistics"></script>
+  </body>
+</html>

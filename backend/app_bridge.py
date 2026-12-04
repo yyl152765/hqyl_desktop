@@ -16,7 +16,7 @@ from uuid import uuid4
 from backend.config_store import AppSettings, BoundAccount, ConfigStore, default_date_range, ensure_output_directory
 from backend.output_paths import directory_scope_key, resolve_output_directories
 from backend.sidebar_preferences import SidebarPreferencesStore
-from backend.services import mabang_order_weight_export, ph_cancel_refund_sync
+from backend.services import mabang_order_logistics_query, mabang_order_weight_export, ph_cancel_refund_sync
 from backend.services.kec_reconciliation import (
     inspect_kec_source_workbook,
     run_kec_reconciliation,
@@ -200,7 +200,7 @@ from backend.update_service import (
 )
 
 
-APP_VERSION = "1.0.34"
+APP_VERSION = "1.0.35"
 APP_NAME = "寰球云联自动化平台"
 
 
@@ -306,6 +306,13 @@ class AppBridge:
                     "key": mabang_order_weight_export.TOOL,
                     "name": mabang_order_weight_export.TITLE,
                     "description": "按发货时间、平台和站点导出订单重量、利润率和退货标识。",
+                    "status": "ready",
+                    "vendor": "mabang",
+                },
+                {
+                    "key": mabang_order_logistics_query.TOOL,
+                    "name": mabang_order_logistics_query.TITLE,
+                    "description": "粘贴或导入订单号批量查询订单重量、物流渠道、物流公司、货运单号等信息并导出 Excel。",
                     "status": "ready",
                     "vendor": "mabang",
                 },
@@ -947,6 +954,66 @@ class AppBridge:
                 "account_id": request["account_id"], "start_time": job.start.isoformat(" "),
                 "end_time": job.end.isoformat(" "), "platform_ids": list(job.platform_ids),
                 "countries": list(job.countries), "output_dir": str(job.output_dir),
+            },
+        )
+
+    def get_mabang_order_logistics_query_info(self) -> dict[str, Any]:
+        try:
+            settings = self.config_store.load()
+            tool = mabang_order_logistics_query.TOOL
+            return {
+                "ok": True,
+                "output_dir": resolve_output_directories(settings, tool)["output_dir"],
+                "max_batch": mabang_order_logistics_query.MAX_ORDERS_PER_BATCH,
+                "max_paste": mabang_order_logistics_query.MAX_PASTE_ORDER_COUNT,
+                "max_file": mabang_order_logistics_query.MAX_FILE_ORDER_COUNT,
+                "headers": list(mabang_order_logistics_query.HEADERS),
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def start_mabang_order_logistics_query(self, payload: dict[str, Any]) -> dict[str, Any]:
+        tool = mabang_order_logistics_query.TOOL
+        try:
+            request_payload = self._payload_with_account(payload, "mabang")
+            directories = resolve_output_directories(self.config_store.load(), tool)
+            if not str(request_payload.get("output_dir") or "").strip():
+                request_payload["output_dir"] = directories["output_dir"]
+            job = mabang_order_logistics_query.validate_order_logistics_payload(request_payload)
+            self.config_store.save(
+                {"tool_output_dirs": {directory_scope_key(tool): str(job.output_dir)}}
+            )
+        except AccountRequiredError as exc:
+            return {"ok": False, "requires_account": True, "vendor": exc.vendor, "error": str(exc)}
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        except Exception:
+            return {"ok": False, "error": "读取参数或订单编号失败，请检查文件和账号配置"}
+
+        def runner(progress):
+            result = mabang_order_logistics_query.run_mabang_order_logistics_query(job, progress)
+            not_found = list(result.not_found_orders)
+            preview_rows = list(result.preview_rows)
+            return {
+                "input_order_count": result.input_order_count,
+                "matched_order_count": result.matched_order_count,
+                "not_found_count": len(not_found),
+                "not_found_orders": not_found[:200],
+                "preview_rows": preview_rows,
+                "preview_truncated": result.matched_order_count > len(preview_rows),
+                "output_file": str(result.output_file),
+                "output_dir": str(result.output_dir),
+            }
+
+        return self.tasks.start(
+            mabang_order_logistics_query.TITLE,
+            runner,
+            tool=tool,
+            context={
+                "account_id": str(request_payload.get("account_id") or ""),
+                "order_count": len(job.order_numbers),
+                "source_file": str(request_payload.get("source_file") or ""),
+                "output_dir": str(job.output_dir),
             },
         )
 

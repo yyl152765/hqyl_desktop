@@ -1,0 +1,108 @@
+/* 马帮订单重量与物流渠道查询 */
+
+#orderLogisticsForm .form-surface,
+#orderLogisticsForm .form-grid {
+  align-items: start;
+}
+
+.order-paste-field {
+  display: grid;
+  gap: 8px;
+  padding: 0 18px 4px;
+}
+
+.order-paste-field > span {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted-strong);
+}
+
+.order-paste-field > span small {
+  font-weight: 400;
+  color: var(--muted);
+  margin-left: 6px;
+}
+
+.order-paste-field textarea {
+  min-height: 180px;
+  resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.form-note.is-over-limit {
+  color: #b91c1c;
+  background: #fef2f2;
+  border-color: #fecaca;
+}
+
+.inline-switches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 22px;
+  padding: 12px 18px 0;
+}
+
+.result-surface {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.result-table-wrap {
+  overflow: auto;
+  max-height: 360px;
+  border-top: 1px solid var(--border);
+}
+
+.result-table {
+  width: 100%;
+  min-width: 1120px;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.result-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 8px 10px;
+  text-align: left;
+  white-space: nowrap;
+  background: var(--surface-soft);
+  border-bottom: 1px solid var(--border);
+  color: var(--muted-strong);
+  font-weight: 600;
+}
+
+.result-table tbody td {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+  white-space: nowrap;
+}
+
+.result-table tbody tr:hover td {
+  background: var(--surface-soft);
+}
+
+.result-table td.mono-cell {
+  font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.result-table td.num-cell {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.result-empty {
+  text-align: center;
+  color: var(--muted);
+  padding: 18px 0;
+}
+
+#orderLogisticsForm .input-action button {
+  white-space: nowrap;
+}

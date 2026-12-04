@@ -65,6 +65,13 @@ class LauncherPageTests(unittest.TestCase):
         self.assertIn('id: "mabang_order_sku_export", href: "mabang-order-sku-export.html"', (frontend / "common.js").read_text(encoding="utf-8"))
         self.assertIn('mabang_order_sku_export: { href: "mabang-order-sku-export.html"', (frontend / "pages" / "dashboard.js").read_text(encoding="utf-8"))
 
+    def test_mabang_order_logistics_query_has_development_entry_and_menu(self) -> None:
+        page = resolve_entry_html(["--page=mabang-order-logistics-query"])
+        self.assertEqual(page.name, "mabang-order-logistics-query.html")
+        frontend = Path(__file__).resolve().parents[1] / "frontend" / "assets"
+        self.assertIn('id: "mabang_order_logistics_query", href: "mabang-order-logistics-query.html"', (frontend / "common.js").read_text(encoding="utf-8"))
+        self.assertIn('mabang_order_logistics_query: { href: "mabang-order-logistics-query.html"', (frontend / "pages" / "dashboard.js").read_text(encoding="utf-8"))
+
     def test_temu_shipping_channel_has_development_entry_and_menu(self) -> None:
         page = resolve_entry_html(["--page=temu-shipping-channel"])
         self.assertEqual(page.name, "temu-shipping-channel.html")

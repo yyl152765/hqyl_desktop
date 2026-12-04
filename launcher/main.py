@@ -37,6 +37,7 @@ PAGE_ENTRIES = {
     "ph-cancel-refund-sync": "ph-cancel-refund-sync.html",
     "mabang-order-sku-export": "mabang-order-sku-export.html",
     "mabang-order-weight-export": "mabang-order-weight-export.html",
+    "mabang-order-logistics-query": "mabang-order-logistics-query.html",
     "temu-shipping-channel": "temu-shipping-channel.html",
     "mabang-warehouse-permission": "mabang-warehouse-permission.html",
     "mabang-developer-permission": "mabang-developer-permission.html",

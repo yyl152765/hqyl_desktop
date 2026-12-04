@@ -51,6 +51,7 @@ const HQYL = (() => {
       { id: "mabang_arrival_query", href: "mabang-arrival-query.html", name: "到货查询", icon: "到", tag: "调拨", category: "仓库调拨", description: "按备注查询调拨并导出", keywords: "仓储 仓库" },
       { id: "mabang_order_sku_export", href: "mabang-order-sku-export.html", name: "订单SKU汇总", icon: "SKU", tag: "订单", category: "订单管理", description: "导入订单号批量查询并汇总唯一 SKU", keywords: "订单 批量查询 订单导出 SKU 去重 唯一 汇总 订单编号" },
       { id: "mabang_order_weight_export", href: "mabang-order-weight-export.html", name: "出库订单重量核查", icon: "秤", tag: "订单", category: "订单管理", description: "多站点出库订单按发货月份导出", keywords: "重量 异常 发货 出库 退货 利润率 泰国 菲律宾 马来 印尼 越南" },
+      { id: "mabang_order_logistics_query", href: "mabang-order-logistics-query.html", name: "订单重量与物流查询", icon: "流", tag: "订单", category: "订单管理", description: "按订单号批量查询订单重量与物流渠道", keywords: "订单 批量查询 订单重量 重量 物流渠道 物流公司 买家自选物流 货运单号 仓库 发货时间 店铺" },
       { id: "ph_cancel_refund_sync", href: "ph-cancel-refund-sync.html", name: "菲律宾取消订单同步退款", icon: "退", tag: "菲律宾", category: "订单管理", description: "预览取消订单，同步状态并复查", keywords: "菲律宾 Shopee 取消订单 退款同步 马帮异常订单" },
       { id: "mabang_income_expense_report", href: "mabang-income-expense-report.html", name: "收支报表", icon: "收", tag: "财务", category: "通用工具", description: "按分类、海外仓和发货时间导出", keywords: "收入 支出 财务导出" },
       { id: "temu_shipping_channel", href: "temu-shipping-channel.html", name: "TEMU发货渠道更改", icon: "运", tag: "TEMU", category: "物流授权", description: "按 Excel 顺序设置已开启渠道的长宽高和重量", keywords: "物流 发货 渠道 申报 重量" },
