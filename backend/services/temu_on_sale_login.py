@@ -15,6 +15,10 @@ PHONE_LOGIN_URL = 'https://seller.kuajingmaihuo.com/login?redirectUrl=https%3A%2
 PHONE_TAB = "//div[contains(@class,'password-login_tabItem') and normalize-space()='手机号登录']"
 PHONE_BUTTON = "//button[normalize-space()='登录']"
 GLOBAL_ENTRY = "//div[contains(@class,'site-main_content')][div[normalize-space()='全球']][div[normalize-space()='除欧区、美国']]/div[contains(@class,'site-main_enter') and normalize-space()='进入']"
+HOME_GLOBAL_ENTRY = ("//div[contains(@class,'index-module__container')]"
+                     "[a[normalize-space()='美国'] and a[normalize-space()='欧区'] and a[normalize-space()='商家中心']]"
+                     "/a[contains(@class,'index-module__drItem') and normalize-space()='全球']")
+HOME_AUTHORIZATION = "//*[@data-testid='beast-core-modal-inner'][.//button[normalize-space()='确认授权并前往']]"
 SELLER_MARKER = '[class*="account-info_mallInfo__"],._Wrz4-O9w'
 CONSENT_CONTROL = '[class*="CBX_squareInputWrapper"]:has(input[type="checkbox"])'
 AUTOFILL_WAIT = 10
@@ -91,8 +95,9 @@ def _inspection_handles(driver, known_urls, preferred=None):
     if preferred in handles:
         return unknown or list(dict.fromkeys(business + sites + [preferred]))
     # An old global tab may never become ready. It must not starve another
-    # authenticated tab. Prefer the main region page over an old login popup.
-    return unknown or list(dict.fromkeys(business + sites + (region or login or seller or handles[:1])))
+    # authenticated tab. An existing China home can enter Global without
+    # signing in again; inspect it before an old region/login page.
+    return unknown or list(dict.fromkeys(business + sites + seller + (region or login or handles[:1])))
 
 
 def _prepare_submit(driver, selector, *, wait_for_controls=False, optional_consent=False):
@@ -172,6 +177,37 @@ def _phone_login(driver, state, attempt, now):
         button.click()
 
 
+def _enter_home_global(driver, handle, entered, confirmed):
+    """Use the observed home navigation and its same-page Global consent modal."""
+    if driver.execute_script(LOGIN_READY).get('challenge'):
+        raise ValueError('TEMU 登录需要人工验证，请在紫鸟中处理后重试')
+    dialogs = _visible(driver, 'xpath', HOME_AUTHORIZATION)
+    if dialogs:
+        if len(dialogs) != 1 or 'Seller Central (全球)' not in ' '.join(dialogs[0].text.split()):
+            raise ValueError('无法唯一确认 TEMU 全球站点授权，请在紫鸟中检查当前授权目标')
+        if handle not in confirmed:
+            # Scope consent to this modal. Hidden checkboxes elsewhere on the
+            # home page must not block the observed no-checkbox variant.
+            button = _prepare_submit(dialogs[0], '.' + CONFIRM_BUTTON,
+                                     wait_for_controls=True, optional_consent=True)
+            if button:
+                entered.add(handle)
+                confirmed.add(handle)
+                button.click()
+        return True
+    if handle in entered:
+        return True  # A dispatched Global entry must not be repeated or redirected.
+    entries = _visible(driver, 'xpath', HOME_GLOBAL_ENTRY)
+    if len(entries) > 1:
+        raise ValueError('无法唯一确认 TEMU 首页全球入口，请在紫鸟中检查页面')
+    if entries:
+        if _visible(driver, 'css selector', SELLER_MARKER):
+            entered.add(handle)
+            entries[0].click()
+        return True
+    return False
+
+
 def ensure_temu_session(driver, *, timeout: float = 60,
                         business_url: str = 'https://agentseller.temu.com/goods/list') -> str:
     """Return the authenticated business tab; never extract or persist credentials."""
@@ -181,12 +217,14 @@ def ensure_temu_session(driver, *, timeout: float = 60,
     region_started = set()
     confirmed = set()
     site_entered = set()
+    home_entered, home_confirmed = set(), set()
     phone_logins = {}
     known_urls = {}
     while time.monotonic() < deadline:
         # Keep the same attempt through the return navigation too. Without
         # CDP metadata an old popup must not take over while URLs are stale.
-        preferred = next((h for h in phone_logins if h in driver.window_handles), None)
+        preferred = (next((h for h in home_entered if h in driver.window_handles), None)
+                     or next((h for h in phone_logins if h in driver.window_handles), None))
         for handle in _inspection_handles(driver, known_urls, preferred):
             try:
                 try:
@@ -263,15 +301,21 @@ def ensure_temu_session(driver, *, timeout: float = 60,
                         # so its opener and authorization parameters survive.
                         phone_logins[handle] = _PhoneLogin(driver.current_url)
                         driver.get(PHONE_LOGIN_URL)
-                elif url.hostname == 'seller.kuajingmaihuo.com' and handle in phone_logins:
-                    attempt = phone_logins[handle]
-                    if not attempt.resumed and _visible(driver, 'css selector', SELLER_MARKER):
-                        attempt.resumed = True
-                        driver.get(attempt.return_url)
-                        attempt.resume_since = time.monotonic()
+                elif url.hostname == 'seller.kuajingmaihuo.com':
+                    if url.path.rstrip('/') == '' and _enter_home_global(
+                            driver, handle, home_entered, home_confirmed):
+                        break
+                    if handle in phone_logins:
+                        attempt = phone_logins[handle]
+                        if not attempt.resumed and _visible(driver, 'css selector', SELLER_MARKER):
+                            attempt.resumed = True
+                            driver.get(attempt.return_url)
+                            attempt.resume_since = time.monotonic()
             except (NoSuchWindowException, StaleElementReferenceException):
                 # Successful authorization closes the popup and returns to the
                 # original TEMU tab; inspect surviving tabs on the next pass.
                 continue
         time.sleep(.5)
+    if home_entered:
+        raise ValueError('TEMU 已登录，但进入全球站点尚未完成，请检查全球授权提示后重试')
     raise ValueError('TEMU 自动登录未完成，请检查紫鸟保存的店铺登录信息或处理人工验证后重试')

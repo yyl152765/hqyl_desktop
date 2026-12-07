@@ -2,7 +2,9 @@
 import unittest
 from pathlib import Path
 
-from backend.services.temu_on_sale_login import LOGIN_READY, PHONE_BUTTON, _prepare_submit
+from backend.services.temu_on_sale_login import (
+    HOME_GLOBAL_ENTRY, LOGIN_READY, PHONE_BUTTON, _enter_home_global, _prepare_submit,
+)
 
 
 class Element:
@@ -26,6 +28,13 @@ class Element:
 
     def click(self):
         self.locator.click()
+
+    @property
+    def text(self):
+        return self.locator.inner_text()
+
+    def execute_script(self, script):
+        return self.locator.page.evaluate('() => {' + script + '}')
 
 
 class LoginDomTests(unittest.TestCase):
@@ -102,6 +111,38 @@ class LoginDomTests(unittest.TestCase):
         self.assertTrue(button)
         self.assertTrue(page.locator('input[type=checkbox]').is_checked())
         self.assertFalse(page.evaluate('Boolean(window.openedTerms || window.submitted)'))
+
+    def test_home_global_and_scoped_confirmation_ignore_background_checkbox(self):
+        page = self.page()
+        page.set_content('''<div class="account-info_mallInfo__fixture">synthetic-store</div>
+          <label hidden><input type="checkbox">Unrelated background consent</label>
+          <a>全球Best Seller款</a><div class="index-module__container___fixture">
+            <a class="index-module__drItem___fixture" onclick="document.querySelector('#auth').hidden=false">全球</a>
+            <a class="index-module__drItem___fixture">美国</a><a class="index-module__drItem___fixture">欧区</a>
+            <a class="index-module__drItem___fixture" onclick="window.merchantClicked=true">商家中心</a>
+          </div><div id="auth" data-testid="beast-core-modal-inner" hidden>
+            即将前往 Seller Central (全球) 的 示例 店铺
+            <a onclick="window.termsClicked=true">隐私政策</a>
+            <button onclick="window.confirmed=true">确认授权并前往</button>
+          </div>''')
+        self.assertEqual(page.locator('xpath=' + HOME_GLOBAL_ENTRY).count(), 1)
+        browser = Element(page.locator('html'))
+        entered, confirmed = set(), set()
+        self.assertTrue(_enter_home_global(browser, 'main', entered, confirmed))
+        self.assertTrue(_enter_home_global(browser, 'main', entered, confirmed))
+        self.assertTrue(page.evaluate('window.confirmed'))
+        self.assertFalse(page.evaluate('Boolean(window.merchantClicked || window.termsClicked)'))
+        self.assertEqual(entered, {'main'})
+        self.assertEqual(confirmed, {'main'})
+
+    def test_home_authorization_for_another_region_does_not_submit(self):
+        page = self.page()
+        page.set_content('''<div data-testid="beast-core-modal-inner">
+          即将前往 Seller Central (美国) 的 示例 店铺
+          <button onclick="window.confirmed=true">确认授权并前往</button></div>''')
+        with self.assertRaisesRegex(ValueError, '无法唯一确认.*全球'):
+            _enter_home_global(Element(page.locator('html')), 'main', set(), set())
+        self.assertFalse(page.evaluate('Boolean(window.confirmed)'))
 
 
 if __name__ == '__main__':
