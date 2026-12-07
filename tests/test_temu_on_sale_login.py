@@ -41,6 +41,9 @@ class Driver:
         self.phone_tabs = [self.phone_tab]
         self.agreement = Mock()
         self.agreement.find_element.return_value.is_selected.return_value = False
+        self.checkbox_control = Mock()
+        self.checkbox_control.click.side_effect = self.check_consent
+        self.agreement.find_elements.return_value = [self.checkbox_control]
         self.labels = [self.agreement]
         self.checkboxes = [self.agreement.find_element.return_value]
         self.global_entry = Mock()
@@ -77,6 +80,9 @@ class Driver:
     def select_phone(self):
         self.events.append('phone_tab')
         self.phone_selected = True
+
+    def check_consent(self):
+        self.agreement.find_element.return_value.is_selected.return_value = True
 
     def state(self, script):
         assert script == login.LOGIN_READY
@@ -146,20 +152,86 @@ class TemuLoginTests(unittest.TestCase):
         driver.active = 'login'
         return driver
 
-    def test_region_form_uses_phone_page_then_resumes_exact_sso_url(self):
+    def sso(self):
+        driver = Driver()
+        driver.urls = {'main': SSO}
+        return driver
+
+    def test_region_form_uses_phone_page_in_main_tab_without_opening_popup(self):
         driver = Driver()
         self.assertEqual(login.ensure_temu_session(driver), 'main')
         self.assertEqual(driver.active, 'main')
-        driver.region.click.assert_called_once()
-        self.assertEqual(driver.get.call_args_list, [call(login.PHONE_LOGIN_URL), call(SSO)])
+        driver.region.click.assert_not_called()
+        self.assertEqual(driver.window_handles, ['main'])
+        self.assertEqual(driver.get.call_args_list, [call(login.PHONE_LOGIN_URL), call(GLOBAL)])
         driver.phone_tab.click.assert_called_once()
         driver.phone_button.click.assert_called_once()
-        driver.confirm_button.click.assert_called_once()
+        driver.confirm_button.click.assert_not_called()
         driver.legacy_button.click.assert_not_called()
         self.assertLess(driver.events.index('phone_tab'), driver.events.index('phone_submit'))
 
-    def test_legacy_public_key_error_recovers_via_correct_login_page(self):
+    def test_main_tab_login_follows_global_authorization_to_new_business_tab(self):
         driver = Driver()
+        def submit():
+            driver.china_logged_in = True
+            driver.urls['main'] = SITE_PICKER
+            driver.agreement.find_element.return_value.is_selected.return_value = False
+        def enter():
+            driver.urls['business'] = GLOBAL
+            driver.logged_in = True
+        driver.phone_button.click.side_effect = submit
+        driver.global_entry.click.side_effect = enter
+        original = driver.find_elements
+        driver.find_elements = lambda by, selector: (
+            [] if selector == '[class*="account-info_mallInfo__"]' and driver.active != 'business'
+            else original(by, selector))
+        self.assertEqual(login.ensure_temu_session(driver), 'business')
+        driver.region.click.assert_not_called()
+        driver.get.assert_called_once_with(login.PHONE_LOGIN_URL)
+        driver.phone_button.click.assert_called_once()
+        driver.global_entry.click.assert_called_once()
+        driver.agreement.click.assert_not_called()
+
+    def test_existing_login_popup_is_not_used_when_main_region_page_exists(self):
+        for metadata in (True, False):
+            with self.subTest(metadata=metadata):
+                driver = Driver()
+                driver.urls['old-popup'] = SSO
+                if metadata:
+                    driver.execute_cdp_cmd = Mock(side_effect=lambda *_: {'targetInfos': [
+                        {'type': 'page', 'targetId': h, 'url': u} for h, u in driver.urls.items()]})
+                inspected = []
+                original = login._phone_login
+                def phone(*args):
+                    inspected.append(driver.active)
+                    return original(*args)
+                with patch.object(login, '_phone_login', side_effect=phone):
+                    self.assertEqual(login.ensure_temu_session(driver), 'main')
+                self.assertTrue(inspected)
+                self.assertEqual(set(inspected), {'main'})
+                self.assertEqual(driver.urls['old-popup'], SSO)
+                driver.phone_button.click.assert_called_once()
+                driver.confirm_button.click.assert_not_called()
+                driver.region.click.assert_not_called()
+
+    def test_consent_not_checked_does_not_submit_login(self):
+        driver = self.direct()
+        driver.checkbox_control.click.side_effect = None
+        with self.assertRaisesRegex(ValueError, '未完成'):
+            login.ensure_temu_session(driver, timeout=2)
+        driver.phone_button.click.assert_not_called()
+        driver.agreement.click.assert_not_called()
+
+    def test_ambiguous_checkbox_area_does_not_click_label_or_submit(self):
+        driver = self.direct()
+        driver.agreement.find_elements.return_value = [Mock(), Mock()]
+        with self.assertRaisesRegex(ValueError, '无法唯一确认.*复选框'):
+            login.ensure_temu_session(driver)
+        driver.agreement.click.assert_not_called()
+        driver.phone_button.click.assert_not_called()
+
+    def test_legacy_public_key_error_recovers_via_correct_login_page(self):
+        driver = self.sso()
         original = driver.state
         driver.execute_script.side_effect = lambda script: {
             **original(script), 'key_error': driver.current_url == SSO and not driver.china_logged_in}
@@ -192,11 +264,11 @@ class TemuLoginTests(unittest.TestCase):
     def test_independent_site_picker_with_consent_enters_global_once(self):
         driver = self.direct()
         driver.urls['login'] = SITE_PICKER
-        driver.agreement.click.side_effect = lambda: driver.events.append('consent')
+        driver.checkbox_control.click.side_effect = lambda: (driver.check_consent(), driver.events.append('consent'))
         self.assertEqual(login.ensure_temu_session(driver), 'login')
         self.assertEqual(driver.current_url, GLOBAL)
         self.assertEqual(driver.events, ['consent', 'global_enter'])
-        driver.agreement.click.assert_called_once()
+        driver.checkbox_control.click.assert_called_once()
         driver.global_entry.click.assert_called_once()
         driver.phone_button.click.assert_not_called()
         driver.get.assert_not_called()
@@ -213,12 +285,12 @@ class TemuLoginTests(unittest.TestCase):
         driver.phone_button.click.assert_not_called()
 
     def test_authorized_site_picker_restores_original_sso_url(self):
-        driver = Driver()
+        driver = self.sso()
         original_navigate = driver.navigate
 
         def submit():
             driver.china_logged_in = True
-            driver.urls['login'] = SITE_PICKER
+            driver.urls[driver.active] = SITE_PICKER
             driver.labels = []
             driver.checkboxes = []
 
@@ -242,7 +314,7 @@ class TemuLoginTests(unittest.TestCase):
         driver.agreement.is_displayed.side_effect = lambda: self.clock.value >= 1.5
         self.assertEqual(login.ensure_temu_session(driver, timeout=4), 'login')
         self.assertGreaterEqual(self.clock.value, 1.5)
-        driver.agreement.click.assert_called_once()
+        driver.checkbox_control.click.assert_called_once()
         driver.global_entry.click.assert_called_once()
         driver.get.assert_not_called()
 
@@ -252,7 +324,7 @@ class TemuLoginTests(unittest.TestCase):
         driver.agreement.is_displayed.return_value = False
         with self.assertRaisesRegex(ValueError, '未完成'):
             login.ensure_temu_session(driver, timeout=2)
-        driver.agreement.click.assert_not_called()
+        driver.checkbox_control.click.assert_not_called()
         driver.global_entry.click.assert_not_called()
         driver.get.assert_not_called()
 
@@ -273,7 +345,7 @@ class TemuLoginTests(unittest.TestCase):
         driver.global_entry.click.side_effect = None
         with self.assertRaisesRegex(ValueError, '未完成'):
             login.ensure_temu_session(driver, timeout=3)
-        driver.agreement.click.assert_called_once()
+        driver.checkbox_control.click.assert_called_once()
         driver.global_entry.click.assert_called_once()
         driver.get.assert_not_called()
 
@@ -288,7 +360,7 @@ class TemuLoginTests(unittest.TestCase):
                     driver.checkboxes = []
                 with self.assertRaisesRegex(ValueError, '无法唯一确认'):
                     login.ensure_temu_session(driver)
-                driver.agreement.click.assert_not_called()
+                driver.checkbox_control.click.assert_not_called()
                 driver.global_entry.click.assert_not_called()
                 driver.get.assert_not_called()
 
@@ -313,7 +385,7 @@ class TemuLoginTests(unittest.TestCase):
         driver.switch_to.window.assert_not_called()
 
     def test_existing_sso_confirmation_does_not_need_phone_login_or_key(self):
-        driver = Driver()
+        driver = self.sso()
         driver.sso_confirmation = True
         driver.key_ready = False
         self.assertEqual(login.ensure_temu_session(driver), 'main')
@@ -327,7 +399,7 @@ class TemuLoginTests(unittest.TestCase):
         driver.agreement.find_element.return_value.is_selected.return_value = True
         login.ensure_temu_session(driver)
         driver.phone_tab.click.assert_not_called()
-        driver.agreement.click.assert_not_called()
+        driver.checkbox_control.click.assert_not_called()
         driver.phone_button.click.assert_called_once()
 
     def test_delayed_autofill_waits_without_premature_refresh_or_submission(self):
@@ -369,7 +441,7 @@ class TemuLoginTests(unittest.TestCase):
             login.ensure_temu_session(driver)
         driver.refresh.assert_called_once()
         driver.phone_button.click.assert_not_called()
-        driver.agreement.click.assert_not_called()
+        driver.checkbox_control.click.assert_not_called()
 
     def test_public_key_initialization_is_awaited_even_when_autofilled(self):
         driver = self.direct()
@@ -422,7 +494,7 @@ class TemuLoginTests(unittest.TestCase):
     def test_ambiguous_controls_never_submit(self):
         for control in ('phone_tabs', 'labels', 'phone_buttons', 'confirm_buttons'):
             with self.subTest(control=control):
-                driver = self.direct() if control != 'confirm_buttons' else Driver()
+                driver = self.direct() if control != 'confirm_buttons' else self.sso()
                 driver.sso_confirmation = control == 'confirm_buttons'
                 setattr(driver, control, [Mock(), Mock()])
                 with self.assertRaisesRegex(ValueError, '无法唯一确认'):
@@ -433,7 +505,7 @@ class TemuLoginTests(unittest.TestCase):
     def test_disabled_button_can_enable_after_consent(self):
         driver = self.direct()
         driver.phone_button.is_enabled.return_value = False
-        driver.agreement.click.side_effect = lambda: setattr(driver.phone_button.is_enabled, 'return_value', True)
+        driver.checkbox_control.click.side_effect = lambda: (driver.check_consent(), setattr(driver.phone_button.is_enabled, 'return_value', True))
         login.ensure_temu_session(driver)
         driver.phone_button.click.assert_called_once()
 
@@ -456,7 +528,7 @@ class TemuLoginTests(unittest.TestCase):
         driver.refresh.assert_not_called()
 
     def test_persistent_sso_confirmation_is_submitted_once(self):
-        driver = Driver()
+        driver = self.sso()
         driver.sso_confirmation = True
         driver.confirm_button.click.side_effect = None
         with self.assertRaisesRegex(ValueError, '未完成'):
@@ -464,7 +536,7 @@ class TemuLoginTests(unittest.TestCase):
         driver.confirm_button.click.assert_called_once()
 
     def test_resumed_sso_waits_for_transient_form_to_become_confirmation(self):
-        driver = Driver()
+        driver = self.sso()
         original = driver.state
         resumed_reads = []
 
@@ -485,7 +557,7 @@ class TemuLoginTests(unittest.TestCase):
         self.assertEqual(driver.get.call_args_list, [call(login.PHONE_LOGIN_URL), call(SSO)])
 
     def test_resumed_sso_persistent_form_waits_boundedly_without_second_login(self):
-        driver = Driver()
+        driver = self.sso()
         original = driver.state
         resumed_reads = []
 
@@ -518,6 +590,7 @@ class TemuLoginTests(unittest.TestCase):
 
     def test_waiting_for_autofill_does_not_cycle_tabs(self):
         driver = Driver()
+        driver.urls['main'] = 'about:blank'
         driver.urls['login'] = login.PHONE_LOGIN_URL
         driver.autofilled = False
         with self.assertRaisesRegex(ValueError, '未完成'):

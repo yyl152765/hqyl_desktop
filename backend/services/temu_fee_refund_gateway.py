@@ -107,6 +107,20 @@ class TemuFeeRefundGateway:
             TemuOnSaleGateway.verify_seller(store, state)
             dismiss_overlays(self.browser, identity)
             if kind != 'refund':
+                if (end - start).days > 30:
+                    from backend.services.temu_fee_refund_ranges import export_fee_parts
+
+                    def collect(first, last, directory):
+                        # Each previous export leaves its history drawer open.
+                        # Re-enter the same business page and verify its seller
+                        # before the next segment's ordinary export checks.
+                        self.navigate(identity, 'https://agentseller.temu.com' + ROUTES[kind])
+                        current = self.wait(identity, lambda s: len(s['found'].get('导出', [])) == 1
+                                            and len(s.get('sellers', [])) == 1, ['导出'])
+                        TemuOnSaleGateway.verify_seller(store, current)
+                        return export_fee(self, identity, kind, first, last, directory, seller)
+
+                    return export_fee_parts(collect, kind, start, end, raw_dir, seller)
                 return export_fee(self, identity, kind, start, end, raw_dir, seller)
             if state.get('refund_regions') != ['全球']:
                 raise ValueError('售后页面未确认处于全球区域')

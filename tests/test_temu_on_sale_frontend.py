@@ -236,7 +236,7 @@ class TemuFrontendTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate("[...window.fixtureCapture.files[0].bytes]"), [80,75,3,4,10,20,30])
 
     def test_ziniao_autofill_readiness_returns_only_booleans(self):
-        self.page.set_content('<input placeholder="手机号码" value="fixture-account"><input type="password" value="fixture-secret">')
+        self.page.set_content('<input placeholder="手机号码" value="fixture-account"><input type="password" placeholder="请输入密码" value="fixture-secret">')
         result=self.page.evaluate('() => {'+LOGIN_READY+'}')
         self.assertEqual(result,{'filled':True,'form':True,'confirmation':False,'challenge':False,'key_error':False,'key_ready':False})
         self.assertTrue(all(type(value) is bool for value in result.values()))
@@ -322,6 +322,9 @@ class TemuFrontendTests(unittest.TestCase):
 
             def find_element(self, by, selector):
                 return Element(self.locator.locator(selector))
+
+            def find_elements(self, by, selector):
+                return [Element(locator) for locator in self.locator.locator(selector).all()]
 
             def click(self):
                 self.locator.click()

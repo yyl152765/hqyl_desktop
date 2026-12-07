@@ -835,6 +835,42 @@ class NativeClickDomTests(unittest.TestCase):
         self.assertIsNone(page.evaluate('window.dispatches'))
         self.assertEqual(page.locator('#mask').count(), 1)
 
+    def test_visible_popover_target_is_not_moved_by_preclick_scrolling(self):
+        client, driver, element, page = self.fixture()
+        page.locator('#mask').evaluate('el => el.remove()')
+        page.locator('#export').evaluate('''el => {
+          el.style.marginTop='100px';
+          // Model an anchored picker that repositions when scrollIntoView runs.
+          el.scrollIntoView=()=>{
+            window.unwantedScroll=true;
+            el.style.transform='translateX(100px)';
+          };
+        }''')
+        client.click('fixture', '#export')
+        self.assertIsNone(page.evaluate('window.unwantedScroll'))
+        self.assertEqual(page.evaluate('window.dispatches'), 1)
+
+    def test_partly_clipped_control_is_still_scrolled_into_view(self):
+        client, driver, element, page = self.fixture()
+        page.locator('#mask').evaluate('el => el.remove()')
+        page.locator('#export').evaluate("el => el.style.marginTop='590px'")
+        client.click('fixture', '#export')
+        self.assertGreater(page.evaluate('scrollY'), 0)
+        self.assertEqual(page.evaluate('window.dispatches'), 1)
+
+    def test_control_clipped_by_a_scrolling_container_is_revealed(self):
+        client, driver, element, page = self.fixture()
+        page.locator('#mask').evaluate('el => el.remove()')
+        page.locator('#export').evaluate('''el => {
+          const container=document.createElement('div');
+          container.id='container';
+          container.style='position:absolute;top:40px;left:100px;width:250px;height:80px;overflow:auto';
+          el.before(container);container.append(el);el.style.marginTop='150px';
+        }''')
+        client.click('fixture', '#export')
+        self.assertGreater(page.locator('#container').evaluate('el=>el.scrollTop'), 0)
+        self.assertEqual(page.evaluate('window.dispatches'), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

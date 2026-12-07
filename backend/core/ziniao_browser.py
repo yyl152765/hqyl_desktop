@@ -81,7 +81,20 @@ def _driver_os_error_detail(error: Exception, opened: dict) -> str:
 _CLICK_TARGET_STATE = r'''
 const element=arguments[0];
 if(!element || !element.isConnected) return {connected:false};
-if(arguments[1]) element.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
+// Scrolling an already visible date cell can move its anchored calendar after
+// hit testing (especially in a narrow window). Only bring clipped targets into
+// view; keep stable, fully visible controls and their popovers where they are.
+const before=element.getBoundingClientRect();
+let inViewport=before.width>0 && before.height>0 && before.left>=0 && before.top>=0
+  && before.right<=Math.min(innerWidth,document.documentElement.clientWidth || innerWidth)
+  && before.bottom<=Math.min(innerHeight,document.documentElement.clientHeight || innerHeight);
+for(let parent=element.parentElement;inViewport && parent && parent!==document.body;parent=parent.parentElement){
+  const style=getComputedStyle(parent),r=parent.getBoundingClientRect();
+  const left=r.left+parent.clientLeft,top=r.top+parent.clientTop;
+  if(/auto|scroll|hidden|clip/.test(style.overflowX) && (before.left<left || before.right>left+parent.clientWidth)) inViewport=false;
+  if(/auto|scroll|hidden|clip/.test(style.overflowY) && (before.top<top || before.bottom>top+parent.clientHeight)) inViewport=false;
+}
+if(arguments[1] && !inViewport) element.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
 const rect=element.getClientRects()[0];
 if(!rect) return {connected:true,clear:false,reason:'no_rect'};
 // Match WebDriver's in-view centre, including targets clipped by the viewport.

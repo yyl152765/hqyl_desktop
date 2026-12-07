@@ -1,4 +1,4 @@
-"""Sign in through the China phone-login page, then finish TEMU authorization."""
+"""Sign in on the main China login page, then finish TEMU authorization."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -16,11 +16,16 @@ PHONE_TAB = "//div[contains(@class,'password-login_tabItem') and normalize-space
 PHONE_BUTTON = "//button[normalize-space()='登录']"
 GLOBAL_ENTRY = "//div[contains(@class,'site-main_content')][div[normalize-space()='全球']][div[normalize-space()='除欧区、美国']]/div[contains(@class,'site-main_enter') and normalize-space()='进入']"
 SELLER_MARKER = '[class*="account-info_mallInfo__"],._Wrz4-O9w'
+CONSENT_CONTROL = '[class*="CBX_squareInputWrapper"]:has(input[type="checkbox"])'
 AUTOFILL_WAIT = 10
 LOGIN_READY = """return (() => {
   const visible=e=>e.getClientRects().length>0 && getComputedStyle(e).visibility!=='hidden';
   const passwords=[...document.querySelectorAll('input[type=password]')].filter(visible);
   const accounts=[...document.querySelectorAll('input#usernameId,input[placeholder="手机号码"],input[placeholder="请输入手机号"]')].filter(visible);
+  // ZiNiao can protect an autofilled password's value getter. Read the
+  // rendered field state instead; no credential value leaves the input.
+  const filled=e=>e.matches(':autofill') ||
+    (!!e.getAttribute('placeholder') && !e.matches(':placeholder-shown'));
   const confirmation=[...document.querySelectorAll('button')].filter(visible)
     .some(e=>e.innerText.trim()==='确认授权并前往') &&
     [...document.querySelectorAll('input')].filter(visible).every(e=>e.type==='checkbox');
@@ -32,7 +37,7 @@ LOGIN_READY = """return (() => {
       url.pathname==='/bg/quiet/api/mms/key/login' && e.responseEnd>e.startTime;
   });
   const key=keys[keys.length-1];
-  return {filled:passwords.length===1 && accounts.length===1 && !!passwords[0].value && !!accounts[0].value,
+  return {filled:passwords.length===1 && accounts.length===1 && filled(passwords[0]) && filled(accounts[0]),
     form:passwords.length>0, confirmation,challenge,
     key_ready:!!key && key.responseStatus===200,
     key_error:document.body.innerText.includes('获取公钥失败') || (!!key && key.responseStatus>=400)};
@@ -86,8 +91,8 @@ def _inspection_handles(driver, known_urls, preferred=None):
     if preferred in handles:
         return unknown or list(dict.fromkeys(business + sites + [preferred]))
     # An old global tab may never become ready. It must not starve another
-    # authenticated tab or the login popup; unrelated tabs are still excluded.
-    return unknown or list(dict.fromkeys(business + sites + (login or seller or region or handles[:1])))
+    # authenticated tab. Prefer the main region page over an old login popup.
+    return unknown or list(dict.fromkeys(business + sites + (region or login or seller or handles[:1])))
 
 
 def _prepare_submit(driver, selector, *, wait_for_controls=False, optional_consent=False):
@@ -106,7 +111,17 @@ def _prepare_submit(driver, selector, *, wait_for_controls=False, optional_conse
         raise ValueError('无法唯一确认 TEMU 登录控件，请在紫鸟中检查登录页面')
     checkbox = labels[0].find_element('css selector', 'input[type="checkbox"]')
     if not checkbox.is_selected():
-        labels[0].click()
+        # The label also contains privacy/terms links. Its center may open a
+        # new tab instead of checking consent. Click only the checkbox area.
+        controls = _visible(labels[0], 'css selector', CONSENT_CONTROL)
+        if len(controls) == 1:
+            controls[0].click()
+        elif not controls and checkbox.is_displayed() and checkbox.is_enabled():
+            checkbox.click()
+        else:
+            raise ValueError('无法唯一确认 TEMU 登录协议复选框')
+        if not checkbox.is_selected():
+            return False
     buttons = _visible(driver, 'xpath', selector)
     if len(buttons) != 1:
         return False
@@ -163,13 +178,15 @@ def ensure_temu_session(driver, *, timeout: float = 60,
     deadline = time.monotonic() + timeout
     if urlsplit(business_url).hostname != 'agentseller.temu.com':
         raise ValueError('无法确认 TEMU 业务页面地址')
-    region_clicked = set()
+    region_started = set()
     confirmed = set()
     site_entered = set()
     phone_logins = {}
     known_urls = {}
     while time.monotonic() < deadline:
-        preferred = next((h for h, a in phone_logins.items() if not a.resumed and h in driver.window_handles), None)
+        # Keep the same attempt through the return navigation too. Without
+        # CDP metadata an old popup must not take over while URLs are stale.
+        preferred = next((h for h in phone_logins if h in driver.window_handles), None)
         for handle in _inspection_handles(driver, known_urls, preferred):
             try:
                 try:
@@ -183,13 +200,17 @@ def ensure_temu_session(driver, *, timeout: float = 60,
                 if url.hostname == 'agentseller.temu.com':
                     if _visible(driver, 'css selector', '[class*="account-info_mallInfo__"]'):
                         return handle
-                    if url.path == '/auth/authentication' and handle not in region_clicked:
+                    if url.path == '/auth/authentication' and handle not in region_started:
                         entries = _visible(driver, 'xpath', REGION_ENTRY)
                         if len(entries) > 1:
                             raise ValueError('无法唯一确认 TEMU 中国地区商家入口')
                         if len(entries) == 1:
-                            region_clicked.add(handle)
-                            entries[0].click()
+                            # The region button opens a small SSO popup. Use
+                            # the official phone page in this main tab instead;
+                            # its site picker completes the global authorization.
+                            region_started.add(handle)
+                            phone_logins[handle] = _PhoneLogin(business_url)
+                            driver.get(PHONE_LOGIN_URL)
                             break
                 elif url.hostname == 'seller.kuajingmaihuo.com' and url.path.rstrip('/') == '/settle/site-main':
                     if driver.execute_script(LOGIN_READY).get('challenge'):
@@ -210,6 +231,10 @@ def ensure_temu_session(driver, *, timeout: float = 60,
                             else:
                                 entry.click()
                 elif url.hostname == 'seller.kuajingmaihuo.com' and url.path.rstrip('/') in {'/login', '/settle/seller-login'}:
+                    if preferred is not None and handle != preferred:
+                        # Discover the old popup's URL, but keep the active
+                        # login attempt on the main tab without submitting twice.
+                        continue
                     state = driver.execute_script(LOGIN_READY)
                     if state.get('challenge'):
                         raise ValueError('TEMU 登录需要人工验证，请在紫鸟中处理后重试')
