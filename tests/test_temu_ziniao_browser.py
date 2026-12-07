@@ -511,7 +511,7 @@ class NativeAccountBrowserTests(unittest.TestCase):
     @contextmanager
     def port_stays_open(self, client):
         with patch.object(client, '_port_open', return_value=True), patch(
-            'backend.core.ziniao_browser.time.monotonic', side_effect=[0, 16]
+            'backend.core.ziniao_browser.time.monotonic', side_effect=[0, 61]
         ):
             yield
 
@@ -658,10 +658,23 @@ class NativeAccountBrowserTests(unittest.TestCase):
         client,runtime,driver,store = self.opened()
         client.open_store(store)
         client._port_open.return_value=True
-        with patch('backend.core.ziniao_browser.time.monotonic',side_effect=[0,16]):
+        with patch('backend.core.ziniao_browser.time.monotonic',side_effect=[0,61]):
             with self.assertRaisesRegex(ZiniaoBrowserError,'暂停'):
                 client.close_store('123')
         self.assertTrue(client.cleanup_failed)
+
+    def test_async_close_after_fifteen_seconds_waits_for_owned_port_without_resending_stop(self):
+        client, runtime, driver, store = self.opened()
+        client.open_store(store)
+        client._port_open.side_effect = [True, True, True, False]
+        with (patch('backend.core.ziniao_browser.time.monotonic', side_effect=[0, 1, 16, 35]),
+              patch('backend.core.ziniao_browser.time.sleep')):
+            client.close_store('123')
+        runtime.close_store.assert_called_once_with(ROW['browserOauth'])
+        self.assertFalse(client.cleanup_failed)
+        self.assertFalse(client._opened)
+        driver.service.stop.assert_called_once()
+        driver.quit.assert_not_called()
 
     def test_stop_response_lost_but_owned_port_closes_allows_next_store(self):
         client,runtime,driver,store = self.opened()
@@ -728,7 +741,7 @@ class NativeAccountBrowserTests(unittest.TestCase):
         client.open_store(store)
         runtime.close_store.return_value = None
         client._port_open.return_value = True
-        with patch('backend.core.ziniao_browser.time.monotonic',side_effect=[0,16]):
+        with patch('backend.core.ziniao_browser.time.monotonic',side_effect=[0,61]):
             with self.assertRaisesRegex(ZiniaoBrowserError,'等待店铺窗口退出'):
                 client.close_store('123')
         self.assertTrue(client.cleanup_failed)

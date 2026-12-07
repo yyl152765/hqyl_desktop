@@ -37,6 +37,7 @@ class TemuFeeRefundGateway:
             raise ValueError('请使用本次所选紫鸟账号创建浏览器会话')
         self.profile, self.browser, self.timeout = profile, browser, timeout
         self.current_stores = {}
+        self._cleanup_error = ''
 
     @property
     def auth_failed(self):
@@ -44,11 +45,11 @@ class TemuFeeRefundGateway:
 
     @property
     def halted(self):
-        return self.auth_failed or getattr(self.browser, 'cleanup_failed', False)
+        return bool(self._cleanup_error) or self.auth_failed or getattr(self.browser, 'cleanup_failed', False)
 
     @property
     def halt_reason(self):
-        return '店铺未确认关闭或紫鸟认证失效，请检查后重试'
+        return self._cleanup_error or '店铺未确认关闭或紫鸟认证失效，请检查后重试'
 
     def preflight(self, stores):
         self.browser.ready()
@@ -97,6 +98,7 @@ class TemuFeeRefundGateway:
             raise ValueError('店铺权限、名称或平台发生变化，请重新匹配')
         identity = store['store_id']
         export_error = None
+        export_result = None
         try:
             self.browser.open_store(store, url='https://agentseller.temu.com/')
             state = self.wait(identity, lambda s: len(s.get('sellers', [])) == 1 and s['sellers'][0] not in {'', '-'})
@@ -120,8 +122,10 @@ class TemuFeeRefundGateway:
                         TemuOnSaleGateway.verify_seller(store, current)
                         return export_fee(self, identity, kind, first, last, directory, seller)
 
-                    return export_fee_parts(collect, kind, start, end, raw_dir, seller)
-                return export_fee(self, identity, kind, start, end, raw_dir, seller)
+                    export_result = export_fee_parts(collect, kind, start, end, raw_dir, seller)
+                    return export_result
+                export_result = export_fee(self, identity, kind, start, end, raw_dir, seller)
+                return export_result
             if state.get('refund_regions') != ['全球']:
                 raise ValueError('售后页面未确认处于全球区域')
             self.click(identity, '售后单导出')
@@ -132,7 +136,8 @@ class TemuFeeRefundGateway:
             country = field_state(self.browser, identity, '国家/地区', 'select')
             if country['value'] not in {'', '全部'} or country.get('text') not in {'', '全部'} or country.get('placeholder') != '全部':
                 raise ValueError('售后导出国家/地区未确认选择全部，请清除地区筛选后重试')
-            return self.export_refund(identity, raw_dir, start, end, seller)
+            export_result = self.export_refund(identity, raw_dir, start, end, seller)
+            return export_result
         except Exception as exc:
             export_error = exc
             raise
@@ -141,9 +146,15 @@ class TemuFeeRefundGateway:
                 try:
                     self.browser.close_store(identity)
                 except Exception as close_error:
+                    self._cleanup_error = str(close_error)
                     if export_error is not None:
                         raise ValueError(f'{export_error}；清理店铺时：{close_error}') from None
-                    raise
+                    if export_result is None:
+                        raise
+                    # A validated download is independent of browser cleanup.
+                    # Return its evidence so the batch can retain/merge it, but
+                    # keep the gateway halted until a new confirmed session.
+                    export_result['cleanup_error'] = self._cleanup_error
 
     @staticmethod
     def task_id(row):

@@ -568,7 +568,11 @@ class ZiniaoBrowser:
             # A nonzero response can arrive after the window has already
             # exited. Only this store's recorded port can confirm closure.
             phase = '等待店铺窗口退出' if status == '0' else '等待店铺窗口退出，关闭请求未确认'
-            deadline = time.monotonic() + 15
+            # V6 acknowledges stopBrowser before the browser finishes exiting.
+            # Real TEMU refund downloads can leave that owned port listening
+            # for over 15 seconds. Keep waiting for proof of closure; neither
+            # the acknowledgement nor elapsed time permits another store.
+            deadline = time.monotonic() + 60
             while self._port_open(port):
                 if time.monotonic() >= deadline:
                     raise ValueError()

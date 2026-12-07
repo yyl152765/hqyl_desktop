@@ -115,6 +115,7 @@ def public_result(path, record):
     message = ('三类导出及合并总表均已完成' if complete and consolidated.get('file') else
                '三类导出均已完成' if complete else
                '正在逐店导出，请查看各项进度' if record['status'] in {'pending', 'running'} else
+               record['error'] if record.get('error') else
                '部分导出失败，已生成部分完成总表，请查看各店铺错误' if consolidated.get('status') == 'partial' else
                record.get('error') or '导出未全部完成，请查看各店铺和各项错误')
     return {**record, 'stores': stores, 'manifest_path': str(path), 'output_dir': str(path.parent),
@@ -203,6 +204,11 @@ def _run_batch(path, gateway, progress, record):
                         staging.unlink(missing_ok=True)
                     item.update(status='success', raw_file=str(source.relative_to(path.parent)),
                                 file=str(destination.relative_to(path.parent)), row_count=count)
+                if result.get('cleanup_error'):
+                    item['cleanup_error'] = str(result['cleanup_error'])
+                    record['cleanup_error'] = item['cleanup_error']
+                    record['error'] = f"已保存完成的导出结果；{item['cleanup_error']}"
+                    progress(f"{store['store_name']} {title}结果已保存；{item['cleanup_error']}")
             except Exception as exc:
                 item.update(status='failed', error=str(exc))
                 progress(f"{store['store_name']} {title}失败：{exc}")
@@ -210,7 +216,8 @@ def _run_batch(path, gateway, progress, record):
         failures = [f"{KINDS[k]}：{v.get('error', '')}" for k, v in store['exports'].items() if v['status'] == 'failed']
         store.update(status='failed' if failures else 'success', error='；'.join(failures))
         write_json(path, record)
-    record['status'] = 'complete' if all(s['status'] == 'success' for s in record['stores']) else 'failed'
+    record['status'] = ('complete' if all(s['status'] == 'success' for s in record['stores'])
+                        and not record.get('cleanup_error') else 'failed')
     if any(item['status'] in {'success', 'no_data'} for store in record['stores'] for item in store['exports'].values()):
         from backend.services.temu_fee_refund_consolidated import create_consolidated_workbook
         try:

@@ -71,6 +71,22 @@ class GatewayTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '页面原因；清理店铺时：关闭原因'):
                 self.gateway.export(self.store, 'shipping', '2026-09-01', '2026-09-30', Path('.'))
 
+    def test_validated_download_survives_close_failure_but_gateway_stays_halted(self):
+        result = {'path': 'validated.xlsx', 'row_count': 9, 'evidence': {'task_id': 'EX-new'}}
+        with (patch.object(self.gateway, 'wait', return_value={'sellers': ['店铺']}),
+              patch.object(self.gateway, 'navigate'),
+              patch('backend.services.temu_fee_refund_gateway.TemuOnSaleGateway.verify_seller', return_value='店铺'),
+              patch('backend.services.temu_fee_refund_gateway.dismiss_overlays'),
+              patch('backend.services.temu_fee_refund_gateway.export_fee', return_value=result),
+              patch.object(self.browser, 'close_store', side_effect=ValueError('关闭未确认')) as close):
+            returned = self.gateway.export(self.store, 'shipping', '2026-09-01', '2026-09-30', Path('.'))
+        self.assertEqual(returned['row_count'], 9)
+        self.assertEqual(returned['evidence'], {'task_id': 'EX-new'})
+        self.assertEqual(returned['cleanup_error'], '关闭未确认')
+        self.assertTrue(self.gateway.halted)
+        self.assertEqual(self.gateway.halt_reason, '关闭未确认')
+        close.assert_called_once_with('1')
+
     def test_task_date_and_identifier_matching(self):
         row = {'text':'EX-2197-0000003320F8 2026年9月1日 0:00 CST ~ 2026年9月30日 23:59 CST 已完成 下载'}
         self.assertEqual(self.gateway.task_id(row), 'EX-2197-0000003320F8')

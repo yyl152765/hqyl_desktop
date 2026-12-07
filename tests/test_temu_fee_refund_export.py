@@ -7,6 +7,41 @@ from backend.services import temu_fee_refund_export as service
 from backend.services.temu_fee_refund_consolidated import HEADERS
 
 class FeeRefundBatchTests(TestCase):
+    def test_download_completed_before_close_failure_is_merged_without_opening_later_items(self):
+        for failed_kind in ('shipping', 'refund'):
+            with self.subTest(failed_kind=failed_kind), TemporaryDirectory() as tmp:
+                path = service.create_batch(Path(tmp), 'profile',
+                    [{'store_id': '1', 'store_name': '甲-店A', 'platform_name': 'TEMU'}],
+                    ['甲'], '2026-09-01', '2026-09-30')
+                class Gateway:
+                    profile = 'profile'
+                    halted = False
+                    halt_reason = '关闭未确认'
+                    calls = []
+                    def preflight(self, stores): pass
+                    def export(self, store, kind, start, end, directory):
+                        self.calls.append(kind)
+                        headers = HEADERS[kind][3 if kind == 'refund' else 2:]
+                        book = Workbook(); book.active.append(headers)
+                        book.active.append(['001'] * len(headers))
+                        source = directory / 'raw.xlsx'; book.save(source); book.close()
+                        result = {'path': str(source), 'row_count': 1, 'evidence': {'task_id': kind}}
+                        if kind == failed_kind:
+                            self.halted = True
+                            result['cleanup_error'] = self.halt_reason
+                        return result
+                gateway = Gateway()
+                result = service.run_batch(path, gateway, lambda _: None)
+                self.assertFalse(result['is_complete'])
+                saved = result['stores'][0]['exports'][failed_kind]
+                self.assertEqual(saved['status'], 'success')
+                self.assertEqual(saved['cleanup_error'], '关闭未确认')
+                self.assertTrue(Path(saved['file']).is_file())
+                self.assertEqual(result['consolidated']['row_counts'][failed_kind], 1)
+                self.assertIn('已保存', result['completion_message'])
+                self.assertIn('关闭未确认', result['completion_message'])
+                self.assertEqual(gateway.calls, ['shipping'] if failed_kind == 'shipping' else list(service.KINDS))
+
     def test_validation_rejects_invalid_dates_or_duplicate_names(self):
         base = {'store_names':'店A\n店B','start_date':'2026-09-01','end_date':'2026-09-30'}
         self.assertEqual(service.validate_request(base)[0], ['店A','店B'])
