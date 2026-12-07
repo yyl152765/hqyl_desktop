@@ -505,6 +505,31 @@ def merge_store_workbooks(
             raise FinancialWorkbookError(f"{entry.get('store_name')} 的逐店工作簿行数与清单不一致")
         infos.append((entry, info))
 
+    merged = _merge_workbook_infos(infos, destination, require_shop_header=True)
+    return {"status": "partial" if incomplete else "success",
+            "file": str(destination.relative_to(root)), "store_count": len(infos), **merged}
+
+
+def merge_range_workbooks(sources: Sequence[str | Path], destination: str | Path) -> dict:
+    """Append date segments by original sheet/header, leaving originals intact."""
+    destination = Path(destination).resolve()
+    if destination.exists():
+        raise FinancialWorkbookError("分段合并文件已存在，不能覆盖原件或既有结果")
+    if not sources:
+        raise FinancialWorkbookError("没有可合并的财务明细分段文件")
+    infos = []
+    seen = set()
+    for source in sources:
+        source = Path(source).resolve()
+        if source in seen or not source.is_relative_to(destination.parent):
+            raise FinancialWorkbookError("分段原件重复或超出本次导出目录")
+        seen.add(source)
+        infos.append(({}, inspect_workbook(source)))
+    return _merge_workbook_infos(infos, destination, require_shop_header=False)
+
+
+def _merge_workbook_infos(infos, destination: Path, *, require_shop_header: bool) -> dict:
+    """Shared streaming merger for temporal segments and enriched store files."""
     labels_by_sheet: dict[str, list[str]] = {}
     positions_by_sheet: dict[str, dict[str, int]] = {}
     paths_by_sheet: dict[str, list[tuple[str, ...]]] = {}
@@ -518,7 +543,7 @@ def merge_store_workbooks(
                 sheet_order.append(sheet.title)
             if not sheet.headers:
                 continue
-            if not _is_shop_header(sheet.headers[0]):
+            if require_shop_header and not _is_shop_header(sheet.headers[0]):
                 raise FinancialWorkbookError(f"工作表「{sheet.title}」第一列不是「{SHOP_HEADER}」")
             labels = labels_by_sheet[sheet.title]
             positions = positions_by_sheet[sheet.title]
@@ -558,16 +583,15 @@ def merge_store_workbooks(
                 sheet = info.sheet_map().get(title)
                 if not sheet or not sheet.headers:
                     continue
-                source = _confined(root, entry["file"])
-                with _stream_sheet(source, title, sheet.headers) as (source_headers, rows):
+                with _stream_sheet(info.path, title, sheet.headers) as (source_headers, rows):
                     positions = {_key(name): index for index, name in enumerate(source_headers)}
-                    if not _is_shop_header(source_headers[0]):
+                    if require_shop_header and not _is_shop_header(source_headers[0]):
                         raise FinancialWorkbookError(f"工作表「{title}」第一列不是「{SHOP_HEADER}」")
                     store_name = str(entry.get("store_name") or "").strip()
                     count = 0
                     for cells in rows:
                         shop_cell = cells[0] if cells else None
-                        if str(shop_cell.value if shop_cell else "").strip() != store_name:
+                        if require_shop_header and str(shop_cell.value if shop_cell else "").strip() != store_name:
                             raise FinancialWorkbookError("逐店工作簿店铺名与本次清单不一致")
                         output = []
                         for label in labels:
@@ -586,7 +610,7 @@ def merge_store_workbooks(
                 out_sheet.auto_filter.ref = f"A1:{get_column_letter(len(labels))}{total + 1}"
         book.save(temporary)
 
-        check = inspect_workbook(temporary, require_shop_header=True)
+        check = inspect_workbook(temporary, require_shop_header=require_shop_header)
         if check.sheet_order != tuple(sheet_order):
             raise FinancialWorkbookError("合并总表工作表顺序或名称校验失败")
         for sheet in check.sheets:
@@ -594,17 +618,17 @@ def merge_store_workbooks(
                 raise FinancialWorkbookError(f"合并总表工作表「{sheet.title}」表头校验失败")
             if sheet.row_count != counts[sheet.title]:
                 raise FinancialWorkbookError(f"合并总表工作表「{sheet.title}」行数校验失败")
+        for _, info in infos:
+            if file_sha256(info.path) != info.sha256:
+                raise FinancialWorkbookError("财务明细原件在合并期间发生变化")
         os.replace(temporary, destination)
     finally:
         _close_writer(book)
         temporary.unlink(missing_ok=True)
 
     return {
-        "status": "partial" if incomplete else "success",
-        "file": str(destination.relative_to(root)),
         "row_counts": counts,
         "row_count": sum(counts.values()),
         "sheet_count": len(sheet_order),
         "sheet_names": sheet_order,
-        "store_count": len(infos),
     }

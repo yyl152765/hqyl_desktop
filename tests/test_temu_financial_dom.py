@@ -1,5 +1,6 @@
 """Browser fixtures reproduce the supplied screenshots; no real store is used."""
 import json
+from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import SkipTest, TestCase
@@ -8,6 +9,24 @@ from unittest.mock import patch
 from backend.services import temu_financial_gateway as gateway
 from backend.services.temu_fee_refund_controls import _script
 from tests.test_temu_financial_workbook import make_workbook
+from backend.services.temu_financial_controls import set_custom_range
+from backend.services.temu_financial_submission import begin_submission, duplicate_seen, end_submission
+
+
+CALENDAR_HTML = r'''<!doctype html><meta charset="utf-8"><style>[hidden]{display:none!important} .panes{display:flex;gap:20px} td{padding:4px} .disabled{color:#aaa}</style>
+<div><label>日期选择</label><input data-testid="beast-core-rangePicker-htmlInput" value="2026-11-07 ~ 2026-12-07" readonly></div>
+<div data-testid="beast-core-rangePicker-dropdown-contentRoot" hidden></div>
+<script>
+const input=document.querySelector('input'),root=document.querySelector('[data-testid="beast-core-rangePicker-dropdown-contentRoot"]');
+window.clicks=[];let start='',end='';
+function render(){root.innerHTML='<div class="panes">'+[11,12].map(month=>{
+ let head='<div><div data-testid="beast-core-monthRangePicker-year-header"><input readonly value="2026年"><span class="RPR_dateText">'+month+'月</span></div><div class="RPR_tableWrapper"><table><tbody>';
+ let cells=Array.from({length:month===11?30:31},(_,i)=>{let day=i+1,value='2026-'+month+'-'+String(day).padStart(2,'0');let blocked=!!start&&(Math.abs(new Date(value)-new Date(start))>30*86400000||value===window.blockEnd);return (i%7===0?'<tr>':'')+'<td class="'+(blocked?'disabled':'')+'"><div title="'+day+'" onclick="pick(\''+value+'\',this)">'+day+'</div></td>'+(i%7===6?'</tr>':'')}).join('');
+ return head+cells+'</tbody></table></div></div>'}).join('')+'</div><footer><button '+(!end?'disabled':'')+' onclick="confirmRange()">确认</button></footer>'}
+window.pick=(value,e)=>{window.clicks.push(value);if(e.closest('td').classList.contains('disabled'))return;if(!start||end){start=value;end=''}else end=value;render()};
+window.confirmRange=()=>{input.value=start+' ~ '+end;root.hidden=true;start='';end=''};
+input.onclick=()=>{root.hidden=false;render()};
+</script>'''
 
 
 HTML = '''<!doctype html><meta charset="utf-8"><style>[hidden]{display:none!important} label{display:inline-block;margin:8px}</style>
@@ -105,6 +124,35 @@ class FinancialDOMTests(TestCase):
             download.assert_called_once()
         self.assertEqual(self.page.evaluate('window.queries'), 1)
         self.assertTrue(self.transport.closed)
+
+    def test_financial_calendar_confirms_full_days_at_31_day_boundary(self):
+        self.page.set_content(CALENDAR_HTML)
+        value = set_custom_range(self.transport, '1', '日期选择', date(2026,11,1), date(2026,12,1), timeout=.5)
+        self.assertIn('2026-11-01 ~ 2026-12-01', value)
+        self.assertEqual(self.page.evaluate('window.clicks'), ['2026-11-01', '2026-12-01'])
+
+    def test_calendar_refreshes_disabled_end_date_after_first_click(self):
+        self.page.set_content(CALENDAR_HTML)
+        self.page.evaluate("window.blockEnd='2026-11-30'")
+        with self.assertRaisesRegex(ValueError, '日期 2026-11-30 不可用'):
+            set_custom_range(self.transport, '1', '日期选择', date(2026,11,1), date(2026,11,30), timeout=.5)
+        self.assertEqual(self.page.evaluate('window.clicks'), ['2026-11-01'])
+
+    def test_calendar_rejects_oversized_range_before_clicking(self):
+        self.page.set_content(CALENDAR_HTML)
+        with self.assertRaisesRegex(ValueError, '31 天'):
+            set_custom_range(self.transport, '1', '日期选择', date(2026,11,1), date(2026,12,7), timeout=.5)
+        self.assertEqual(self.page.evaluate('window.clicks'), [])
+
+    def test_duplicate_notice_is_scoped_to_this_submission_and_removed_afterwards(self):
+        notice = '当前筛选条件的导出任务已创建, 请勿重复创建'
+        self.page.evaluate('(t)=>document.body.insertAdjacentHTML("beforeend","<div>"+t+"</div>")', notice)
+        key = begin_submission(self.transport, '1')
+        self.assertFalse(duplicate_seen(self.transport, '1', key))
+        self.page.evaluate('(t)=>{let e=document.createElement("div");e.textContent=t;document.body.append(e)}', notice)
+        self.assertTrue(duplicate_seen(self.transport, '1', key))
+        end_submission(self.transport, '1', key)
+        self.assertFalse(duplicate_seen(self.transport, '1', key))
 
     def test_closed_or_offscreen_history_is_not_treated_as_visible(self):
         self.page.evaluate("document.getElementById('history').hidden=false")

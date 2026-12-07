@@ -28,6 +28,22 @@ def task_row(stamp='2026-11-04 10:00:01', **changes):
 
 
 class FinancialTaskMatchingTests(TestCase):
+    def test_duplicate_notice_allows_only_one_exact_unexpired_baseline_task(self):
+        old = task_row('2026-11-04 08:00:00')
+        row = gateway.select_duplicate_task([old], {old['generated']}, NOW, START, END)
+        self.assertTrue(row['reused_task'])
+        self.assertEqual(row['global_download']['selector'], '#global')
+        for rows, baseline in (([old], set()), ([task_row('2026-11-03 08:00:00')], {'2026-11-03 08:00:00'}),
+                               ([old, old], {old['generated']})):
+            with self.subTest(rows=rows, baseline=baseline), self.assertRaisesRegex(ValueError, '无法唯一确认'):
+                gateway.select_duplicate_task(rows, baseline, NOW, START, END)
+        wrong = {**old, 'text': old['text'].replace('23:59:59', '23:00:00')}
+        with self.assertRaises(ValueError):
+            gateway.select_duplicate_task([wrong], {old['generated']}, NOW, START, END)
+        nonglobal = {**old, 'downloads': [old['downloads'][2]]}
+        with self.assertRaisesRegex(ValueError, '非全球'):
+            gateway.select_duplicate_task([nonglobal], {old['generated']}, NOW, START, END)
+
     def test_only_new_card_and_exact_global_download_are_selected(self):
         old = task_row('2026-11-03 10:00:00')
         row = gateway.select_new_task([old, task_row()], {old['generated']}, SUBMITTED, NOW, START, END)
@@ -80,6 +96,18 @@ class FinancialGatewayTests(TestCase):
         self.gateway = gateway.TemuFinancialGateway('p', browser=self.browser, timeout=0)
         self.store = {'store_id': '1', 'store_name': '示例-Seller', 'platform_name': 'TEMU'}
         self.gateway.current_stores = {'1': self.store}
+
+    def test_existing_task_is_not_reused_without_this_submit_duplicate_notice(self):
+        old = task_row('2026-11-04 08:00:00')
+        state = {'open': True, 'rows': [old], 'now': NOW.strftime('%Y-%m-%d %H:%M:%S')}
+        with (patch.object(self.gateway, '_open_history'), patch.object(self.gateway, '_history_state', return_value=state),
+              patch.object(gateway, 'duplicate_seen', return_value=False)):
+            with self.assertRaisesRegex(ValueError, '未能确认本次'):
+                self.gateway._wait_for_new_task('1', {old['generated']}, SUBMITTED, START, END, submission='watch')
+        with (patch.object(self.gateway, '_open_history'), patch.object(self.gateway, '_history_state', return_value=state),
+              patch.object(gateway, 'duplicate_seen', return_value=True)):
+            result = self.gateway._wait_for_new_task('1', {old['generated']}, SUBMITTED, START, END, submission='watch')
+            self.assertTrue(result['reused_task'])
 
     def test_combined_radio_is_selected_without_requiring_list_only_radio(self):
         selected = False

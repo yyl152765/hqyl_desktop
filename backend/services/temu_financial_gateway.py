@@ -15,6 +15,8 @@ from backend.services.temu_fee_refund_controls import (
     dismiss_overlays,
 )
 from backend.services.temu_financial_download import download_xlsx
+from backend.services.temu_financial_ranges import export_financial_parts
+from backend.services.temu_financial_submission import begin_submission, duplicate_seen, end_submission
 from backend.services.temu_financial_controls import (
     CLOCK_STATE,
     ensure_other_filters_default,
@@ -258,6 +260,29 @@ def _generated_or_empty(row) -> str:
         return _generated(row)
     except ValueError:
         return ""
+
+
+def select_duplicate_task(rows, baseline, now: datetime, start: date, end: date):
+    """After an explicit duplicate notice, require one unexpired exact baseline task."""
+    candidates = []
+    for row in rows:
+        stamp = _generated_or_empty(row)
+        if stamp not in baseline:
+            continue
+        generated = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S")
+        if not now - timedelta(hours=24) < generated <= now + timedelta(seconds=2):
+            continue
+        try:
+            parse_query_condition(row.get("text", ""), start, end)
+        except ValueError:
+            continue
+        candidates.append(row)
+    if len(candidates) != 1:
+        raise ValueError("平台提示任务已存在，但无法唯一确认有效且条件完全相同的全球财务任务")
+    row = candidates[0]
+    generated = datetime.strptime(_generated(row), "%Y-%m-%d %H:%M:%S")
+    result = select_new_task([row], set(), generated, now, start, end)
+    return {**result, "reused_task": True} if result else None
 
 
 class TemuFinancialGateway:
@@ -541,18 +566,24 @@ class TemuFinancialGateway:
         confirms = [item for item in state.get("confirm", []) if not item.get("disabled")]
         if len(confirms) != 1:
             raise ValueError("无法唯一定位可用的导出确认按钮")
-        click_control(self.browser, identity, confirms[0]["selector"])
-        _wait(
-            lambda: True if not self._modal_state(identity).get("open") else None,
-            30, "确认导出后弹窗未关闭",
-        )
+        key = begin_submission(self.browser, identity)
+        try:
+            click_control(self.browser, identity, confirms[0]["selector"])
+            _wait(
+                lambda: True if not self._modal_state(identity).get("open") else None,
+                30, "确认导出后弹窗未关闭",
+            )
+            return key
+        except Exception:
+            end_submission(self.browser, identity, key)
+            raise
 
     def _refresh_history_if_possible(self, identity, state):
         refresh = [item for item in state.get("refresh", []) if not item.get("disabled")]
         if len(refresh) == 1:
             click_control(self.browser, identity, refresh[0]["selector"])
 
-    def _wait_for_new_task(self, identity, baseline, submitted, start, end):
+    def _wait_for_new_task(self, identity, baseline, submitted, start, end, *, submission=None):
         self._open_history(identity)
         next_refresh = time.monotonic() + 3
 
@@ -573,12 +604,53 @@ class TemuFinancialGateway:
             row = select_new_task(loaded.get("rows", []), baseline, submitted, now, start, end)
             if row:
                 return row
+            if duplicate_seen(self.browser, identity, submission):
+                row = select_duplicate_task(loaded.get("rows", []), baseline, now, start, end)
+                if row:
+                    return row
             if time.monotonic() >= next_refresh:
                 self._refresh_history_if_possible(identity, loaded)
                 next_refresh = time.monotonic() + 3
             return None
 
         return _wait(completed, self.timeout, "未能确认本次财务明细导出任务完成")
+
+    def _export_period(self, store, start, end, raw_dir):
+        identity = store["store_id"]
+        seller, _ = self._open_reconciliation(identity, store)
+        self._reset_filters(identity)
+        set_custom_range(self.browser, identity, DATE_LABEL, start, end)
+        self._ensure_filters(identity, start, end)
+        baseline = self._baseline(identity)
+        try:
+            self._close_history(identity)
+        except ValueError:
+            seller, _ = self._open_reconciliation(identity, store)
+            self._reset_filters(identity)
+            set_custom_range(self.browser, identity, DATE_LABEL, start, end)
+        self._ensure_filters(identity, start, end)
+        query_and_wait(self.browser, identity)
+        self._wait_for_seller(identity, store, seconds=30)
+        self._select_export_options(identity)
+        submitted_text = _evaluate(self.browser, identity, CLOCK_STATE)
+        submitted = datetime.strptime(submitted_text, "%Y-%m-%d %H:%M:%S")
+        submission = self._confirm_export(identity)
+        try:
+            row = self._wait_for_new_task(identity, baseline, submitted, start, end, submission=submission)
+        finally:
+            end_submission(self.browser, identity, submission)
+        path = download_xlsx(
+            self.browser, identity, row["global_download"]["selector"], raw_dir,
+            filename="财务明细_全球.xlsx", timeout=self.timeout, expected_seller=seller,
+        )
+        return {"path": str(path), "evidence": {
+            "seller": seller, "submitted_at": submitted_text,
+            "task_generated_at": row["generated"],
+            "start_date": start.isoformat(), "end_date": end.isoformat(),
+            "query": row["condition"],
+            "download_label": normalize_download_label(row["global_download"]["label"]),
+            "reused_task": row.get("reused_task", False),
+        }}
 
     def export(self, store, start_date, end_date, raw_dir):
         try:
@@ -599,46 +671,13 @@ class TemuFinancialGateway:
             # ever reached. The reconciliation gateway checks login and seller
             # identity itself; global authorization belongs to the download.
             self.browser.open_store(store, url=RECONCILIATION_URL)
-            seller, _ = self._open_reconciliation(identity, store)
-            self._reset_filters(identity)
-            set_custom_range(self.browser, identity, DATE_LABEL, start, end)
-            self._ensure_filters(identity, start, end)
-            baseline = self._baseline(identity)
-            try:
-                self._close_history(identity)
-            except ValueError:
-                # A full-page history can hide the export toolbar. Reloading the
-                # reconciliation page is safe because the history baseline has
-                # already been captured for new-task matching.
+            if (end - start).days > 30:
                 seller, _ = self._open_reconciliation(identity, store)
-                self._reset_filters(identity)
-                set_custom_range(self.browser, identity, DATE_LABEL, start, end)
-            self._ensure_filters(identity, start, end)
-            query_and_wait(self.browser, identity)
-            self._wait_for_seller(identity, store, seconds=30)
-            self._select_export_options(identity)
-            submitted_text = _evaluate(self.browser, identity, CLOCK_STATE)
-            submitted = datetime.strptime(submitted_text, "%Y-%m-%d %H:%M:%S")
-            self._confirm_export(identity)
-            row = self._wait_for_new_task(identity, baseline, submitted, start, end)
-            path = download_xlsx(
-                self.browser, identity, row["global_download"]["selector"], raw_dir,
-                filename="财务明细_全球.xlsx", timeout=self.timeout, expected_seller=seller,
-            )
-            return {
-                "path": str(path),
-                "evidence": {
-                    "seller": seller,
-                    "submitted_at": submitted_text,
-                    "task_generated_at": row["generated"],
-                    "start_date": start.isoformat(),
-                    "end_date": end.isoformat(),
-                    "query": row["condition"],
-                    "download_label": normalize_download_label(
-                        row["global_download"]["label"]
-                    ),
-                },
-            }
+                return export_financial_parts(
+                    lambda first, last, directory: self._export_period(store, first, last, directory),
+                    start, end, raw_dir, seller,
+                )
+            return self._export_period(store, start, end, raw_dir)
         except Exception as exc:
             export_error = exc
             raise

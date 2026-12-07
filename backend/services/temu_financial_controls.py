@@ -152,6 +152,8 @@ def set_custom_range(browser, store_id, label, start: date, end: date, *, timeou
     """Open custom mode and select an inclusive full-day range, then read it back."""
     if not isinstance(start, date) or not isinstance(end, date) or start > end:
         raise ValueError("日期范围无效")
+    if (end - start).days > 30:
+        raise ValueError("财务明细单次最多选择 31 天，请按月分段导出")
     dismiss_overlays(browser, store_id)
     modes = _evaluate(browser, store_id, _script(CUSTOM_MODE_STATE))
     if len(modes) > 1:
@@ -184,6 +186,10 @@ def set_custom_range(browser, store_id, label, start: date, end: date, *, timeou
         state = _wait(lambda: (s if (s := _evaluate(browser, store_id, CALENDAR_SCRIPT)).get("panes") else None),
                       timeout, "日期选择器未打开")
     for target in (start, end):
+        # Choosing the first day changes the enabled end dates. Never use the
+        # pre-click calendar snapshot to click a now-disabled endpoint.
+        state = _wait(lambda: (s if (s := _evaluate(browser, store_id, CALENDAR_SCRIPT)).get("panes") else None),
+                      timeout, "日期选择器未就绪")
         month = (target.year, target.month)
         for step in range(max_month_steps + 1):
             displayed = tuple((pane["year"], pane["month"]) for pane in state["panes"])
@@ -213,8 +219,10 @@ def set_custom_range(browser, store_id, label, start: date, end: date, *, timeou
     confirmation = _evaluate(browser, store_id, _script(CONFIRM_STATE))
     if confirmation.get("open"):
         buttons = confirmation.get("buttons", [])
-        if len(buttons) != 1 or buttons[0].get("disabled"):
-            raise ValueError("日期已选择，但无法唯一定位可用的确认按钮")
+        if len(buttons) != 1:
+            raise ValueError("日期确认按钮不唯一")
+        if buttons[0].get("disabled"):
+            raise ValueError("日期范围未被页面接受，确认按钮不可用，请检查日期限制")
         click_control(browser, store_id, buttons[0]["selector"])
 
     def readback():
