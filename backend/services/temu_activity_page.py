@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from backend.core.ziniao_browser import ZiniaoClickInterceptedError
+from backend.services.temu_overlays import dismiss_temu_overlays
 from backend.services.temu_activity_workbook import (
     CLEARANCE_KEYWORDS,
     SITE_DISPLAY,
@@ -250,13 +251,20 @@ class TemuActivityGateway:
     def click(self, store_id: str, labels: Iterable[str], purpose: str) -> dict:
         labels = tuple(labels)
         for attempt in range(2):
+            if attempt == 0:
+                dismiss_temu_overlays(self.browser, store_id, preserve_texts=("选择商品",))
             state = self.state(store_id)
             target = self._unique(state, labels, purpose)
             try:
                 self.browser.click(store_id, target["selector"])
                 return target
             except ZiniaoClickInterceptedError:
-                if attempt:
+                if attempt or not dismiss_temu_overlays(
+                    self.browser,
+                    store_id,
+                    protect_selector=target["selector"],
+                    preserve_texts=("选择商品",),
+                ):
                     raise
         raise ActivityPageError(f"{purpose}点击未生效，请检查页面遮挡")
 

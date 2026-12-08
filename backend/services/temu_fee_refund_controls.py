@@ -7,6 +7,7 @@ import time
 from datetime import date
 
 from backend.services.temu_balance_calendar import CALENDAR_STATE
+from backend.services.temu_overlays import OVERLAY_SCRIPT, dismiss_temu_overlays
 from backend.core.ziniao_browser import ZiniaoClickInterceptedError
 
 
@@ -32,39 +33,6 @@ def _script(body: str, *args) -> str:
 
 
 CALENDAR_SCRIPT = _script(CALENDAR_STATE)
-OVERLAY_STATE = r'''
-// Drawers can stay mounted off-screen (or transparent) after closing. Their
-// non-zero layout rectangle alone does not mean they are blocking this page.
-const shown=e=>{
-  if(!visible(e))return false;
-  const r=e.getBoundingClientRect();
-  if(r.right<=0||r.bottom<=0||r.left>=innerWidth||r.top>=innerHeight)return false;
-  for(let node=e;node;node=node.parentElement){
-    if(node.getAttribute('aria-hidden')==='true'||node.hasAttribute('inert')||getComputedStyle(node).opacity==='0')return false;
-  }
-  return true;
-};
-const headers=[...document.querySelectorAll('[class*="new-bell_header__"]')].filter(shown)
-  .filter(e=>[...e.querySelectorAll('div')].some(label=>visible(label)&&clean(label.textContent)==='全部消息'));
-if(!headers.length)return {present:false};
-if(headers.length!==1)return {present:true,error:'TEMU 消息面板无法唯一确认'};
-const labels=[...document.querySelectorAll('a,button,span,div')].filter(e=>visible(e)&&clean(e.innerText||e.textContent)==='消息'
-  && !headers[0].contains(e) && ![...e.children].some(c=>visible(c)&&clean(c.innerText||c.textContent)==='消息'));
-const toggles=[...new Set(labels.map(e=>e.closest('button,a,[role="button"]')||e))].filter(e=>!disabled(e));
-// Selenium checks the in-view centre. The message panel can cover its own
-// toolbar toggle; in that case use the close control inside the panel.
-const reachable=e=>{const r=e.getBoundingClientRect(),l=Math.max(0,r.left),t=Math.max(0,r.top),
-  right=Math.min(innerWidth,r.right),bottom=Math.min(innerHeight,r.bottom);
-  if(right<=l||bottom<=t)return false;
-  const hit=document.elementFromPoint((l+right)/2,(t+bottom)/2);
-  return Boolean(hit&&(hit===e||e.contains(hit)));};
-if(toggles.length===1&&reachable(toggles[0]))return {present:true,close:toggles[0],method:'toggle'};
-const closes=[...headers[0].querySelectorAll(':scope > svg[data-testid="beast-core-icon-close"]')].filter(visible);
-if(closes.length!==1)return {present:true,error:'TEMU 消息面板关闭按钮无法唯一确认'};
-if(!reachable(closes[0]))return {present:true,blocked:true};
-return {present:true,close:closes[0],method:'close'};
-'''
-OVERLAY_SCRIPT = _script(OVERLAY_STATE)
 
 FIELD_STATE = r'''
 const [label,kind]=arguments;
@@ -129,35 +97,28 @@ def field_state(browser, store_id, label, kind='range'):
     return fields[0]
 
 
-def dismiss_overlays(browser, store_id, *, timeout=5):
-    """Dismiss 全部消息 once through its HTML toggle, or its own close icon.
-
-    The CLI cannot reliably click SVG elements. The observed 消息 entry toggles
-    this same panel, and is used only while the panel is confirmed open.
-    """
-    state = _evaluate(browser, store_id, OVERLAY_SCRIPT)
-    if not state.get('present'):
-        return False
-    if state.get('blocked'):
-        state = _wait(lambda: (s if not (s := _evaluate(browser, store_id, OVERLAY_SCRIPT)).get('blocked') else None),
-                      timeout, 'TEMU 消息面板关闭按钮被遮挡')
-        if not state.get('present'):
-            return True
-    browser.click(store_id, state['close'])
-    _wait(lambda: not _evaluate(browser, store_id, OVERLAY_SCRIPT).get('present'), timeout, 'TEMU 消息面板未关闭')
-    return True
+def dismiss_overlays(browser, store_id, *, timeout=5, protect_selector=None, preserve_texts=()):
+    """Dismiss known TEMU overlays (modals, tours, and 全部消息 drawer)."""
+    return dismiss_temu_overlays(
+        browser,
+        store_id,
+        timeout=timeout,
+        protect_selector=protect_selector,
+        preserve_texts=preserve_texts,
+    )
 
 
 def click_control(browser, store_id, selector):
     """Retry only a click explicitly rejected by Selenium, never a submission
     with an unknown result. Re-resolve dynamic controls after closing a panel.
     """
-    dismiss_overlays(browser, store_id)
+    protect = selector if isinstance(selector, str) else None
+    dismiss_overlays(browser, store_id, protect_selector=protect)
     resolve = selector if callable(selector) else lambda: selector
     try:
         return browser.click(store_id, resolve())
     except ZiniaoClickInterceptedError:
-        if not dismiss_overlays(browser, store_id):
+        if not dismiss_overlays(browser, store_id, protect_selector=protect):
             raise
         return browser.click(store_id, resolve())
 

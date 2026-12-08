@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from backend.core.ziniao_browser import ZiniaoBrowserError, ZiniaoClickInterceptedError
 from backend.services.temu_on_sale_workbook import inspect_source, iter_source_rows
+from backend.services.temu_overlays import GENERIC_MODAL_HELPERS_JS, MODAL_UTILS_JS
 
 
 # Locate by the labels in the supplied export screenshot. Every click is resolved
@@ -65,8 +66,7 @@ PAGE_STATE = r"""(() => {
 })()"""
 
 
-EXPORT_DIALOG = r"""(() => {
-  const visible = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
+EXPORT_DIALOG = r"""(() => {""" + MODAL_UTILS_JS + GENERIC_MODAL_HELPERS_JS + r"""
   const path = e => { const parts=[]; while(e && e.nodeType===1) {
     const peers=e.parentElement?[...e.parentElement.children].filter(x=>x.tagName===e.tagName):[e];
     parts.unshift(e.tagName.toLowerCase()+':nth-of-type('+(peers.indexOf(e)+1)+')'); e=e.parentElement;
@@ -89,7 +89,9 @@ EXPORT_DIALOG = r"""(() => {
   const messageCloses=messageHeaders.flatMap(e=>[...e.querySelectorAll(':scope > svg[data-testid="beast-core-icon-close"]')].filter(visible));
   const notice_error=messageHeaders.length>1 || (messageHeaders.length===1 && messageCloses.length!==1)
     ? 'TEMU 消息面板关闭按钮无法唯一确认' : '';
+  const generic_modals=findDismissibleModals(null,['您有以下待办任务需要尽快处理']).map(m=>path(m.close));
   return JSON.stringify({notices:[...new Set(closeButtons)].map(path),
+    generic_modals,
     messages:messageCloses.map(path),notice_error,
     dialogs:found.map(e=>({text:e.innerText, skcCount:Number(e.innerText.match(/共查询到([\d,]+)个SKC/)?.[1].replace(/,/g,'')||0),
       fields:[...e.querySelectorAll('label')].map(l=>({text:l.innerText.trim(),checked:Boolean(l.querySelector('input')?.checked),selector:path(l)})),
@@ -204,24 +206,25 @@ class TemuOnSaleGateway:
 
     def dismiss_notices(self, store_id: str):
         dismissed = False
-        for _ in range(3):
+        for _ in range(8):
             state = self.browser.evaluate(store_id, EXPORT_DIALOG)
             if state.get('notice_error'):
                 raise ValueError(state['notice_error'])
             notices = state.get('notices', [])
+            generic_modals = state.get('generic_modals', [])
             messages = state.get('messages', [])
-            if not notices and not messages:
+            if not notices and not generic_modals and not messages:
                 return dismissed
             if len(notices) > 1 or len(messages) > 1:
                 raise ValueError('存在多个待办提示弹窗，请检查页面后重试')
             try:
-                self.browser.click(store_id, (messages or notices)[0])
+                self.browser.click(store_id, (generic_modals or messages or notices)[0])
             except ZiniaoBrowserError:
                 # A panel can disappear while its close animation is running.
                 # Confirm absence before continuing; never suppress an error
                 # while any recognized overlay is still present.
                 current = self.browser.evaluate(store_id, EXPORT_DIALOG)
-                if current.get('notice_error') or current.get('messages') or current.get('notices'):
+                if current.get('notice_error') or current.get('messages') or current.get('notices') or current.get('generic_modals'):
                     raise
                 return True
             dismissed = True
