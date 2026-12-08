@@ -16,7 +16,10 @@ MESSAGE_PANEL_STATE = r"""return (() => {
     return {
       present:true,
       kind:'modal',
-      close:modals[0].close,
+      close:modals[0].close||null,
+      waiting:Boolean(modals[0].waiting),
+      wait_seconds:modals[0].wait_seconds||0,
+      method:modals[0].method,
       signature:modals[0].signature,
       modal_count:modals.length
     };
@@ -43,7 +46,13 @@ def _overlay_cleared(current: dict, target: dict) -> bool:
     return False
 
 
-def dismiss_temu_message_panel(driver, *, timeout: float = 3, max_rounds: int = 8) -> bool:
+def dismiss_temu_message_panel(
+    driver,
+    *,
+    timeout: float = 3,
+    max_rounds: int = 12,
+    countdown_timeout: float = 15.0,
+) -> bool:
     """Close known TEMU popups and 全部消息; never click message actions or unrelated X icons."""
     dismissed = False
     for _ in range(max_rounds):
@@ -52,6 +61,18 @@ def dismiss_temu_message_panel(driver, *, timeout: float = 3, max_rounds: int = 
             raise ValueError(state['error'])
         if not state.get('present'):
             return dismissed
+        if state.get('waiting'):
+            wait_budget = min(countdown_timeout, max(timeout, float(state.get('wait_seconds') or 0) + 4.0))
+            deadline = time.monotonic() + wait_budget
+            while state.get('waiting'):
+                if time.monotonic() >= deadline:
+                    raise ValueError('TEMU 倒计时弹窗按钮未就绪，已停止操作')
+                time.sleep(.15)
+                state = driver.execute_script(MESSAGE_PANEL_STATE)
+                if state.get('error'):
+                    raise ValueError(state['error'])
+                if not state.get('present'):
+                    return True
         close = state['close']
         if not close.is_displayed() or not close.is_enabled():
             raise ValueError('TEMU 遮挡弹窗关闭按钮尚不可操作' if state.get('kind') == 'modal' else 'TEMU 消息面板关闭按钮尚不可操作')
@@ -62,6 +83,8 @@ def dismiss_temu_message_panel(driver, *, timeout: float = 3, max_rounds: int = 
             if current.get('error'):
                 raise ValueError(current['error'])
             if _overlay_cleared(current, state):
+                if state.get('method') == 'modal_passive' and current.get('present'):
+                    time.sleep(.25)
                 break
             if time.monotonic() >= deadline:
                 raise ValueError('TEMU 遮挡弹窗未关闭，已停止操作' if state.get('kind') == 'modal' else 'TEMU 消息面板未关闭，已停止操作')

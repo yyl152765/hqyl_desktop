@@ -52,9 +52,25 @@ const pack=v=>v instanceof Element?path(v):Array.isArray(v)?v.map(pack):v&&typeo
 # Shared modal/tour detector returning live DOM Element handles (usable both by
 # serialized CDP/WebDriver evaluation and Selenium element returns).
 GENERIC_MODAL_HELPERS_JS = r'''
-const MODAL_ROOT_SELECTOR='[data-testid="beast-core-modal-container"],[data-testid="beast-core-modal"],[data-testid="beast-core-modal-inner"],[class*="MDL_outerWrapper_"],[class*="MDL_innerWrapper_"],[class*="MDL_contentWrapper_"],[class*="MDL_body_"],[role="dialog"],.ant-modal-wrap,.ant-modal,.el-dialog__wrapper,.el-dialog';
+const MODAL_ROOT_SELECTOR='[data-testid="beast-core-modal-container"],[data-testid="beast-core-modal"],[data-testid="beast-core-modal-inner"],[class*="MDL_outerWrapper_"],[class*="MDL_innerWrapper_"],[class*="MDL_contentWrapper_"],[class*="MDL_container_"],[class*="MDL_body_"],[role="dialog"],[role="alertdialog"],.ant-modal-wrap,.ant-modal,.el-dialog__wrapper,.el-dialog';
 const DRAWER_OR_BELL_SELECTOR='[data-testid="beast-core-drawer"],[data-testid="beast-core-drawer-content"],.ant-drawer,[class*="new-bell_"]';
 const SECURITY_AUTH_RE=/验证码|安全验证|滑块验证|滑动验证|拼图验证|验证身份|二次验证|短信验证|手机验证|谷歌验证|身份核验|确认授权并前往|授权登录|重新登录|登录已过期|登录失效/;
+const DESTRUCTIVE_MODAL_RE=/删除商品|下架商品|取消订单|同意退款|拒绝退款|确认退款|退款给买家|注销店铺|关闭店铺|解绑|永久删除|不可恢复/;
+const COUNTDOWN_SUFFIX_RE=/[（(]\s*(\d+)\s*[sS秒]?\s*[）)]$/;
+const stripCountdown=s=>clean(s).replace(COUNTDOWN_SUFFIX_RE,'');
+const countdownSeconds=e=>{
+  const m=clean(e.innerText||e.textContent).match(COUNTDOWN_SUFFIX_RE);
+  return m?Number.parseInt(m[1],10):0;
+};
+const isControlDisabled=e=>disabled(e)||Boolean(e.closest('[data-disabled="true"],[class*="BTN_disabled"],[class*="btn-disabled"],[class*="is-disabled"],[class*="disabled_"]'));
+const unobstructedInRoot=(root,e)=>{
+  if(!shown(e))return false;
+  const r=e.getBoundingClientRect(),l=Math.max(0,r.left),t=Math.max(0,r.top),
+    right=Math.min(innerWidth,r.right),bottom=Math.min(innerHeight,r.bottom);
+  if(right<=l||bottom<=t)return false;
+  const hit=document.elementFromPoint((l+right)/2,(t+bottom)/2);
+  return Boolean(hit&&(hit===e||e.contains(hit)||root.contains(hit)));
+};
 const CLOSE_ICON_SELECTOR=[
   '[data-testid="beast-core-modal-icon-close"]',
   '[data-testid="beast-core-modal-close-button"]',
@@ -75,13 +91,17 @@ const SAFE_PASSIVE_LABELS=[
   '我知道了','知道了','好的，我知道了','好的我知道了','已知晓','我已知晓','我已了解',
   '暂不处理','稍后处理','稍后再说','下次再说','以后再说',
   '暂不参加','暂不参与','暂不开启','暂不需要','暂不',
-  '不了，谢谢','不了谢谢','不再提示','今日不再提示','跳过','关闭弹窗','关闭'
+  '不了，谢谢','不了谢谢','不再提示','今日不再提示','跳过','关闭弹窗','关闭',
+  '放弃调整','暂不调整','放弃修改','放弃设置','放弃提交','暂不提交','残忍放弃',
+  '仍然关闭','直接关闭','确认关闭','确定关闭','确认放弃','确定放弃',
+  '确认离开','确定离开','继续退出','仍要关闭','仍要退出'
 ];
 const isProtectedModal=(root,protectEl,preserveTexts)=>{
   if(root.querySelector('input[type="password"],iframe[src*="captcha"]'))return true;
   if(protectEl&&root.contains(protectEl))return true;
   const text=root.innerText||root.textContent||'';
   if(SECURITY_AUTH_RE.test(text))return true;
+  if(DESTRUCTIVE_MODAL_RE.test(text))return true;
   if(/导出内容|导出列表/.test(text))return true;
   if(/下载查询结果/.test(text))return true;
   if(/选择商品/.test(text)&&(/共\s*[\d,]+\s*(?:个|条)?\s*(?:商品|SPU|SKU)|全选/.test(text)))return true;
@@ -112,22 +132,28 @@ const resolveModalClose=(root,allRoots)=>{
   for(const scope of scopes){
     const raw=[...scope.querySelectorAll(CLOSE_ICON_SELECTOR)];
     const controls=[...new Set(raw.map(e=>normalizeCloseControl(e,scope)))]
-      .filter(e=>visible(e)&&!disabled(e)&&reachable(e));
-    if(controls.length===1)return {close:controls[0],method:'modal_icon'};
+      .filter(e=>visible(e)&&!isControlDisabled(e)&&reachable(e));
+    if(controls.length===1)return {waiting:false,close:controls[0],method:'modal_icon',wait_seconds:0};
     if(controls.length>1){
       const preferred=controls.filter(e=>e.matches('[data-testid*="modal-icon-close"],[data-testid*="modal-close"]')
         ||e.querySelector('[data-testid*="modal-icon-close"],[data-testid*="modal-close"]'));
-      if(preferred.length===1)return {close:preferred[0],method:'modal_icon'};
+      if(preferred.length===1)return {waiting:false,close:preferred[0],method:'modal_icon',wait_seconds:0};
     }
   }
   const leaves=[...root.querySelectorAll('button,a,span,div,[role="button"]')].filter(e=>visible(e));
   for(const label of SAFE_PASSIVE_LABELS){
     const target=clean(label);
-    const matching=leaves.filter(e=>clean(e.innerText||e.textContent)===target
-      &&![...e.children].some(c=>visible(c)&&clean(c.innerText||c.textContent)===target));
+    const matching=leaves.filter(e=>stripCountdown(e.innerText||e.textContent)===target
+      &&![...e.children].some(c=>visible(c)&&stripCountdown(c.innerText||c.textContent)===target));
     const controls=[...new Set(matching.map(e=>e.closest('button,[role="button"],a')||e))]
-      .filter(e=>root.contains(e)&&visible(e)&&!disabled(e)&&reachable(e));
-    if(controls.length===1)return {close:controls[0],method:'modal_passive'};
+      .filter(e=>root.contains(e)&&visible(e)&&unobstructedInRoot(root,e));
+    if(controls.length===1){
+      const btn=controls[0],sec=countdownSeconds(btn);
+      if(sec>0||isControlDisabled(btn)){
+        return {waiting:true,close:null,method:'modal_countdown',wait_seconds:Math.min(Math.max(sec,1),15)};
+      }
+      if(reachable(btn))return {waiting:false,close:btn,method:'modal_passive',wait_seconds:0};
+    }
   }
   return null;
 };
@@ -143,6 +169,8 @@ const findDismissibleModals=(protectSelector,preserveTexts)=>{
       kind:'modal',
       root,
       close:resolved.close,
+      waiting:Boolean(resolved.waiting),
+      wait_seconds:resolved.wait_seconds||0,
       method:resolved.method,
       signature:clean(root.innerText||root.textContent||'').slice(0,120),
       z:effectiveZIndex(root),
@@ -180,7 +208,9 @@ if(topGeneric){
   return {
     present:true,
     kind:topGeneric.kind,
-    close:topGeneric.close,
+    close:topGeneric.close||null,
+    waiting:Boolean(topGeneric.waiting),
+    wait_seconds:topGeneric.wait_seconds||0,
     root:topGeneric.root,
     signature:topGeneric.signature,
     method:topGeneric.method,
@@ -252,7 +282,8 @@ def dismiss_temu_overlays(
     store_id,
     *,
     timeout: float = 5,
-    max_rounds: int = 8,
+    max_rounds: int = 12,
+    countdown_timeout: float = 15.0,
     protect_selector: str | None = None,
     preserve_texts: tuple[str, ...] = (),
 ) -> bool:
@@ -263,13 +294,25 @@ def dismiss_temu_overlays(
         state = _evaluate_overlay(browser, store_id, script)
         if state is None or not state.get('present'):
             return dismissed
+        if state.get('waiting'):
+            wait_budget = min(countdown_timeout, max(timeout, float(state.get('wait_seconds') or 0) + 4.0))
+            waited = _wait(
+                lambda: ({'state': s} if ((s := _evaluate_overlay(browser, store_id, script)) is None
+                                          or not s.get('waiting')) else None),
+                wait_budget,
+                'TEMU 倒计时弹窗按钮未就绪，请检查页面后重试',
+            )
+            state = waited['state']
+            if state is None or not state.get('present'):
+                return True
         if state.get('blocked'):
-            state = _wait(
-                lambda: (s if (s := _evaluate_overlay(browser, store_id, script)) is None
-                         or not s.get('blocked') else None),
+            waited = _wait(
+                lambda: ({'state': s} if ((s := _evaluate_overlay(browser, store_id, script)) is None
+                                          or not s.get('blocked')) else None),
                 timeout,
                 'TEMU 消息面板关闭按钮被遮挡',
             )
+            state = waited['state']
             if state is None or not state.get('present'):
                 return True
         try:
@@ -290,11 +333,16 @@ def dismiss_temu_overlays(
                 'TEMU 消息面板未关闭',
             )
         else:
-            _wait(
-                lambda: _overlay_cleared(_evaluate_overlay(browser, store_id, script), state),
+            cleared = _wait(
+                lambda: ({'current': c} if _overlay_cleared(c := _evaluate_overlay(browser, store_id, script), state) else None),
                 timeout,
                 'TEMU 遮挡弹窗未关闭，请检查页面后重试',
             )
+            # When a secondary confirm modal (e.g. 放弃调整) is clicked, its parent
+            # modal may finish fading/unmounting asynchronously right after.
+            current = cleared['current']
+            if state.get('method') == 'modal_passive' and isinstance(current, dict) and current.get('present'):
+                time.sleep(.25)
         dismissed = True
     state = _evaluate_overlay(browser, store_id, script)
     if state is not None and state.get('present'):

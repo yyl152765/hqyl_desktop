@@ -369,6 +369,150 @@ class TemuOverlaysTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate('window.closedOrder'), ['mdl', 'bell'])
         self.assertFalse(dismiss_temu_message_panel(driver, timeout=.2))
 
+    def test_two_step_promo_modal_closes_via_secondary_abandon_confirm(self):
+        self.page.set_content('''
+          <div id="promo-modal" class="MDL_outerWrapper_123" style="position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,.3)">
+            <div class="MDL_body_123" style="position:relative;width:720px;height:400px;margin:40px auto;background:#fff">
+              <div>商品提效，预计最高带来100%+流量增长</div>
+              <button data-testid="beast-core-modal-icon-close" style="position:absolute;right:12px;top:12px"
+                onclick="window.promoX=(window.promoX||0)+1;window.openConfirm()">×</button>
+              <button onclick="window.bad=true">确认提交本页</button>
+            </div>
+          </div>
+          <script>
+            window.openConfirm = () => {
+              if (document.querySelector('#confirm-modal')) return;
+              document.body.insertAdjacentHTML('beforeend', `
+                <div id="confirm-modal" class="MDL_outerWrapper_123" style="position:fixed;inset:0;z-index:1200;background:rgba(0,0,0,.35)">
+                  <div class="MDL_body_123 MDL_noHeader_123" style="width:420px;height:180px;margin:140px auto;background:#fff">
+                    <div>放弃将可能影响商品流量，确定放弃调整价格？</div>
+                    <button onclick="window.bad=true">继续调整</button>
+                    <button id="abandon-btn" onclick="this.closest('#confirm-modal').remove();setTimeout(()=>document.querySelector('#promo-modal')?.remove(),100)">放弃调整</button>
+                  </div>
+                </div>
+              `);
+            };
+          </script>
+        ''')
+        self.assertTrue(dismiss_temu_overlays(self.transport, 'store', timeout=.8))
+        self.assertEqual(self.page.locator('.MDL_body_123').count(), 0)
+        self.assertEqual(self.page.evaluate('window.promoX'), 1)
+        self.assertIsNone(self.page.evaluate('window.bad'))
+
+    def test_countdown_disabled_refund_overdue_modal_waits_then_clicks_defer(self):
+        self.page.set_content('''
+          <div id="overdue-modal" class="MDL_outerWrapper_123" style="position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,.35)">
+            <div class="MDL_body_123 MDL_noHeader_123" style="width:520px;height:200px;margin:120px auto;background:#fff">
+              <div>您有2笔仅退款/退货退款订单请求，将在12h内逾期，请及时处理</div>
+              <div>其中2笔即将逾期，逾期可能导致自动退款</div>
+              <button id="handle-now" class="BTN_disabled_123" disabled style="pointer-events:none"
+                onclick="window.bad=true">立即处理(2s)</button>
+              <button id="defer-btn" class="BTN_disabled_123" disabled style="pointer-events:none"
+                onclick="window.deferred=(window.deferred||0)+1;this.closest('#overdue-modal').remove()">暂不处理(2s)</button>
+            </div>
+          </div>
+          <script>
+            setTimeout(() => {
+              const h = document.querySelector('#handle-now');
+              const d = document.querySelector('#defer-btn');
+              if (h) { h.textContent = '立即处理'; h.disabled = false; h.classList.remove('BTN_disabled_123'); h.style.pointerEvents = ''; }
+              if (d) { d.textContent = '暂不处理'; d.disabled = false; d.classList.remove('BTN_disabled_123'); d.style.pointerEvents = ''; }
+            }, 350);
+          </script>
+        ''')
+        self.assertTrue(dismiss_temu_overlays(self.transport, 'store', timeout=.5, countdown_timeout=5.0))
+        self.assertEqual(self.page.locator('#overdue-modal').count(), 0)
+        self.assertEqual(self.page.evaluate('window.deferred'), 1)
+        self.assertIsNone(self.page.evaluate('window.bad'))
+
+    def test_countdown_modal_timeout_raises_clear_error(self):
+        self.page.set_content('''
+          <div class="MDL_outerWrapper_123" style="position:fixed;inset:0;z-index:1000">
+            <div class="MDL_body_123 MDL_noHeader_123" style="width:500px;height:200px;background:#fff">
+              <div>您有2笔仅退款/退货退款订单请求</div>
+              <button disabled style="pointer-events:none">立即处理(5s)</button>
+              <button disabled style="pointer-events:none">暂不处理(5s)</button>
+            </div>
+          </div>
+        ''')
+        with self.assertRaisesRegex(ValueError, 'TEMU 倒计时弹窗按钮未就绪'):
+            dismiss_temu_overlays(self.transport, 'store', timeout=.2, countdown_timeout=.3)
+
+    def test_destructive_business_confirm_modal_is_never_dismissed(self):
+        self.page.set_content('''
+          <div class="MDL_outerWrapper_123" style="position:fixed;inset:0;z-index:1000">
+            <div class="MDL_body_123 MDL_noHeader_123" style="width:420px;height:200px;background:#fff">
+              <div>确认删除商品？删除后不可恢复</div>
+              <button onclick="window.bad=true">确认关闭</button>
+              <button onclick="window.bad=true">确定放弃</button>
+            </div>
+          </div>
+        ''')
+        self.assertFalse(dismiss_temu_overlays(self.transport, 'store', timeout=.3))
+        self.assertEqual(self.page.locator('.MDL_body_123').count(), 1)
+        self.assertIsNone(self.page.evaluate('window.bad'))
+
+    def test_on_sale_and_balance_handle_two_step_and_countdown_modals(self):
+        from backend.services.temu_balance_overlays import dismiss_temu_message_panel
+
+        self.page.set_content('''
+          <div id="promo-modal" class="MDL_outerWrapper_123" style="position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,.3)">
+            <div class="MDL_body_123" style="position:relative;width:620px;height:320px;margin:40px auto;background:#fff">
+              <div>商品提效</div>
+              <button data-testid="beast-core-modal-icon-close" style="position:absolute;right:12px;top:12px"
+                onclick="window.promoX=(window.promoX||0)+1;window.openStep2()">×</button>
+            </div>
+          </div>
+          <div id="countdown-modal" class="MDL_outerWrapper_123" style="position:fixed;inset:0;z-index:900;background:rgba(0,0,0,.3)">
+            <div class="MDL_body_123 MDL_noHeader_123" style="width:500px;height:200px;margin:120px auto;background:#fff">
+              <div>您有2笔仅退款订单请求</div>
+              <button id="c-defer" class="BTN_disabled_123" disabled style="pointer-events:none"
+                onclick="window.deferred=(window.deferred||0)+1;this.closest('#countdown-modal').remove()">暂不处理(1s)</button>
+            </div>
+          </div>
+          <script>
+            window.openStep2 = () => {
+              document.body.insertAdjacentHTML('beforeend', `
+                <div id="step2" class="MDL_outerWrapper_123" style="position:fixed;inset:0;z-index:1200">
+                  <div class="MDL_body_123 MDL_noHeader_123" style="width:400px;height:160px;margin:140px auto;background:#fff">
+                    <div>确定放弃调整价格？</div>
+                    <button onclick="this.closest('#step2').remove();document.querySelector('#promo-modal')?.remove()">放弃调整</button>
+                  </div>
+                </div>
+              `);
+            };
+            setTimeout(() => {
+              const d = document.querySelector('#c-defer');
+              if (d) { d.textContent = '暂不处理'; d.disabled = false; d.classList.remove('BTN_disabled_123'); d.style.pointerEvents = ''; }
+            }, 300);
+          </script>
+        ''')
+        gateway = TemuOnSaleGateway(self.transport.profile, browser=self.transport)
+        self.assertTrue(gateway.dismiss_notices('store'))
+        self.assertEqual(self.page.locator('.MDL_body_123').count(), 0)
+        self.assertEqual(self.page.evaluate('window.promoX'), 1)
+        self.assertEqual(self.page.evaluate('window.deferred'), 1)
+
+        self.page.set_content('''
+          <div id="bal-cd" class="MDL_outerWrapper_123" style="position:fixed;inset:0;z-index:1000">
+            <div class="MDL_body_123 MDL_noHeader_123" style="width:480px;height:180px;margin:120px auto;background:#fff">
+              <div>您有2笔仅退款订单请求</div>
+              <button id="b-defer" class="BTN_disabled_123" disabled style="pointer-events:none"
+                onclick="window.balDone=true;this.closest('#bal-cd').remove()">暂不处理(1s)</button>
+            </div>
+          </div>
+          <script>
+            setTimeout(() => {
+              const d = document.querySelector('#b-defer');
+              if (d) { d.textContent = '暂不处理'; d.disabled = false; d.classList.remove('BTN_disabled_123'); d.style.pointerEvents = ''; }
+            }, 300);
+          </script>
+        ''')
+        driver = SeleniumDriverFixture(self.page)
+        self.assertTrue(dismiss_temu_message_panel(driver, timeout=.5, countdown_timeout=5.0))
+        self.assertTrue(self.page.evaluate('window.balDone'))
+        self.assertEqual(self.page.locator('#bal-cd').count(), 0)
+
 
 if __name__ == '__main__':
     unittest.main()

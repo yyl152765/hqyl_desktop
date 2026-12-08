@@ -89,9 +89,11 @@ EXPORT_DIALOG = r"""(() => {""" + MODAL_UTILS_JS + GENERIC_MODAL_HELPERS_JS + r"
   const messageCloses=messageHeaders.flatMap(e=>[...e.querySelectorAll(':scope > svg[data-testid="beast-core-icon-close"]')].filter(visible));
   const notice_error=messageHeaders.length>1 || (messageHeaders.length===1 && messageCloses.length!==1)
     ? 'TEMU 消息面板关闭按钮无法唯一确认' : '';
-  const generic_modals=findDismissibleModals(null,['您有以下待办任务需要尽快处理']).map(m=>path(m.close));
+  const genericItems=findDismissibleModals(null,['您有以下待办任务需要尽快处理']);
+  const generic_modals=genericItems.filter(m=>!m.waiting&&m.close).map(m=>path(m.close));
+  const generic_waiting=genericItems.length&&!generic_modals.length?Math.max(...genericItems.map(m=>m.wait_seconds||1)):0;
   return JSON.stringify({notices:[...new Set(closeButtons)].map(path),
-    generic_modals,
+    generic_modals,generic_waiting,
     messages:messageCloses.map(path),notice_error,
     dialogs:found.map(e=>({text:e.innerText, skcCount:Number(e.innerText.match(/共查询到([\d,]+)个SKC/)?.[1].replace(/,/g,'')||0),
       fields:[...e.querySelectorAll('label')].map(l=>({text:l.innerText.trim(),checked:Boolean(l.querySelector('input')?.checked),selector:path(l)})),
@@ -206,14 +208,28 @@ class TemuOnSaleGateway:
 
     def dismiss_notices(self, store_id: str):
         dismissed = False
-        for _ in range(8):
+        for _ in range(12):
             state = self.browser.evaluate(store_id, EXPORT_DIALOG)
             if state.get('notice_error'):
                 raise ValueError(state['notice_error'])
             notices = state.get('notices', [])
             generic_modals = state.get('generic_modals', [])
             messages = state.get('messages', [])
+            generic_waiting = state.get('generic_waiting') or 0
             if not notices and not generic_modals and not messages:
+                if generic_waiting > 0:
+                    deadline = time.monotonic() + min(float(generic_waiting) + 4.0, 15.0)
+                    while True:
+                        if time.monotonic() >= deadline:
+                            raise ValueError('TEMU 倒计时弹窗按钮未就绪，请检查页面后重试')
+                        time.sleep(.25)
+                        state = self.browser.evaluate(store_id, EXPORT_DIALOG)
+                        if state.get('notice_error'):
+                            raise ValueError(state['notice_error'])
+                        if (state.get('notices') or state.get('generic_modals')
+                                or state.get('messages') or not (state.get('generic_waiting') or 0)):
+                            break
+                    continue
                 return dismissed
             if len(notices) > 1 or len(messages) > 1:
                 raise ValueError('存在多个待办提示弹窗，请检查页面后重试')
@@ -224,7 +240,8 @@ class TemuOnSaleGateway:
                 # Confirm absence before continuing; never suppress an error
                 # while any recognized overlay is still present.
                 current = self.browser.evaluate(store_id, EXPORT_DIALOG)
-                if current.get('notice_error') or current.get('messages') or current.get('notices') or current.get('generic_modals'):
+                if (current.get('notice_error') or current.get('messages') or current.get('notices')
+                        or current.get('generic_modals') or current.get('generic_waiting')):
                     raise
                 return True
             dismissed = True
