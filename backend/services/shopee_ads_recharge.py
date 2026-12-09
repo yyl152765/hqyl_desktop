@@ -5,6 +5,7 @@ from __future__ import annotations
 from backend.build_profile import require_dependency
 
 import importlib
+import threading
 from dataclasses import dataclass, field
 from types import ModuleType
 from typing import Any, Callable
@@ -292,13 +293,35 @@ def validate_shopee_ads_payload(payload: dict[str, Any]) -> ShopeeAdsRechargeQue
 # 执行
 # ---------------------------------------------------------------------------
 
+def _stopped_result(message: str = "已手动停止运行") -> dict[str, Any]:
+    return {
+        "success": False,
+        "stopped": True,
+        "message": message,
+        "summary": "",
+        "record_file": "",
+        "log_file": "",
+        "output_dir": "",
+        "matched_store_count": 0,
+        "processed_store_count": 0,
+    }
+
+
 def run_shopee_ads_recharge(
     job: ShopeeAdsRechargeQuery,
     progress: ProgressCallback | None = None,
+    stop_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """执行 Shopee 广告充值任务。返回结果 dict。"""
+    if stop_event is not None and stop_event.is_set():
+        _emit(progress, "已收到停止运行请求，任务已停止（尚未开始充值）")
+        return _stopped_result()
+
     _emit(progress, "正在验证广告充值数据库配置...")
     prepare_runtime_database()
+    if stop_event is not None and stop_event.is_set():
+        _emit(progress, "已收到停止运行请求，任务已停止（尚未开始充值）")
+        return _stopped_result()
     _emit(progress, f"正在加载 {SITE_BY_CODE[job.site_code].name} 站点模块...")
 
     try:
@@ -307,6 +330,10 @@ def run_shopee_ads_recharge(
         raise RuntimeError(
             f"无法加载站点模块，请确认桌面项目 runtime 目录完整：{exc}"
         ) from exc
+
+    if stop_event is not None and stop_event.is_set():
+        _emit(progress, "已收到停止运行请求，任务已停止（尚未开始充值）")
+        return _stopped_result()
 
     _emit(progress, f"正在构建运行配置...")
 
@@ -362,14 +389,27 @@ def run_shopee_ads_recharge(
     _emit(progress, f"正在启动 {SITE_BY_CODE[job.site_code].name} 广告充值...")
     _emit(progress, f"账号：{job.username} | 店铺数：{len(job.store_names)} | 并发：{job.max_concurrent_stores}")
 
-    result = module.run_ads_recharge(settings=settings, log_callback=lambda msg: _emit(progress, str(msg)))
+    if stop_event is not None and stop_event.is_set():
+        _emit(progress, "已收到停止运行请求，任务已停止（尚未开始充值）")
+        return _stopped_result()
+
+    if stop_event is not None:
+        result = module.run_ads_recharge(
+            settings=settings,
+            log_callback=lambda msg: _emit(progress, str(msg)),
+            stop_event=stop_event,
+        )
+    else:
+        result = module.run_ads_recharge(settings=settings, log_callback=lambda msg: _emit(progress, str(msg)))
 
     return {
         "success": result.success,
+        "stopped": bool(getattr(result, "stopped", False)),
         "message": result.message,
         "summary": result.summary,
         "record_file": result.record_file,
         "log_file": result.log_file,
+        "output_dir": str(getattr(result, "log_directory", "") or ""),
         "matched_store_count": result.matched_store_count,
         "processed_store_count": result.processed_store_count,
     }

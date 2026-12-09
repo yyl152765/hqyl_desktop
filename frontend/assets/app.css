@@ -1313,6 +1313,11 @@ h2 {
   color: #92400e;
 }
 
+.status-pill.stopped {
+  background: #fef3c7;
+  color: #92400e;
+}
+
 .overview-grid {
   display: grid;
   grid-template-columns: 1.1fr 0.7fr 0.7fr minmax(280px, 1.5fr);

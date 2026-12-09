@@ -42,6 +42,7 @@ from util import yingdao_util
 from util.dingtalk_doc_api import get_access_token, get_sheet_row_count, get_union_id, safe_read_range, safe_update_range
 from util.dingtalk_message_util import send_file_dingtalk, send_text_msg
 from util.log import setup_logger
+from util.stop_control import StopRequestedError, is_stop_requested, raise_if_stopped, sleep_or_stop
 from util.webdriver_util import WebdriverUtil
 from util.ziniao_runtime_util import get_runtime_root
 
@@ -160,6 +161,7 @@ class AdsRechargeResult:
     matched_store_count: int = 0
     processed_store_count: int = 0
     records: list[dict] = field(default_factory=list)
+    stopped: bool = False
 
 
 class _LogCallbackHandler(logging.Handler):
@@ -846,7 +848,10 @@ def _run_with_timeout(
                     log.warning(f"超时清理失败: {exc}")
         raise StoreTaskTimeout(timeout_message)
     if "exc" in box:
-        if log and box.get("traceback"):
+        if isinstance(box["exc"], StopRequestedError):
+            if log:
+                log.info(str(box["exc"]))
+        elif log and box.get("traceback"):
             log.error(str(box["traceback"]))
         raise box["exc"]
     return box.get("result")
@@ -877,6 +882,8 @@ def _build_record_text(records: list[dict], start_time_mark: datetime, username:
 
 def _run_custom_ads_recharge(driver, store_name: str, recharge_amount: str | float | int) -> dict:
     log = recharge_module.log
+    stop_message = f"{store_name}: 已收到停止运行请求，未提交支付"
+    raise_if_stopped(driver=driver, module=recharge_module, message=stop_message)
     log.info(f"Start custom recharge: {store_name}, amount: {recharge_amount}")
     webdriver_util = WebdriverUtil(driver)
 
@@ -884,6 +891,7 @@ def _run_custom_ads_recharge(driver, store_name: str, recharge_amount: str | flo
         message = f"{store_name}: Shopee login failed"
         recharge_module._write_error(store_name, message)
         return {"status": "failed", "message": message, "recharge_amount": recharge_amount}
+    raise_if_stopped(driver=driver, module=recharge_module, message=stop_message)
 
     target_url = recharge_module.ads_wallet_url or DEFAULT_ADS_WALLET_URL
     if "仓发" in store_name:
@@ -891,13 +899,14 @@ def _run_custom_ads_recharge(driver, store_name: str, recharge_amount: str | flo
 
     log.info(f"{store_name}: go to Shopee Ads page: {target_url}")
     webdriver_util.go_to(target_url)
-    time.sleep(8)
+    sleep_or_stop(8, driver=driver, module=recharge_module, message=stop_message)
 
     try:
         recharge_module.close_alert(webdriver_util)
     except Exception:
         pass
 
+    raise_if_stopped(driver=driver, module=recharge_module, message=stop_message)
     is_recharge, message = recharge_module.recharge_ads(webdriver_util, store_name, recharge_amount)
     if is_recharge == "processing":
         log.info(message)
@@ -921,6 +930,7 @@ def _find_custom_recharge_amount(store_name: str, custom_items: list[dict]) -> s
 def run_ads_recharge(
     settings: AdsRechargeSettings | None = None,
     log_callback: Callable[[str], None] | None = None,
+    stop_event: threading.Event | None = None,
 ) -> AdsRechargeResult:
     pcfg, cfg, runtime_files = load_runtime_configs()
     pcfg = _deep_merge_dict(pcfg, getattr(settings, "private_site_settings", {}))
@@ -934,6 +944,7 @@ def run_ads_recharge(
     record_file_path = os.path.join(log_directory, f"{PROCESS_NAME}_{start_time_mark.strftime('%Y%m%d_%H%M%S')}_运行记录.txt")
     log = setup_logger(PROCESS_NAME, log_file)
     _prepare_module_runtime(pcfg, cfg, log, log_directory)
+    recharge_module.stop_event = stop_event
 
     if log_callback:
         callback_handler = _LogCallbackHandler(log_callback)
@@ -963,6 +974,16 @@ def run_ads_recharge(
     store_task_timeout_seconds = max(int(payment_wait_seconds) + 180, 240)
     if recharge_mode == "custom":
         store_names = [str(item.get("store_name") or "").strip() for item in custom_recharge_items if str(item.get("store_name") or "").strip()]
+    if is_stop_requested(stop_event):
+        recharge_module.stop_event = None
+        log.info("已收到停止运行请求，任务在启动前已停止")
+        return AdsRechargeResult(
+            success=False,
+            stopped=True,
+            message="已手动停止运行",
+            log_file=log_file,
+            log_directory=log_directory,
+        )
     ip = yingdao_util.get_ip()
     run_id = ads_recharge_guard.create_run_log(
         PROCESS_NAME, SITE_CODE, username, recharge_mode, len(store_names)
@@ -1013,6 +1034,28 @@ def run_ads_recharge(
             except Exception as log_exc:
                 log.warning(f"{store_name}: 写入店铺执行日志失败: {log_exc}")
             return {"status": "skipped_limit", "message": record["message"]}
+        if is_stop_requested(stop_event):
+            duration_seconds = round((datetime.now() - start_at).total_seconds(), 1)
+            record = {
+                "store_name": store_name,
+                "status": "skipped_stopped",
+                "message": "已手动停止运行，未执行充值",
+                "duration_seconds": duration_seconds,
+                "recharge_amount": "0",
+                "balance_before": None,
+                "balance_after": None,
+                "retry_balance_check": False,
+                "corrected_to_success": False,
+                "quota_reserved": False,
+                "started_at": start_at,
+                "ended_at": datetime.now(),
+            }
+            append_process_record(record)
+            try:
+                ads_recharge_guard.write_store_log(run_id, SITE_CODE, record)
+            except Exception as log_exc:
+                log.warning(f"{store_name}: 写入店铺执行日志失败: {log_exc}")
+            return {"status": "skipped_stopped", "message": record["message"]}
         try:
             if recharge_mode == "custom":
                 store_recharge_amount = _find_custom_recharge_amount(store_name, custom_recharge_items)
@@ -1169,6 +1212,36 @@ def run_ads_recharge(
             except Exception as log_exc:
                 log.warning(f"{store_name}: 写入店铺执行日志失败: {log_exc}")
             return {"status": "skipped_limit", "message": str(exc)}
+        except StopRequestedError as exc:
+            guard_info = guard_context.pop(store_name) if guard_context else {}
+            reservation = guard_info.get("reservation")
+            if reservation:
+                try:
+                    ads_recharge_guard.release_quota(reservation)
+                except Exception as release_exc:
+                    log.error(f"{store_name}: 释放充值额度异常: {release_exc}")
+            duration_seconds = round((datetime.now() - start_at).total_seconds(), 1)
+            message = str(exc) or "已手动停止运行，未提交支付"
+            record = {
+                "store_name": store_name,
+                "status": "skipped_stopped",
+                "message": message,
+                "duration_seconds": duration_seconds,
+                "recharge_amount": str(guard_info.get("recharge_amount") or 0),
+                "balance_before": str(guard_info.get("balance_before")) if guard_info.get("balance_before") is not None else None,
+                "balance_after": None,
+                "retry_balance_check": False,
+                "corrected_to_success": False,
+                "quota_reserved": False,
+                "started_at": start_at,
+                "ended_at": datetime.now(),
+            }
+            append_process_record(record)
+            try:
+                ads_recharge_guard.write_store_log(run_id, SITE_CODE, record)
+            except Exception as log_exc:
+                log.warning(f"{store_name}: 写入店铺执行日志失败: {log_exc}")
+            return {"status": "skipped_stopped", "message": message}
         except Exception as exc:
             guard_info = guard_context.pop(store_name) if guard_context else {}
             reservation = guard_info.get("reservation")
@@ -1218,12 +1291,14 @@ def run_ads_recharge(
                 effective_settings.send_notifications,
             )
             guard_context = ads_recharge_guard.install_recharge_quota_guard(
-                recharge_module, SITE_CODE, enable_quota_limit, log
+                recharge_module, SITE_CODE, enable_quota_limit, log, stop_event=stop_event
             )
-            super_browser = LoadSuperBrowser(func_dict=func_dict, pcfg=pcfg, cfg=cfg, log=log)
+            super_browser = LoadSuperBrowser(func_dict=func_dict, pcfg=pcfg, cfg=cfg, log=log, stop_event=stop_event)
             browser_list = super_browser.load_super_browser() or []
+            raise_if_stopped(stop_event, message="已收到停止运行请求，已停止后续充值")
             if effective_settings.sync_database:
                 _sync_shop_data_to_database(log, browser_list, pcfg)
+            raise_if_stopped(stop_event, message="已收到停止运行请求，已停止后续充值")
 
             if recharge_mode == "custom":
                 target_store_list = _filter_custom_recharge_stores(log, browser_list, custom_recharge_items)
@@ -1235,6 +1310,7 @@ def run_ads_recharge(
                     if str(item.get("shop_name") or "").strip()
                 }
                 target_store_list = _filter_super_browser_shop(log, browser_list, recharge_plan, store_names)
+            raise_if_stopped(stop_event, message="已收到停止运行请求，已停止后续充值")
             if not target_store_list:
                 _safe_super_browser_exit(log, super_browser)
                 super_browser = None
@@ -1243,19 +1319,24 @@ def run_ads_recharge(
                 ads_recharge_guard.finish_run_log(run_id, "failed", [], message)
                 return AdsRechargeResult(success=False, message=message, log_file=log_file, log_directory=log_directory)
 
+            raise_if_stopped(stop_event, message="已收到停止运行请求，已停止后续充值")
             log.info(f"Start recharge with max {max_concurrent_stores} concurrent stores; payment wait {payment_wait_seconds}s")
             super_browser.use_all_browser_run_task_with_thread_pool(target_store_list)
             log.info("All store tasks finished")
             _safe_super_browser_exit(log, super_browser)
             super_browser = None
 
+            stopped = is_stop_requested(stop_event)
             with process_records_lock:
                 records = list(process_records)
             recorded_names = {record.get("store_name") for record in records}
             for browser in target_store_list:
                 store_name = str(browser.get("browserName") or "")
                 if store_name and store_name not in recorded_names:
-                    records.append({"store_name": store_name, "status": "failed", "message": "Task did not finish", "duration_seconds": 0})
+                    if stopped:
+                        records.append({"store_name": store_name, "status": "skipped_stopped", "message": "已手动停止运行，未执行充值", "duration_seconds": 0})
+                    else:
+                        records.append({"store_name": store_name, "status": "failed", "message": "Task did not finish", "duration_seconds": 0})
             records.sort(key=lambda item: item.get("store_name") or "")
 
             record_text = _build_record_text(records, start_time_mark, username, store_names)
@@ -1275,6 +1356,27 @@ def run_ads_recharge(
                 recharge_mode=recharge_mode,
                 success_sheet_name=success_sheet_summary,
             )
+            if stopped:
+                stopped_count = sum(1 for item in records if item.get("status") == "skipped_stopped")
+                completed_count = len(records) - stopped_count
+                stop_message = (
+                    f"已手动停止运行（已处理 {completed_count} 家，已停止 {stopped_count} 家）"
+                    if completed_count > 0
+                    else "已手动停止运行"
+                )
+                ads_recharge_guard.finish_run_log(run_id, "stopped", records, stop_message)
+                return AdsRechargeResult(
+                    success=False,
+                    stopped=True,
+                    message=stop_message,
+                    summary=summary,
+                    record_file=record_file_path,
+                    log_file=log_file,
+                    log_directory=log_directory,
+                    matched_store_count=len(target_store_list),
+                    processed_store_count=len(records),
+                    records=records,
+                )
             _safe_send_result_files(log, recipient_names, log_directory, effective_settings.send_notifications)
             completion_targets = completion_recipients(doc_config, recipient_names)
             send_completion_text(log, completion_targets, summary)
@@ -1307,6 +1409,22 @@ def run_ads_recharge(
                 processed_store_count=len(records),
                 records=records,
             )
+        except StopRequestedError as exc:
+            message = str(exc) or "已手动停止运行"
+            log.info(message)
+            _safe_super_browser_exit(log, super_browser, timeout=5)
+            super_browser = None
+            ads_recharge_guard.finish_run_log(run_id, "stopped", process_records, message)
+            return AdsRechargeResult(
+                success=False,
+                stopped=True,
+                message="已手动停止运行",
+                log_file=log_file,
+                log_directory=log_directory,
+                matched_store_count=0,
+                processed_store_count=len(process_records),
+                records=list(process_records),
+            )
         except SystemExit as exc:
             message = f"任务执行异常：{exc}"
             log.error(message)
@@ -1317,6 +1435,7 @@ def run_ads_recharge(
             ads_recharge_guard.finish_run_log(run_id, "failed", process_records, message)
             return AdsRechargeResult(success=False, message=message, log_file=log_file, log_directory=log_directory)
         finally:
+            recharge_module.stop_event = None
             if guard_context:
                 guard_context.restore()
             _safe_super_browser_exit(log, super_browser, timeout=5)

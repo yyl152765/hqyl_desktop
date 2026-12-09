@@ -36,6 +36,7 @@ from util.webdriver_util import WebdriverUtil
 from util.yingdao_util import append_txt, create_directory, create_txt, read_txt
 from util import dingtalk_doc_api as dtd
 from util.shopee_ads_money import parse_shopee_money, ShopeeMoneyParseError
+from util.stop_control import raise_if_stopped, sleep_or_stop
 from implement.shopee.ads_verified_collection import (
     AdsDataValidationError, mark_ads_pending_review,
     prepare_verified_ads_budget, sync_verified_ads_inputs, write_ads_result,
@@ -51,6 +52,17 @@ PROCESS_NAME = "Shopee越南广告充值"
 CHANNEL = "Shopee"
 SITE_CODE = "vn"
 DEFAULT_ADS_WALLET_URL = "https://banhang.shopee.vn/portal/marketing/pas/index"
+stop_event = None
+
+
+def _check_stop(store_name: str = "", driver=None):
+    message = f"{store_name}: 已收到停止运行请求，未提交支付" if store_name else "已收到停止运行请求，未提交支付"
+    raise_if_stopped(stop_event, driver=driver, message=message)
+
+
+def _sleep_stop(seconds: float, store_name: str = "", driver=None):
+    message = f"{store_name}: 已收到停止运行请求，未提交支付" if store_name else "已收到停止运行请求，未提交支付"
+    sleep_or_stop(seconds, stop_event, driver=driver, message=message)
 
 
 def _clean_currency_text(value):
@@ -914,11 +926,12 @@ def _wait_for_visible_text_by_xpaths(driver, xpaths, timeout=20):
 def _wait_for_visible_element_by_xpaths(driver, xpaths, timeout=20):
     deadline = time.time() + timeout
     while time.time() < deadline:
+        _check_stop("", driver)
         for xpath in xpaths:
             elements = _find_visible_elements(driver, xpath)
             if elements:
                 return elements[0]
-        time.sleep(0.5)
+        _sleep_stop(0.5, "", driver)
     return None
 
 
@@ -1263,6 +1276,7 @@ def _wait_for_payment_result(driver, timeout=180):
 import math
 """充值操作"""
 def recharge_ads(webdriver_util:WebdriverUtil,store_name,recharge_amount):
+    _check_stop(store_name, webdriver_util.driver)
     try:
         recharge_amount = int(parse_shopee_money(recharge_amount, SITE_CODE))
     except ShopeeMoneyParseError:
@@ -1271,10 +1285,12 @@ def recharge_ads(webdriver_util:WebdriverUtil,store_name,recharge_amount):
         return False, f"{store_name}: 充值金额必须大于零。"
     """点击top_up"""
     close_alert(webdriver_util)
+    _check_stop(store_name, webdriver_util.driver)
     top_up_btn_element = _wait_for_visible_element_by_xpaths(webdriver_util.driver, TOP_UP_BUTTON_FALLBACKS, timeout=30)
     if top_up_btn_element is None:
         page_context = _short_page_context(webdriver_util.driver)
         return False, f"{store_name}:未找到广告充值 Top Up 入口，可能页面未进入 Ads 钱包页、店铺无广告余额入口或页面结构变化。{page_context}"
+    _check_stop(store_name, webdriver_util.driver)
     webdriver_util.move_to_click(top_up_btn_element)
     if is_recharge_amount_below_minimum(recharge_amount, SITE_CODE):
         return False, format_minimum_recharge_skip_message(SITE_CODE, store_name, recharge_amount)
@@ -1283,38 +1299,44 @@ def recharge_ads(webdriver_util:WebdriverUtil,store_name,recharge_amount):
     if enter_the_top_up is None:
         page_context = _short_page_context(webdriver_util.driver)
         return False, f"{store_name}:未找到自定义充值金额入口。{page_context}"
+    _check_stop(store_name, webdriver_util.driver)
     webdriver_util.move_to_click(enter_the_top_up)
-    time.sleep(1)
+    _sleep_stop(1, store_name, webdriver_util.driver)
     """输入金额 键盘操作"""
     recharge_input = _wait_for_visible_element_by_xpaths(webdriver_util.driver, RECHARGE_INPUT_FALLBACKS, timeout=15)
     if recharge_input is None:
         page_context = _short_page_context(webdriver_util.driver)
         return False, f"{store_name}:未找到充值金额输入框。{page_context}"
+    _check_stop(store_name, webdriver_util.driver)
     ctrl_cmd = Keys.COMMAND if sys.platform == 'darwin' else Keys.CONTROL
     recharge_input.send_keys(ctrl_cmd, "a")  # 全选
     recharge_input.send_keys(Keys.BACKSPACE)  # 删除
     webdriver_util.move_to_send_key(recharge_input,str(recharge_amount))
-    time.sleep(2)
+    _sleep_stop(2, store_name, webdriver_util.driver)
     """点击 Enter the Top-up Amount"""
     enter_the_top_up = _wait_for_visible_element_by_xpaths(webdriver_util.driver, ENTER_THE_TOP_UP_AMOUNT_FALLBACKS, timeout=15)
     if enter_the_top_up is None:
         page_context = _short_page_context(webdriver_util.driver)
         return False, f"{store_name}:输入金额后未找到确认金额按钮。{page_context}"
+    _check_stop(store_name, webdriver_util.driver)
     webdriver_util.move_to_click(enter_the_top_up)
-    time.sleep(2)
+    _sleep_stop(2, store_name, webdriver_util.driver)
     try:
         wait_for_recharge_principal(webdriver_util.driver, SITE_CODE, recharge_amount)
     except RechargePrincipalError as exc:
         return False, f"{store_name}: 充值广告费用一次校验异常。{exc}"
+    _check_stop(store_name, webdriver_util.driver)
     submit_btn = webdriver_util.find_element(By.XPATH, RECHARGE_SUBMIT)
+    _check_stop(store_name, webdriver_util.driver)
     webdriver_util.move_to_click(submit_btn)
-    time.sleep(2)
+    _sleep_stop(2, store_name, webdriver_util.driver)
     try:
         verify_amount2 = wait_for_recharge_principal(
             webdriver_util.driver, SITE_CODE, recharge_amount, checkout=True, timeout=25,
         )
     except RechargePrincipalError as exc:
         return False, f"{store_name}: 充值广告费用二次校验异常。{exc}"
+    _check_stop(store_name, webdriver_util.driver)
     vat_content = _get_optional_currency_text(webdriver_util.driver, VAT, default="-")
     payment_total_content = _wait_for_visible_text_by_xpaths(webdriver_util.driver, PAYMENT_TOTAL_FALLBACKS, timeout=10)
     if not payment_total_content:
@@ -1322,16 +1344,20 @@ def recharge_ads(webdriver_util:WebdriverUtil,store_name,recharge_amount):
     else:
         payment_total_content = _clean_currency_text(payment_total_content).strip()
 
+    _check_stop(store_name, webdriver_util.driver)
     payment_method_ok, payment_method_msg = _ensure_credit_card_payment_selected(webdriver_util, store_name)
     if not payment_method_ok:
         return False, payment_method_msg
 
+    _check_stop(store_name, webdriver_util.driver)
     card_ok, card_msg = _select_first_payoneer_card(webdriver_util, store_name)
     if not card_ok:
         return False, card_msg
 
+    _check_stop(store_name, webdriver_util.driver)
     print('开始提交')
     submit_btn = webdriver_util.find_element(By.XPATH, CONFIRM_BTN)
+    _check_stop(store_name, webdriver_util.driver)
     webdriver_util.move_to_click(submit_btn)
     # time.sleep(60)
     # security_ok, security_msg = _handle_security_verify(webdriver_util, store_name, recharge_amount, payment_total_content)
@@ -1365,18 +1391,22 @@ def recharge_ads(webdriver_util:WebdriverUtil,store_name,recharge_amount):
 
 def vn_shopee_ads_recharge(driver, store_name: str, output_path: str = ""):
     log.info(f"正在处理店铺: {store_name}")
+    _check_stop(store_name, driver)
     webdriver_util = WebdriverUtil(driver)
 
     if not _ensure_login(webdriver_util, store_name):
         _write_error(store_name, f"{store_name}: Shopee 登录异常")
         return
+    _check_stop(store_name, driver)
     # 首页活动弹层会盖住页面并让运营人员误以为脚本停住，跳转前先清理。
     close_alert(webdriver_util)
+    _check_stop(store_name, driver)
     if '仓发' not in store_name:
         # 跳转到 Shopee Ads
         if ads_wallet_url:
             webdriver_util.go_to(ads_wallet_url)
-            time.sleep(5)
+            _sleep_stop(5, store_name, driver)
+        _check_stop(store_name, driver)
         # 等待 Ads Credit 出现
         ads_credit_element, ads_credit, ads_credit_error = _wait_for_ads_credit(webdriver_util, store_name, timeout=30)
         if ads_credit_error:
@@ -1387,6 +1417,7 @@ def vn_shopee_ads_recharge(driver, store_name: str, output_path: str = ""):
             _write_error(store_name, ads_credit_error)
             return {"status": "failed", "message": ads_credit_error}
 
+        _check_stop(store_name, driver)
         try:
             is_recharges, recharge_amount, access_token, union_id, config_doc_id, config_sheet, row_count = prepare_verified_ads_budget(
                 webdriver_util=webdriver_util, store_name=store_name, site_code=SITE_CODE,
@@ -1400,6 +1431,7 @@ def vn_shopee_ads_recharge(driver, store_name: str, output_path: str = ""):
             return {"status": "failed", "message": message, "needs_review": True}
         if is_recharges:
             """开始执行充值操作"""
+            _check_stop(store_name, driver)
             if is_recharge_amount_below_minimum(recharge_amount, SITE_CODE):
                 msg = format_minimum_recharge_skip_message(SITE_CODE, store_name, recharge_amount)
                 msg = write_ads_result(dtd=dtd, access_token=access_token, union_id=union_id, doc_id=config_doc_id, sheet_name=config_sheet, row=row_count, store_name=store_name, site_code=SITE_CODE, message=msg, log=log)
@@ -1424,7 +1456,8 @@ def vn_shopee_ads_recharge(driver, store_name: str, output_path: str = ""):
         if ads_wallet_url:
             cangfa_ads_wallet_url = 'https://seller.shopee.cn/portal/marketing/pas/index'
             webdriver_util.go_to(cangfa_ads_wallet_url)
-            time.sleep(5)
+            _sleep_stop(5, store_name, driver)
+        _check_stop(store_name, driver)
         # 等待 Ads Credit 出现
         ads_credit_element, ads_credit, ads_credit_error = _wait_for_ads_credit(webdriver_util, store_name, timeout=30)
         if ads_credit_error:
@@ -1435,6 +1468,7 @@ def vn_shopee_ads_recharge(driver, store_name: str, output_path: str = ""):
             _write_error(store_name, ads_credit_error)
             return {"status": "failed", "message": ads_credit_error}
 
+        _check_stop(store_name, driver)
         try:
             is_recharges, recharge_amount, access_token, union_id, config_doc_id, config_sheet, row_count = prepare_verified_ads_budget(
                 webdriver_util=webdriver_util, store_name=store_name, site_code=SITE_CODE,
@@ -1448,6 +1482,7 @@ def vn_shopee_ads_recharge(driver, store_name: str, output_path: str = ""):
             return {"status": "failed", "message": message, "needs_review": True}
         if is_recharges:
             """开始执行充值操作"""
+            _check_stop(store_name, driver)
             if is_recharge_amount_below_minimum(recharge_amount, SITE_CODE):
                 msg = format_minimum_recharge_skip_message(SITE_CODE, store_name, recharge_amount)
                 msg = write_ads_result(dtd=dtd, access_token=access_token, union_id=union_id, doc_id=config_doc_id, sheet_name=config_sheet, row=row_count, store_name=store_name, site_code=SITE_CODE, message=msg, log=log)

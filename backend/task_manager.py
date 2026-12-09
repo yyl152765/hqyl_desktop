@@ -23,6 +23,9 @@ class TaskRecord:
     finished_at: str = ""
     context: dict[str, Any] = field(default_factory=dict)
     exclusive: bool = False
+    cancellable: bool = False
+    cancel_requested: bool = False
+    cancel_event: threading.Event | None = None
 
 
 class TaskManager:
@@ -53,8 +56,17 @@ class TaskManager:
         tool: str = "",
         context: dict[str, Any] | None = None,
         exclusive: bool = False,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
-        task = TaskRecord(id=uuid.uuid4().hex, name=name, tool=str(tool or ""), context=context or {}, exclusive=exclusive)
+        task = TaskRecord(
+            id=uuid.uuid4().hex,
+            name=name,
+            tool=str(tool or ""),
+            context=context or {},
+            exclusive=exclusive,
+            cancellable=cancel_event is not None,
+            cancel_event=cancel_event,
+        )
         with self._lock:
             active = [item for item in self._tasks.values() if item.status in {"pending", "running"}]
             if self._exclusive_operation or (active and (exclusive or any(item.exclusive for item in active))):
@@ -69,6 +81,24 @@ class TaskManager:
             raise
         return self.snapshot(task.id)
 
+    def request_stop(self, task_id: str) -> dict[str, Any]:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                return {"ok": False, "error": f"任务不存在: {task_id}"}
+            if not task.cancellable or task.cancel_event is None:
+                return {"ok": False, "error": "当前任务不支持停止运行"}
+            if task.status not in {"pending", "running"}:
+                return {**self.snapshot(task_id), "already_finished": True}
+            if not task.cancel_requested:
+                task.cancel_requested = True
+                task.cancel_event.set()
+                self._append_log(
+                    task_id,
+                    "已收到停止运行请求，将停止未提交支付的店铺；已提交支付的店铺会完成状态核验后结束。",
+                )
+            return self.snapshot(task_id)
+
     def snapshot(self, task_id: str) -> dict[str, Any]:
         with self._lock:
             task = self._tasks.get(task_id)
@@ -80,6 +110,8 @@ class TaskManager:
                 "name": task.name,
                 "tool": task.tool,
                 "status": task.status,
+                "cancellable": task.cancellable,
+                "stop_requested": task.cancel_requested,
                 "logs": list(task.logs),
                 "result": task.result,
                 "error": task.error,
@@ -110,7 +142,10 @@ class TaskManager:
                 task.result = result
                 task.finished_at = _now_text()
                 # A run can finish successfully while some requested files are unavailable.
-                if isinstance(result, dict) and result.get("execution_complete", result.get("is_complete")) is False:
+                if isinstance(result, dict) and result.get("stopped") is True:
+                    task.status = "stopped"
+                    task.logs.append(str(result.get("message") or "任务已停止"))
+                elif isinstance(result, dict) and result.get("execution_complete", result.get("is_complete")) is False:
                     task.status = "failed"
                     task.error = str(result.get("completion_message") or "结果不完整，仍有查询失败项")
                     task.logs.append(task.error)

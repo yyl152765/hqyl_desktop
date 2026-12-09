@@ -15,6 +15,7 @@ from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from util.stop_control import StopRequestedError, is_stop_requested, raise_if_stopped, sleep_or_stop
 
 
 def _safe_response_summary(response):
@@ -33,7 +34,7 @@ def _safe_response_summary(response):
 
 
 class LoadSuperBrowser:
-    def __init__(self, func_dict,pcfg,cfg,log):
+    def __init__(self, func_dict,pcfg,cfg,log,stop_event=None):
         self.is_windows = platform.system() == 'Windows'
         self.is_mac = platform.system() == 'Darwin'
         self.browser_config = cfg['ziniao']['browser']
@@ -47,6 +48,7 @@ class LoadSuperBrowser:
         self.version = self.browser_config['version']
         self.func_dict = func_dict
         self.log = log
+        self.stop_event = stop_event
         try:
             self.max_threads = max(int(pcfg.get('thread_num', 1) or 1), 1)
         except (TypeError, ValueError):
@@ -57,16 +59,22 @@ class LoadSuperBrowser:
     def load_super_browser(self):
         if not self.client_path or not os.path.isfile(self.client_path):
             raise FileNotFoundError("紫鸟客户端路径无效，请选择现有的客户端程序文件")
+        raise_if_stopped(self.stop_event, message="已收到停止运行请求，停止启动紫鸟客户端")
         self.log.info('======关闭紫鸟所有进程======')
         self.kill_process()
+        raise_if_stopped(self.stop_event, message="已收到停止运行请求，停止下载紫鸟驱动")
         self.log.info('======下载最新紫鸟驱动======')
         self.download_driver()
+        raise_if_stopped(self.stop_event, message="已收到停止运行请求，停止启动紫鸟客户端")
         self.log.info('======启动客户端======')
         self.start_browser()
+        raise_if_stopped(self.stop_event, message="已收到停止运行请求，停止更新紫鸟内核")
         self.log.info("======更新内核======")
         self.update_core()
+        raise_if_stopped(self.stop_event, message="已收到停止运行请求，停止获取店铺列表")
         self.log.info("======获取店铺列表======")
         browser_list = self.get_browser_list()
+        raise_if_stopped(self.stop_event, message="已收到停止运行请求，已停止后续充值")
         if not browser_list:
             self.log.warning("======获取店铺列表为空======")
         return browser_list
@@ -228,7 +236,9 @@ class LoadSuperBrowser:
             else:
                 raise RuntimeError("operation aborted")
             subprocess.Popen(cmd)
-            time.sleep(5)
+            sleep_or_stop(5, self.stop_event, message="已收到停止运行请求，停止等待紫鸟客户端启动")
+        except StopRequestedError:
+            raise
         except Exception as exc:
             self.log.error(
                 "start browser process failed: error_type=%s",
@@ -269,11 +279,12 @@ class LoadSuperBrowser:
         }
         data.update(self.user_info)
         while True:
+            raise_if_stopped(self.stop_event, message="已收到停止运行请求，停止更新紫鸟内核")
             result = self.send_http(data)
             self.log.info("updateCore response: %s", _safe_response_summary(result))
             if result is None:
                 self.log.info("等待客户端启动...")
-                time.sleep(2)
+                sleep_or_stop(2, self.stop_event, message="已收到停止运行请求，停止等待客户端启动")
                 continue
             if result.get("statusCode") is None or result.get("statusCode") == -10003:
                 self.log.info("当前版本不支持此接口，请升级客户端")
@@ -283,7 +294,7 @@ class LoadSuperBrowser:
                 return
             else:
                 self.log.info("等待更新内核: %s", _safe_response_summary(result))
-                time.sleep(2)
+                sleep_or_stop(2, self.stop_event, message="已收到停止运行请求，停止等待更新内核")
 
     def get_browser_list(self) -> list:
         """
@@ -384,7 +395,7 @@ class LoadSuperBrowser:
                 driver.execute_script("window.stop();")
             except Exception:
                 pass
-        time.sleep(6)
+        sleep_or_stop(6, self.stop_event, driver=driver, message="已收到停止运行请求，停止加载店铺主页")
 
     def open_portal_path(self, driver, launcher_page, path):
         if not path:
@@ -408,7 +419,7 @@ class LoadSuperBrowser:
                 driver.execute_script("window.stop();")
             except Exception:
                 pass
-        time.sleep(6)
+        sleep_or_stop(6, self.stop_event, driver=driver, message="已收到停止运行请求，停止加载页面")
 
     def open_store(self, store_info, isWebDriverReadOnlyMode=0, isprivacy=0, isHeadless=0, cookieTypeSave=0,jsInfo=""):
         if not store_info:
@@ -579,7 +590,14 @@ class LoadSuperBrowser:
         store_name = browser.get("browserName")
         max_reopen_attempts = 3
 
+        if is_stop_requested(self.stop_event):
+            self.log.info(f"{store_name}: 已收到停止运行请求，跳过打开店铺")
+            return
+
         for attempt in range(1, max_reopen_attempts + 1):
+            if is_stop_requested(self.stop_event):
+                self.log.info(f"{store_name}: 已收到停止运行请求，跳过打开店铺")
+                return
             store_id = browser.get('browserOauth')
             driver = None
             should_restore_window = False
@@ -593,6 +611,9 @@ class LoadSuperBrowser:
                 store_id = ret_json.get("browserOauth")
                 if store_id is None:
                     store_id = ret_json.get("browserId")
+                if is_stop_requested(self.stop_event):
+                    self.log.info(f"{store_name}: 已收到停止运行请求，停止连接并准备关闭店铺")
+                    return
                 # 使用驱动实例开启会话
                 driver = self.get_driver(ret_json)
                 if driver is None:
@@ -607,11 +628,15 @@ class LoadSuperBrowser:
 
                 # 获取ip检测页地址
                 driver._ziniao_loader = self
+                driver._ziniao_stop_event = self.stop_event
                 driver._ziniao_browser_oauth = browser.get('browserOauth')
                 driver._ziniao_current_store_id = store_id
                 driver._ziniao_store_name = store_name
                 driver._ziniao_attempt_index = attempt
                 driver._ziniao_max_reopen_attempts = max_reopen_attempts
+                if is_stop_requested(self.stop_event):
+                    self.log.info(f"{store_name}: 已收到停止运行请求，跳过执行脚本")
+                    return
                 ip_check_url = ret_json.get("ipDetectionPage")
                 if not ip_check_url:
                     self.log.error("ip检测页地址为空，请升级紫鸟浏览器到最新版")
@@ -620,27 +645,45 @@ class LoadSuperBrowser:
                 # 设置元素查找等待时间-全局隐式等待
                 driver.implicitly_wait(60)
                 self._move_window_offscreen(driver, store_name)
+                if is_stop_requested(self.stop_event):
+                    self.log.info(f"{store_name}: 已收到停止运行请求，停止执行 IP 检测")
+                    return
                 ip_usable = self.open_ip_check(driver, ip_check_url)
+                if is_stop_requested(self.stop_event):
+                    self.log.info(f"{store_name}: 已收到停止运行请求，停止打开店铺平台主页")
+                    return
                 if ip_usable:
                     self.log.info("ip检测通过，打开店铺平台主页")
                     self.open_launcher_page(driver, ret_json.get("launcherPage"))
+                    if is_stop_requested(self.stop_event):
+                        self.log.info(f"{store_name}: 已收到停止运行请求，停止执行任务")
+                        return
                     # 打开店铺平台主页后进行后续自动化操作
                     self.log.info(f"=====进行脚本执行：{store_name}=====")
                     download_path = ret_json.get("downloadPath")
                     if not download_path.endswith('/') and not download_path.endswith('\\'):
                         download_path = download_path + '\\'
                     for task_name in self.task_list:
+                        if is_stop_requested(self.stop_event):
+                            self.log.info(f"{store_name}: 已收到停止运行请求，跳过任务 {task_name}")
+                            break
                         func = self.func_dict.get(task_name)
                         if func:
                             self.log.info(f"开始执行任务：{task_name}")
                             result = func(driver, store_name, download_path)
                             status = str(result.get("status") or "").lower() if isinstance(result, dict) else ""
                             if status == "reopen_store":
+                                if is_stop_requested(self.stop_event):
+                                    self.log.info(f"{store_name}: 已收到停止运行请求，不再重开店铺")
+                                    break
                                 reopen_requested = True
                                 self.log.warning(
                                     f"{store_name}: 任务要求关闭店铺后重新打开，"
                                     f"当前第 {attempt}/{max_reopen_attempts} 次"
                                 )
+                                break
+                            if status in {"stopped", "skipped_stopped"}:
+                                self.log.info(f"{store_name}: 任务已停止")
                                 break
                             if status == "failed":
                                 should_restore_window = True
@@ -652,6 +695,9 @@ class LoadSuperBrowser:
                 else:
                     self.log.error("ip检测不通过，请检查")
                     should_restore_window = True
+            except StopRequestedError:
+                should_restore_window = False
+                self.log.info(f"{store_name}: 已按停止请求终止当前店铺操作")
             except (Exception, SystemExit) as exc:
                 should_restore_window = True
                 self.log.error(
@@ -677,8 +723,12 @@ class LoadSuperBrowser:
                 if driver is not None:
                     self.quit_driver_safely(driver, store_name)
 
-            if reopen_requested and attempt < max_reopen_attempts:
-                time.sleep(2)
+            if reopen_requested and attempt < max_reopen_attempts and not is_stop_requested(self.stop_event):
+                try:
+                    sleep_or_stop(2, self.stop_event, message=f"{store_name}: 已收到停止运行请求，不再重开店铺")
+                except StopRequestedError:
+                    self.log.info(f"{store_name}: 已收到停止运行请求，不再重开店铺")
+                    return
                 continue
             return
 

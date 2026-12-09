@@ -200,7 +200,7 @@ from backend.update_service import (
 )
 
 
-APP_VERSION = "1.0.41"
+APP_VERSION = "1.0.42"
 APP_NAME = "寰球云联自动化平台"
 
 
@@ -3454,12 +3454,35 @@ class AppBridge:
             (s["name"] for s in get_site_options_list() if s["code"] == job.site_code),
             job.site_code,
         )
+        stop_event = threading.Event()
 
         def runner(progress):
-            result = run_shopee_ads_recharge(job, progress)
+            result = run_shopee_ads_recharge(job, progress, stop_event=stop_event)
             return result
 
-        return self.tasks.start(f"Shopee{site_name}广告充值", runner, tool="shopee_ads")
+        return self.tasks.start(
+            f"Shopee{site_name}广告充值",
+            runner,
+            tool="shopee_ads",
+            cancel_event=stop_event,
+        )
+
+    @requires_internal_runtime
+    def stop_shopee_ads_recharge(self, task_id: str = "") -> dict[str, Any]:
+        """请求停止当前 Shopee 广告充值任务（仅停止未提交支付的店铺）。"""
+        tid = str(task_id or "").strip()
+        if not tid:
+            latest = self.tasks.latest_snapshot("shopee_ads")
+            if latest.get("ok") and latest.get("status") in {"pending", "running"}:
+                tid = str(latest.get("id") or "").strip()
+            else:
+                return {"ok": False, "error": "当前没有运行中的广告充值任务"}
+        snapshot = self.tasks.snapshot(tid)
+        if not snapshot.get("ok"):
+            return snapshot
+        if snapshot.get("tool") != "shopee_ads":
+            return {"ok": False, "error": "目标任务不是广告充值任务"}
+        return self.tasks.request_stop(tid)
 
     @requires_internal_runtime
     def start_lazada_withdrawal_statistics(self, payload: dict[str, Any]) -> dict[str, Any]:

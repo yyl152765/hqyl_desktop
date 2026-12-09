@@ -15,6 +15,7 @@ from psycopg2.extras import RealDictCursor
 
 from util import yingdao_util, database_credentials
 from util.dingtalk_message_util import send_text_msg
+from util.stop_control import StopRequestedError, raise_if_stopped, sleep_or_stop
 from util.webdriver_util import WebdriverUtil
 from implement.shopee.ads_recharge_rules import SITE_BALANCE_SUCCESS_TOLERANCE
 
@@ -138,10 +139,14 @@ def _read_balance_before_with_retries(
     timeout: int = BALANCE_BEFORE_CHECK_TIMEOUT_SECONDS,
     retry_delay_seconds: int = BALANCE_BEFORE_RETRY_DELAY_SECONDS,
     log: Any = None,
+    stop_event: threading.Event | None = None,
 ) -> Decimal | None:
     last_error = ""
     total_attempts = max(int(attempts or 1), 1)
+    driver = getattr(webdriver_util, "driver", None)
+    stop_message = f"{store_name}: 已收到停止运行请求，未提交支付"
     for attempt in range(1, total_attempts + 1):
+        raise_if_stopped(stop_event, driver=driver, module=recharge_module, message=stop_message)
         try:
             _, balance, balance_error = recharge_module._wait_for_ads_credit(
                 webdriver_util,
@@ -151,6 +156,8 @@ def _read_balance_before_with_retries(
             if not balance_error:
                 return decimal_amount(balance)
             last_error = str(balance_error)
+        except StopRequestedError:
+            raise
         except Exception as exc:
             last_error = str(exc)
 
@@ -159,19 +166,25 @@ def _read_balance_before_with_retries(
         if attempt >= total_attempts:
             break
 
+        raise_if_stopped(stop_event, driver=driver, module=recharge_module, message=stop_message)
         try:
             recharge_module.close_alert(webdriver_util)
         except Exception:
             pass
         try:
-            driver = getattr(webdriver_util, "driver", None)
             if driver is not None:
                 driver.refresh()
         except Exception as refresh_exc:
             if log:
                 log.warning(f"{store_name}: 刷新广告余额页失败，继续重试: {refresh_exc}")
         if retry_delay_seconds > 0:
-            time.sleep(retry_delay_seconds)
+            sleep_or_stop(
+                retry_delay_seconds,
+                stop_event,
+                driver=driver,
+                module=recharge_module,
+                message=stop_message,
+            )
 
     if log:
         log.warning(f"{store_name}: 充值前读取广告余额最终失败，继续执行额度校验: {last_error}")
@@ -429,6 +442,7 @@ def install_recharge_quota_guard(
     site_code: str,
     enable_quota_limit: bool,
     log: Any = None,
+    stop_event: threading.Event | None = None,
 ) -> RechargeGuardContext:
     original_recharge_ads = recharge_module.recharge_ads
     guard_context = RechargeGuardContext(recharge_module, original_recharge_ads, {})
@@ -437,14 +451,19 @@ def install_recharge_quota_guard(
         amount_dec = decimal_amount(recharge_amount)
         balance_before = None
         reservation = None
+        driver = getattr(webdriver_util, "driver", None)
+        stop_message = f"{store_name}: 已收到停止运行请求，未提交支付"
         try:
+            raise_if_stopped(stop_event, driver=driver, module=recharge_module, message=stop_message)
             balance_before = _read_balance_before_with_retries(
                 recharge_module,
                 webdriver_util,
                 store_name,
                 log=log,
+                stop_event=stop_event,
             )
 
+            raise_if_stopped(stop_event, driver=driver, module=recharge_module, message=stop_message)
             reservation = reserve_quota(site_code, amount_dec, enable_quota_limit=enable_quota_limit)
             guard_context.put(
                 store_name,
@@ -455,8 +474,10 @@ def install_recharge_quota_guard(
                     "quota_reserved": bool(reservation and reservation.enabled),
                 },
             )
+            raise_if_stopped(stop_event, driver=driver, module=recharge_module, message=stop_message)
             return original_recharge_ads(webdriver_util, store_name, recharge_amount)
         except Exception:
+            guard_context.pop(store_name)
             if reservation:
                 try:
                     release_quota(reservation)

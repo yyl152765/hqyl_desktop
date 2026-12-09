@@ -548,8 +548,13 @@ const HQYL = (() => {
     }
     if (state.page && typeof state.page.onTaskUpdate === "function") state.page.onTaskUpdate(task);
     if (task.status === "running" || task.status === "pending") {
-      setBadge("running", "运行中");
-      if ($("statusText")) $("statusText").textContent = "任务运行中";
+      if (task.stop_requested) {
+        setBadge("pending", "停止中");
+        if ($("statusText")) $("statusText").textContent = "正在停止任务，未提交支付的店铺将立即跳过";
+      } else {
+        setBadge("running", "运行中");
+        if ($("statusText")) $("statusText").textContent = "任务运行中";
+      }
       setRunning(true);
       return;
     }
@@ -564,6 +569,10 @@ const HQYL = (() => {
           : "任务已完成";
       }
       if (state.page && typeof state.page.applyResult === "function") state.page.applyResult(task.result || {});
+    } else if (task.status === "stopped") {
+      if (task.result && state.page && typeof state.page.applyResult === "function") state.page.applyResult(task.result);
+      setBadge("stopped", "已停止");
+      if ($("statusText")) $("statusText").textContent = (task.result && task.result.message) || "任务已手动停止";
     } else if (task.status === "failed") {
       if (task.result && state.page && typeof state.page.applyResult === "function") state.page.applyResult(task.result);
       const incomplete = task.result && task.result.is_complete === false;
@@ -578,7 +587,11 @@ const HQYL = (() => {
     if (!summary || !task || !task.ok) return;
     if (task.result?.preview) { summary.textContent = "界面演示 · 未处理真实文件"; return; }
     if (task.status === "running" || task.status === "pending") {
-      summary.textContent = `${task.name || "后台任务"}运行中`;
+      summary.textContent = task.stop_requested
+        ? `${task.name || "后台任务"}停止中`
+        : `${task.name || "后台任务"}运行中`;
+    } else if (task.status === "stopped") {
+      summary.textContent = `${task.name || "最近任务"}已停止`;
     } else if (task.status === "success") {
       if (task.tool === "shopee_id_monthly_invoice" && task.result?.status === "complete_with_unavailable") {
         summary.textContent = `${task.name || "最近任务"}已完成，可补查税票`;
@@ -600,7 +613,7 @@ const HQYL = (() => {
       if (state.taskId !== requestedTaskId) return;
       if (typeof state.page?.taskContextFilter === "function" && !state.page.taskContextFilter(task.context || {})) { stopPolling(); return; }
       renderTask(task);
-      if (task.status === "success" || task.status === "failed") stopPolling();
+      if (task.status === "success" || task.status === "failed" || task.status === "stopped") stopPolling();
     } catch (error) {
       if (state.taskId !== requestedTaskId) return;
       appendLog(error.message || String(error));
@@ -899,7 +912,7 @@ const HQYL = (() => {
       return { ...defaults, ...saved };
     };
     return {
-      async get_app_info() { return { ok: true, app: { name: "寰球云联自动化平台", version: "1.0.41" }, date_range: { start_date: "2026-06-01", end_date: "2026-06-23" }, settings: { output_dir: "C:\\Users\\Demo\\Desktop", vietnam_last_manifest_path: previewVietnamManifest ? previewManifestPath : "", rows_per_page: 500, update_manifest_url: "", captcha_username: "preview-user", captcha_password_configured: true, dingtalk: { app_key_configured: true, app_key_masked: "din****key", app_secret_configured: true, user_count: 1, operator_names: ["王小妹"] }, sales_group_ids: ["preview-group"], income_expense_category_ids: [], income_expense_warehouse_keys: [] }, account_state: accountState(), mabang_order_weight_export: { start_time: previousMonthEnd.slice(0, 7) + "-01 00:00:00", end_time: previousMonthEnd + " 23:59:59", output_dir: previewScopedDirs("mabang_order_weight_export").output_dir }, group_sales_report: { groups: [{ id: "preview-group", name: "示例小组" }] }, warehouse_sales_export: { month_range: { start_month: "2026-06", end_month: "2026-11" }, categories: [], warehouses: [], output_dir: previewScopedDirs("warehouse_sales_export").output_dir }, mabang_income_expense_report: { date_range: { start_date: "2026-07-01", end_date: "2026-07-31" }, categories: [{ id: "1038955", name: "lazada菲律宾", mabang_name: "lazada菲律宾" }], warehouses: [{ key: "1091307", name: "实速通", warehouse_ids: ["1091307"], mabang_names: ["莫斯科五号仓-实速通"], note: "" }, { key: "1100204", name: "印尼雅仓海外仓", warehouse_ids: ["1100204"], mabang_names: ["ID8803-雅仓海外仓"], note: "" }, { key: "1100500", name: "菲律宾雅仓海外仓", warehouse_ids: ["1100500"], mabang_names: ["PH8807-雅仓海外仓"], note: "" }, { key: "1096191", name: "马来雅仓海外仓", warehouse_ids: ["1096191"], mabang_names: ["MY8805-雅仓海外仓"], note: "" }] } }; },
+      async get_app_info() { return { ok: true, app: { name: "寰球云联自动化平台", version: "1.0.42" }, date_range: { start_date: "2026-06-01", end_date: "2026-06-23" }, settings: { output_dir: "C:\\Users\\Demo\\Desktop", vietnam_last_manifest_path: previewVietnamManifest ? previewManifestPath : "", rows_per_page: 500, update_manifest_url: "", captcha_username: "preview-user", captcha_password_configured: true, dingtalk: { app_key_configured: true, app_key_masked: "din****key", app_secret_configured: true, user_count: 1, operator_names: ["王小妹"] }, sales_group_ids: ["preview-group"], income_expense_category_ids: [], income_expense_warehouse_keys: [] }, account_state: accountState(), mabang_order_weight_export: { start_time: previousMonthEnd.slice(0, 7) + "-01 00:00:00", end_time: previousMonthEnd + " 23:59:59", output_dir: previewScopedDirs("mabang_order_weight_export").output_dir }, group_sales_report: { groups: [{ id: "preview-group", name: "示例小组" }] }, warehouse_sales_export: { month_range: { start_month: "2026-06", end_month: "2026-11" }, categories: [], warehouses: [], output_dir: previewScopedDirs("warehouse_sales_export").output_dir }, mabang_income_expense_report: { date_range: { start_date: "2026-07-01", end_date: "2026-07-31" }, categories: [{ id: "1038955", name: "lazada菲律宾", mabang_name: "lazada菲律宾" }], warehouses: [{ key: "1091307", name: "实速通", warehouse_ids: ["1091307"], mabang_names: ["莫斯科五号仓-实速通"], note: "" }, { key: "1100204", name: "印尼雅仓海外仓", warehouse_ids: ["1100204"], mabang_names: ["ID8803-雅仓海外仓"], note: "" }, { key: "1100500", name: "菲律宾雅仓海外仓", warehouse_ids: ["1100500"], mabang_names: ["PH8807-雅仓海外仓"], note: "" }, { key: "1096191", name: "马来雅仓海外仓", warehouse_ids: ["1096191"], mabang_names: ["MY8805-雅仓海外仓"], note: "" }] } }; },
       async get_latest_task_status(tool) { return tasks[tool] || { ok: false, empty: true }; },
       async get_task_status(id) { return Object.values(tasks).find((task) => task.id === id) || { ok: false, error: "任务不存在" }; },
       async get_lazada_campaign_download_info() {
@@ -1210,6 +1223,17 @@ const HQYL = (() => {
       },
       async start_mabang_warehouse_permission_batch(payload) { const names = Array.isArray(payload.employee_names) ? payload.employee_names : []; const added = Array.isArray(payload.warehouse_ids) ? payload.warehouse_ids.length : 0; const permissionTypes = Array.isArray(payload.permission_types) ? payload.permission_types : ["product", "order", "warehouse"]; const labels = { product: "查看商品", order: "查看订单", warehouse: "查看仓库" }; const rows = names.slice(0, Math.max(1, names.length - 1)).map((name, index) => ({ input_name: name, employee_id: String(1117519 + index), employee_name: name, mobile: `1380000000${index}`, department: "运营部", status: "success", added_count: added, product_added_count: permissionTypes.includes("product") ? added : 0, order_added_count: permissionTypes.includes("order") ? added : 0, warehouse_added_count: permissionTypes.includes("warehouse") ? added : 0, message: permissionTypes.map((type) => `${labels[type]}补齐 ${added} 个`).join("；") })); return startPreviewTask("mabang_warehouse_permission_batch", { mode: "batch", employee_count: rows.length, success_count: rows.length, skipped_count: 0, failed_count: 0, permission_types: permissionTypes, rows }); },
       async start_shopee_ads_recharge() { return startPreviewTask("shopee_ads", { matched_store_count: 2, processed_store_count: 2, output_dir: "C:\\Preview" }); },
+      async stop_shopee_ads_recharge(taskId = "") {
+        const current = tasks.shopee_ads;
+        if (!current || (taskId && current.id !== taskId) || (current.status !== "running" && current.status !== "pending")) {
+          return { ok: false, error: "当前没有运行中的广告充值任务" };
+        }
+        current.stop_requested = true;
+        current.status = "stopped";
+        current.result = { ...(current.result || {}), stopped: true, message: "已手动停止运行" };
+        current.logs = [...(current.logs || []), "已收到停止运行请求，任务已停止"];
+        return current;
+      },
       async get_lazada_ads_monthly_info() {
         return {
           ok: true,

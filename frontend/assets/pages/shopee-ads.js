@@ -1,6 +1,21 @@
 (() => {
   const $ = HQYL.$;
   let outputDir = "";
+  let activeTaskId = "";
+  let taskRunning = false;
+  let stopRequested = false;
+
+  function updateStopButton() {
+    const button = $("shopeeAdsStopBtn");
+    if (!button) return;
+    if (taskRunning && stopRequested) {
+      button.disabled = true;
+      button.textContent = "正在停止...";
+      return;
+    }
+    button.disabled = !(taskRunning && (activeTaskId || HQYL.state.taskId));
+    button.textContent = "停止运行";
+  }
 
   function storeCount() {
     return $("shopeeAdsStores").value.split(/\r?\n/).filter((line) => line.trim()).length;
@@ -57,6 +72,24 @@
     });
   }
 
+  async function stopRecharge() {
+    if (!taskRunning || stopRequested) return;
+    stopRequested = true;
+    updateStopButton();
+    try {
+      const targetTaskId = activeTaskId || HQYL.state.taskId || "";
+      const result = await HQYL.api().stop_shopee_ads_recharge(targetTaskId);
+      if (!result || !result.ok) {
+        throw new Error((result && result.error) || "停止任务失败");
+      }
+      HQYL.showToast("已发送停止请求，将停止未提交支付的店铺");
+    } catch (error) {
+      stopRequested = false;
+      updateStopButton();
+      HQYL.showToast(error.message || String(error));
+    }
+  }
+
   async function saveConfig() {
     try {
       const result = await HQYL.api().save_shopee_ads_config(payload(HQYL.activeAccount("ziniao")));
@@ -98,6 +131,7 @@
       outputDir = (info.settings || {}).output_dir || "";
       await refreshPaths(false);
       $("shopeeAdsForm").addEventListener("submit", (event) => { event.preventDefault(); runRecharge(); });
+      $("shopeeAdsStopBtn").addEventListener("click", stopRecharge);
       $("shopeeAdsMode").addEventListener("change", updateStoreInputHint);
       $("shopeeAdsStores").addEventListener("input", updateStoreCount);
       $("shopeeAdsSaveBtn").addEventListener("click", saveConfig);
@@ -107,11 +141,23 @@
       $("shopeeAdsOpenLogBtn").addEventListener("click", () => HQYL.openOutput(outputDir));
       updateStoreInputHint();
       updateStoreCount();
+      updateStopButton();
+    },
+    onTaskUpdate(task) {
+      taskRunning = task.status === "running" || task.status === "pending";
+      activeTaskId = taskRunning ? (task.id || activeTaskId) : "";
+      stopRequested = taskRunning ? Boolean(task.stop_requested) : false;
+      updateStopButton();
     },
     setRunning(running) {
+      taskRunning = Boolean(running);
       ["shopeeAdsRunBtn", "shopeeAdsSaveBtn", "shopeeAdsRefreshBtn", "chooseClientPathBtn", "chooseDriverPathBtn", "shopeeAdsPaymentCardType", "shopeeAdsSmsMode"].forEach((id) => { $(id).disabled = running; });
+      updateStopButton();
     },
     resetResult() {
+      activeTaskId = "";
+      stopRequested = false;
+      updateStopButton();
       updateStoreCount();
       $("shopeeAdsOpenLogBtn").disabled = true;
     },
