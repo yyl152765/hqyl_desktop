@@ -1140,13 +1140,13 @@ def _wait_for_payment_result(driver, timeout=180):
 import math
 """充值操作"""
 def recharge_ads(webdriver_util:WebdriverUtil,store_name,recharge_amount):
-    _check_stop(store_name, webdriver_util.driver)
     try:
         recharge_amount = int(parse_shopee_money(recharge_amount, SITE_CODE))
     except ShopeeMoneyParseError:
         return False, f"{store_name}: 充值金额格式无效，停止充值。"
     if recharge_amount <= 0:
         return False, f"{store_name}: 充值金额必须大于零。"
+    _check_stop(store_name, webdriver_util.driver)
     """点击top_up"""
     close_alert(webdriver_util)
     _check_stop(store_name, webdriver_util.driver)

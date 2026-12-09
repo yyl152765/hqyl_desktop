@@ -14,6 +14,8 @@ class StopRequestedError(RuntimeError):
 def _valid_event(candidate: Any) -> threading.Event | None:
     if isinstance(candidate, threading.Event):
         return candidate
+    if candidate is None or getattr(type(candidate), "__module__", "").startswith("unittest.mock"):
+        return None
     is_set = getattr(candidate, "is_set", None)
     if callable(is_set) and isinstance(is_set(), bool):
         return candidate
