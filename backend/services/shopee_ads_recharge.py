@@ -5,8 +5,10 @@ from __future__ import annotations
 from backend.build_profile import require_dependency
 
 import importlib
+import re
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from types import ModuleType
 from typing import Any, Callable
 
@@ -37,6 +39,39 @@ SITE_OPTIONS: tuple[ShopeeAdsSite, ...] = (
 )
 
 SITE_BY_CODE: dict[str, ShopeeAdsSite] = {s.code: s for s in SITE_OPTIONS}
+
+_STORE_COUNTRY_MARKERS = {
+    "id": r"印尼|印度尼西亚|indonesia|(?<![a-z])id(?![a-z])",
+    "th": r"泰国|thailand|(?<![a-z])th(?![a-z])",
+    "ph": r"菲律宾|philippines|(?<![a-z])ph(?![a-z])",
+    "vn": r"越南|viet\s?nam|(?<![a-z])vn(?![a-z])",
+    "my": r"马来|malaysia|(?<![a-z])my(?![a-z])",
+    "other": r"新加坡|台湾|巴西|墨西哥|哥伦比亚|智利|singapore|taiwan|brazil|mexico|colombia|chile|(?<![a-z])(?:sg|tw|br|mx|co|cl)(?![a-z])",
+}
+
+
+def _is_site_store(store: dict[str, str], site_code: str) -> bool:
+    platform = store["platform_name"]
+    if not re.search(r"shopee|虾皮", platform, re.IGNORECASE):
+        return False
+    country_text = f"{platform} {store['store_name']}"
+    countries = {code for code, pattern in _STORE_COUNTRY_MARKERS.items()
+                 if re.search(pattern, country_text, re.IGNORECASE)}
+    return countries == {site_code}
+
+
+def selectable_ads_stores(site_code: str, stores: list[dict[str, str]]) -> list[dict[str, str]]:
+    _get_site(site_code)
+    site_stores = [store for store in stores if _is_site_store(store, site_code)]
+    name_counts: dict[str, int] = {}
+    for store in site_stores:
+        name = store["store_name"]
+        name_counts[name] = name_counts.get(name, 0) + 1
+    return sorted(
+        (store for store in site_stores if name_counts[store["store_name"]] == 1),
+        key=lambda store: store["store_name"].casefold(),
+    )
+
 
 # 统一的常量（所有站点相同）
 MIN_CONCURRENT_STORES = 1
@@ -96,6 +131,7 @@ class ShopeeAdsRechargeQuery:
     sync_database: bool = True
     client_path: str = ""
     webdriver_path: str = ""
+    selected_stores: tuple[dict[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -214,6 +250,41 @@ def parse_custom_recharge_items(value: Any) -> list[dict[str, str]]:
 # 验证
 # ---------------------------------------------------------------------------
 
+def _parse_store_selection(
+    value: Any, site_code: str, recharge_mode: str
+) -> tuple[tuple[dict[str, str], ...], list[dict[str, str]]]:
+    if not isinstance(value, list) or not value:
+        raise ValueError("请至少勾选一家充值店铺")
+    selected = []
+    custom_items = []
+    seen_ids = set()
+    seen_names = set()
+    for item in value:
+        if not isinstance(item, dict):
+            raise ValueError("所选店铺无效，请重新加载列表")
+        store = {key: str(item.get(key) or "").strip() for key in ("store_id", "store_name", "platform_name")}
+        store_id = store["store_id"]
+        name = store["store_name"]
+        if not store_id.isdecimal() or not name or not _is_site_store(store, site_code):
+            raise ValueError("所选店铺缺少稳定 ID 或与充值站点不符，请重新加载列表")
+        if store_id in seen_ids or name in seen_names:
+            raise ValueError("所选店铺存在重复 ID 或名称，请重新加载列表")
+        seen_ids.add(store_id)
+        seen_names.add(name)
+        selected.append(store)
+        if recharge_mode == "custom":
+            amount = str(item.get("amount") or "").strip()
+            try:
+                number = Decimal(amount)
+                valid = number.is_finite() and number > 0 and bool(re.fullmatch(r"\d+(?:\.\d+)?", amount))
+            except InvalidOperation:
+                valid = False
+            if not valid:
+                raise ValueError(f"请为「{name}」填写有效的正数充值金额")
+            custom_items.append({"store_name": name, "amount": amount})
+    return tuple(selected), custom_items
+
+
 def validate_shopee_ads_payload(payload: dict[str, Any]) -> ShopeeAdsRechargeQuery:
     """校验前端传来的充值参数，返回不可变 Query 对象。"""
     site_code = str(payload.get("site_code") or "").strip()
@@ -234,7 +305,11 @@ def validate_shopee_ads_payload(payload: dict[str, Any]) -> ShopeeAdsRechargeQue
 
     raw_stores = payload.get("store_names")
     raw_custom = payload.get("custom_recharge_items")
-    if recharge_mode == "custom":
+    selected_stores = ()
+    if "selected_stores" in payload:
+        selected_stores, custom_items = _parse_store_selection(payload["selected_stores"], site_code, recharge_mode)
+        store_names = tuple(store["store_name"] for store in selected_stores)
+    elif recharge_mode == "custom":
         custom_items = parse_custom_recharge_items(raw_custom or raw_stores)
         if not custom_items:
             raise ValueError("自定义模式下请输入店铺名称和金额，每行一个")
@@ -286,6 +361,7 @@ def validate_shopee_ads_payload(payload: dict[str, Any]) -> ShopeeAdsRechargeQue
         sync_database=sync_database,
         client_path=client_path,
         webdriver_path=webdriver_path,
+        selected_stores=selected_stores,
     )
 
 
@@ -360,6 +436,8 @@ def run_shopee_ads_recharge(
     )
     setattr(settings, "payment_card_type", job.payment_card_type)
     setattr(settings, "sms_verification_required", job.sms_verification_required)
+    if job.selected_stores:
+        setattr(settings, "selected_stores", [dict(store) for store in job.selected_stores])
     setattr(settings, "dingtalk_doc_credentials", dingtalk_doc_credentials)
     business_settings = private_site_settings(job.site_code)
     setattr(settings, "private_site_settings", business_settings)

@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Shopee 广告充值</title>
     <link rel="icon" type="image/png" href="../assets/logo.png" />
-    <link rel="stylesheet" href="../assets/app.css?v=20260623-log-panel" />
+    <link rel="stylesheet" href="../assets/app.css?v=20260623-log-panel-20261211-shopee-ads-stores" />
   </head>
   <body>
     <div class="app-shell">
@@ -20,7 +20,7 @@
         </section>
         <section class="layout-grid">
           <form id="shopeeAdsForm" class="surface form-surface">
-            <div class="section-head"><div><h2>Shopee 广告充值</h2><p>选择站点后填写紫鸟账号和店铺名单，执行广告充值。</p></div><span class="section-badge">紫鸟流程</span></div>
+            <div class="section-head"><div><h2>Shopee 广告充值</h2><p>选择充值站点和要处理的店铺。</p></div><span class="section-badge">紫鸟流程</span></div>
             <div class="flow-account-bar">
               <span class="flow-account-icon ziniao-icon">Z</span><span class="flow-account-copy"><small>本次运行账号</small><strong data-active-account-name data-vendor="ziniao">尚未绑定紫鸟账号</strong></span>
               <a class="account-link-button" href="settings.html?focus=ziniao">管理账号</a>
@@ -28,7 +28,16 @@
             <div class="form-grid ads-form-main">
               <label><span>充值站点</span><select id="shopeeAdsSite"></select></label>
               <label><span>充值方式</span><select id="shopeeAdsMode"><option value="sheet">按钉钉表金额</option><option value="custom">自定义金额</option></select></label>
-              <label class="store-field"><span>店铺名称 <small id="storeInputHint">每行一个店铺名称</small></span><textarea id="shopeeAdsStores" spellcheck="false" placeholder="店铺名称，每行一个&#10;自定义模式：每行 店铺名称 金额"></textarea></label>
+              <label class="store-field"><span>选择店铺方式</span><select id="shopeeAdsStoreSource"><option value="manual">手动填写</option><option value="catalog">从紫鸟店铺列表勾选</option></select></label>
+              <label id="shopeeAdsManualStores" class="store-field"><span>店铺名称 <small id="storeInputHint">每行一个店铺名称</small></span><textarea id="shopeeAdsStores" spellcheck="false" placeholder="店铺名称，每行一个&#10;自定义模式：每行 店铺名称 金额"></textarea></label>
+              <div id="shopeeAdsStorePicker" class="store-field ads-store-picker" hidden>
+                <div class="input-action">
+                  <input id="shopeeAdsStoreSearch" type="search" placeholder="搜索店铺名称或 ID" aria-label="搜索店铺名称或 ID" />
+                  <button id="shopeeAdsListStoresBtn" class="secondary" type="button">加载店铺</button>
+                </div>
+                <p id="shopeeAdsStoreSummary" role="status"></p>
+                <div id="shopeeAdsStoreList" class="ads-store-list" aria-label="可勾选的充值店铺" hidden></div>
+              </div>
             </div>
             <div class="form-grid ads-form-params">
               <label><span>并发店铺数</span><select id="shopeeAdsConcurrent"><option value="1">1</option><option value="2" selected>2</option><option value="3">3</option><option value="4">4</option></select></label>
@@ -61,7 +70,7 @@
       </main>
     </div>
     <div id="toast" class="toast hidden"></div>
-    <script src="../assets/common.js?v=20261208-shopee-ads-stop"></script>
-    <script src="../assets/pages/shopee-ads.js?v=20261208-shopee-ads-stop"></script>
+    <script src="../assets/common.js?v=20261208-shopee-ads-stop-20261211-shopee-ads-stores"></script>
+    <script src="../assets/pages/shopee-ads.js?v=20261208-shopee-ads-stop-20261211-shopee-ads-stores"></script>
   </body>
 </html>

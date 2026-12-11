@@ -8,6 +8,7 @@ import shutil
 import subprocess
 from types import SimpleNamespace
 import sys
+from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
@@ -41,6 +42,14 @@ def gateway(order="12345", total="฿321.00", button=None):
         url=f"https://shopee.co.th/payment/{order}?client_id=70013",
         text=f"Credit/Debit Card\nTotal Payment\n{total}\nPayment Method\nCard [*1234]\nPay",
         button=button or Button(),
+    )
+
+
+def warehouse_gateway(order="12345", total="฿321.00", button=None):
+    return SimpleNamespace(
+        url=f"https://payment.th.shopee.cn/payment/{order}",
+        text=f"信用卡/金融卡\n付款全額\n{total}\n付款方式\n銀行卡 [*1234]\n付款",
+        button=button or Button(text="付款"),
     )
 
 
@@ -100,8 +109,10 @@ class ThailandPaymentConfirmationTests(unittest.TestCase):
         timeout.start()
         self.addCleanup(timeout.stop)
 
-    def context(self, total="321.00"):
-        return recharge._new_payment_confirmation_context(self.driver, total)
+    def context(self, total="321.00", *, warehouse=False):
+        return recharge._new_payment_confirmation_context(
+            self.driver, total, warehouse_store=warehouse,
+        )
 
     def test_same_window_gateway_is_clicked_once_across_polls(self):
         context = self.context()
@@ -121,6 +132,42 @@ class ThailandPaymentConfirmationTests(unittest.TestCase):
         recharge._confirm_shopee_payment_once(self.driver, context)
         self.assertEqual(old.button.clicks, 0)
         self.assertEqual(new.button.clicks, 1)
+
+    def test_warehouse_gateway_does_not_run_for_an_ordinary_store(self):
+        context = self.context()
+        page = warehouse_gateway()
+        self.driver.pages["new"] = page
+        self.assertEqual(recharge._confirm_shopee_payment_once(self.driver, context), ("absent", ""))
+        self.assertEqual(page.button.clicks, 0)
+
+    def test_warehouse_gateway_refuses_wrong_total(self):
+        context = self.context(warehouse=True)
+        page = warehouse_gateway(total="฿322")
+        self.driver.pages["new"] = page
+        result, message = recharge._confirm_shopee_payment_once(self.driver, context)
+        self.assertEqual(result, "blocked")
+        self.assertIn("总额", message)
+        self.assertEqual(page.button.clicks, 0)
+
+    def test_stop_before_warehouse_payment_does_not_click(self):
+        context = self.context(warehouse=True)
+        page = warehouse_gateway()
+        self.driver.pages["new"] = page
+        stop = Event()
+        stop.set()
+        with patch.object(recharge, "stop_event", stop):
+            result, message = recharge._wait_for_payment_result(self.driver, 2, payment_context=context)
+        self.assertEqual(result, "processing")
+        self.assertIn("停止请求", message)
+        self.assertEqual(page.button.clicks, 0)
+
+    def test_lookalike_warehouse_gateway_is_ignored(self):
+        context = self.context(warehouse=True)
+        page = warehouse_gateway()
+        page.url = "https://payment.th.shopee.cn.example.test/payment/12345"
+        self.driver.pages["new"] = page
+        self.assertEqual(recharge._confirm_shopee_payment_once(self.driver, context), ("absent", ""))
+        self.assertEqual(page.button.clicks, 0)
 
     def test_preexisting_success_cannot_complete_this_recharge(self):
         self.driver.pages["old"] = seller("Payment Successful")
@@ -198,12 +245,15 @@ class ThailandPaymentConfirmationTests(unittest.TestCase):
         self.assertEqual(page.button.clicks, 1)
 
     def test_direct_success_does_not_require_a_gateway(self):
-        context = self.context()
-        self.driver.pages["source"] = seller("Payment Successful")
-        with patch.object(recharge, "_confirm_payment_success", return_value=(True, "Payment Successful")):
-            result, _ = recharge._wait_for_payment_result(self.driver, 1, payment_context=context)
-        self.assertIs(result, True)
-        self.assertEqual(context["attempted_order_id"], "")
+        for warehouse in (False, True):
+            with self.subTest(warehouse=warehouse):
+                self.driver.pages["source"] = seller()
+                context = self.context(warehouse=warehouse)
+                self.driver.pages["source"] = seller("Payment Successful")
+                with patch.object(recharge, "_confirm_payment_success", return_value=(True, "Payment Successful")):
+                    result, _ = recharge._wait_for_payment_result(self.driver, 1, payment_context=context)
+                self.assertIs(result, True)
+                self.assertEqual(context["attempted_order_id"], "")
 
     def test_timeout_without_terminal_evidence_stays_processing(self):
         context = self.context()
@@ -218,22 +268,13 @@ class ThailandPaymentConfirmationTests(unittest.TestCase):
         self.driver.pages["source"].text = "Ads Credit\n店小秘\n采集失败"
         self.assertEqual(recharge._probe_current_payment_result(self.driver, context), (None, ""))
 
-    def test_actual_success_xpath_ignores_extension_and_history_text(self):
+    def assert_xpath_fixtures(self, xpath, fixtures):
         # .NET's XPath engine evaluates these well-formed HTML fixtures without
         # launching a browser or adding another Python dependency on Windows.
         powershell = shutil.which("powershell.exe")
         if not powershell:
             self.skipTest("Windows XPath fixture runner unavailable")
-        fixtures = [
-            ("<html><body><main>Ads Credit</main><aside><span>采集成功</span></aside></body></html>", False),
-            ("<html><body><table><tr><td>Completed</td></tr></table></body></html>", False),
-            ("<html><body><main><script>Payment Successful</script></main></body></html>", False),
-            ("<html><body><p>尚未支付成功</p></body></html>", False),
-            ("<html><body><main><h1>Payment Successful</h1></main></body></html>", True),
-            ("<html><body><div id='payment-fe-popup-title'>支付成功</div></body></html>", True),
-            ("<html><body><div id='payment-fe-popup-title'>Completed</div></body></html>", True),
-        ]
-        payload = [{"html": html, "xpath": recharge.PAYMENT_SUCCESS_XPATH} for html, _ in fixtures]
+        payload = [{"html": html, "xpath": xpath} for html, _ in fixtures]
         script = """
 $ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -251,6 +292,24 @@ ConvertTo-Json -InputObject $matches -Compress
             encoding="utf-8", check=True, timeout=20,
         )
         self.assertEqual(json.loads(completed.stdout), [expected for _, expected in fixtures])
+
+    def test_actual_success_xpath_ignores_extension_and_history_text(self):
+        self.assert_xpath_fixtures(recharge.PAYMENT_SUCCESS_XPATH, [
+            ("<html><body><main>Ads Credit</main><aside><span>采集成功</span></aside></body></html>", False),
+            ("<html><body><table><tr><td>Completed</td></tr></table></body></html>", False),
+            ("<html><body><main><script>Payment Successful</script></main></body></html>", False),
+            ("<html><body><p>尚未支付成功</p></body></html>", False),
+            ("<html><body><main><h1>Payment Successful</h1></main></body></html>", True),
+            ("<html><body><div id='payment-fe-popup-title'>支付成功</div></body></html>", True),
+            ("<html><body><div id='payment-fe-popup-title'>Completed</div></body></html>", True),
+        ])
+
+    def test_warehouse_pay_xpath_matches_only_the_付款_control(self):
+        self.assert_xpath_fixtures(recharge.SHOPEE_GATEWAY_PAY_XPATH, [
+            ("<html><body><button><span>付款</span></button></body></html>", True),
+            ("<html><body><input type='submit' value='付款'/></body></html>", True),
+            ("<html><body><h1>付款</h1><button>取消付款</button></body></html>", False),
+        ])
 
     def test_negative_payment_success_phrase_is_not_success(self):
         context = self.context()
@@ -300,7 +359,7 @@ ConvertTo-Json -InputObject $matches -Compress
         self.assertEqual(result, "paid")
         otp.assert_not_called()
 
-    def run_recharge(self, on_submit, wait_result=None):
+    def run_recharge(self, on_submit, wait_result=None, *, store_name="test"):
         submit = Button(on_submit)
         browser = Mock(driver=self.driver)
         browser.find_element.side_effect = lambda by, xpath: (
@@ -327,7 +386,7 @@ ConvertTo-Json -InputObject $matches -Compress
             stack.enter_context(patch.object(recharge.time, "sleep", side_effect=clock.sleep))
             if wait_result is not None:
                 stack.enter_context(patch.object(recharge, "_wait_for_payment_result", return_value=wait_result))
-            result = recharge.recharge_ads(browser, "test", 500)
+            result = recharge.recharge_ads(browser, store_name, 500)
         return result, submit
 
     def test_full_recharge_submits_then_confirms_gateway_once(self):
@@ -337,6 +396,16 @@ ConvertTo-Json -InputObject $matches -Compress
         self.assertEqual(submit.clicks, 1)
         self.assertEqual(page.button.clicks, 1)
         self.assertIn("535.00", result[1])
+
+    def test_full_warehouse_recharge_confirms_chinese_gateway_then_reads_success(self):
+        page = warehouse_gateway(total="฿535", button=Button(text="付款"))
+        page.button.on_click = lambda: setattr(page, "text", "付款成功")
+        result, submit = self.run_recharge(
+            lambda: self.driver.pages.update({"gateway": page}), store_name="泰国仓发测试店",
+        )
+        self.assertIs(result[0], True)
+        self.assertEqual(submit.clicks, 1)
+        self.assertEqual(page.button.clicks, 1)
 
     def test_full_recharge_keeps_failure_reason_despite_unrelated_ok_button(self):
         result, submit = self.run_recharge(lambda: None, (False, "Payment failed: card declined"))

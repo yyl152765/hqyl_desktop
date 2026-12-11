@@ -34,10 +34,11 @@ from util.sms_otp_task_api import (
     wait_for_sms_otp_code,
 )
 from util.webdriver_util import WebdriverUtil
+from util.shopee_ads_store_selection import matching_sheet_row, selected_sheet_alias
 from util.shopee_ads_money import ShopeeMoneyParseError, parse_shopee_money
 from util.yingdao_util import append_txt, create_directory, create_txt, read_txt,parse_amount
 from util import dingtalk_doc_api as dtd
-from util.stop_control import raise_if_stopped, sleep_or_stop
+from util.stop_control import is_stop_requested, raise_if_stopped, sleep_or_stop
 from implement.shopee.ads_expense_date_range import select_previous_7_days_expense_range
 from implement.shopee.ads_recharge_principal import RechargePrincipalError, wait_for_recharge_principal
 from implement.shopee.ads_recharge_rules import (
@@ -254,12 +255,16 @@ def ansy_dingtalk_doc(ads_credit,sales,shop_name):
     union_id = dtd.get_union_id(access_token, app_userid)
     total_rows = dtd.get_sheet_row_count(access_token, union_id, config_doc_id, config_sheet)
     recharge_plan_data = dtd.safe_read_range(access_token, union_id, config_doc_id, config_sheet, f"A2:A{total_rows}")
-    row_count = -1
-    for i, row in enumerate(recharge_plan_data):
-        doc_shop_name = row[0].strip()
-        if doc_shop_name in shop_name:
-            row_count = i + 2
-            break
+    alias = selected_sheet_alias.get()
+    if alias is not None:
+        row_count = matching_sheet_row(recharge_plan_data, shop_name, alias, SITE_CODE)
+    else:
+        row_count = -1
+        for i, row in enumerate(recharge_plan_data):
+            doc_shop_name = row[0].strip()
+            if doc_shop_name in shop_name:
+                row_count = i + 2
+                break
     """写入广告余额"""
     dtd.safe_update_range(access_token, union_id, config_doc_id, config_sheet, f"N{row_count}:N{row_count}",[[str(ads_credit)]], number_format='#.##')
     dtd.safe_update_range(access_token, union_id, config_doc_id, config_sheet, f"D{row_count}:D{row_count}",[[str(sales)]],number_format='#.##')
@@ -1955,9 +1960,12 @@ def _text_has_payment_processing(text):
 
 
 SHOPEE_GATEWAY_PAY_XPATH = (
-    "//*[self::button or @role='button'][normalize-space(.)='Pay']"
-    " | //input[(@type='submit' or @type='button') and @value='Pay']"
+    "//*[self::button or @role='button'][normalize-space(.)='Pay' or normalize-space(.)='付款']"
+    " | //input[(@type='submit' or @type='button') and (@value='Pay' or @value='付款')]"
 )
+SHOPEE_GATEWAY_CARD_TITLE = r"Credit\s*/\s*Debit\s+Card|信用卡\s*[/／]\s*金融卡"
+SHOPEE_GATEWAY_TOTAL_LABEL = r"Total\s+Payment|付款[全金][额額]"
+SHOPEE_GATEWAY_METHOD_LABEL = r"Payment\s+Method|付款方式"
 
 
 def _payment_total_decimal(value):
@@ -1971,10 +1979,13 @@ def _payment_total_decimal(value):
         return None
 
 
-def _shopee_gateway_order_id(url):
+def _shopee_gateway_order_id(url, warehouse_store=False):
     try:
         parsed = urlsplit(str(url or ""))
-        if (parsed.scheme != "https" or parsed.hostname != "shopee.co.th"
+        allowed_hosts = {"shopee.co.th"}
+        if warehouse_store:
+            allowed_hosts.add("payment.th.shopee.cn")
+        if (parsed.scheme != "https" or parsed.hostname not in allowed_hosts
                 or parsed.username or parsed.password or parsed.port not in (None, 443)):
             return ""
         match = re.fullmatch(r"/payment/(\d+)/?", parsed.path)
@@ -1984,23 +1995,27 @@ def _shopee_gateway_order_id(url):
 
 
 def _shopee_gateway_total(text):
-    if not re.search(r"Credit\s*/\s*Debit\s+Card", text, re.I):
+    if not re.search(SHOPEE_GATEWAY_CARD_TITLE, text, re.I):
         return None
-    total = re.search(r"Total\s+Payment\s*(.*?)\s*Payment\s+Method", text, re.I | re.S)
+    total = re.search(
+        rf"(?:{SHOPEE_GATEWAY_TOTAL_LABEL})\s*(.*?)\s*(?:{SHOPEE_GATEWAY_METHOD_LABEL})",
+        text, re.I | re.S,
+    )
     return _payment_total_decimal(total.group(1)) if total else None
 
 
-def _new_payment_confirmation_context(driver, payment_total_content):
+def _new_payment_confirmation_context(driver, payment_total_content, *, warehouse_store=False):
     context = {
         "source_handle": None, "existing_handles": None,
         "expected_total": _payment_total_decimal(payment_total_content),
+        "warehouse_store": warehouse_store,
         "attempted_order_id": "", "initial_order_id": "", "detail": "",
     }
     try:
         with _TemporaryRemoteTimeout(8):
             context["source_handle"] = driver.current_window_handle
             context["existing_handles"] = set(driver.window_handles)
-            context["initial_order_id"] = _shopee_gateway_order_id(driver.current_url)
+            context["initial_order_id"] = _shopee_gateway_order_id(driver.current_url, warehouse_store)
         if context["source_handle"] not in context["existing_handles"]:
             raise ValueError("source window disappeared")
     except Exception:
@@ -2027,19 +2042,20 @@ def _confirm_shopee_payment_once(driver, payment_context):
         return "absent", ""
     if payment_context.get("blocked"):
         return "blocked", payment_context["detail"]
+    warehouse_store = payment_context["warehouse_store"]
     candidates = []
     try:
         for handle in _current_payment_handles(driver, payment_context):
             driver.switch_to.window(handle)
             driver.switch_to.default_content()
-            order_id = _shopee_gateway_order_id(_safe_current_url(driver))
+            order_id = _shopee_gateway_order_id(_safe_current_url(driver), warehouse_store)
             if not order_id or order_id == payment_context["initial_order_id"]:
                 continue
             text = _get_visible_body_text(driver)
-            if not (re.search(r"Credit\s*/\s*Debit\s+Card", text, re.I)
-                    and re.search(r"Payment\s+Method", text, re.I)):
+            if not (re.search(SHOPEE_GATEWAY_CARD_TITLE, text, re.I)
+                    and re.search(SHOPEE_GATEWAY_METHOD_LABEL, text, re.I)):
                 continue
-            if not re.search(r"Total\s+Payment", text, re.I):
+            if not re.search(SHOPEE_GATEWAY_TOTAL_LABEL, text, re.I):
                 continue  # The payment page may still be rendering.
             candidates.append((handle, order_id, _shopee_gateway_total(text)))
         if not candidates:
@@ -2054,32 +2070,34 @@ def _confirm_shopee_payment_once(driver, payment_context):
             if attempted:
                 message = "已尝试确认本次支付，发现另一支付订单，未重复支付"
             elif total is None or total != payment_context["expected_total"]:
-                message = "Shopee 二次支付总额与本次确认总额不一致或无法核验，未点击 Pay"
+                message = "Shopee 二次支付总额与本次确认总额不一致或无法核验，未点击付款"
             else:
                 driver.switch_to.window(handle)
                 driver.switch_to.default_content()
                 # Recheck identity after switching; never reuse a target after navigation.
-                if _shopee_gateway_order_id(_safe_current_url(driver)) != order_id:
+                if _shopee_gateway_order_id(_safe_current_url(driver), warehouse_store) != order_id:
                     return "absent", ""
                 if _shopee_gateway_total(_get_visible_body_text(driver)) != payment_context["expected_total"]:
                     payment_context["blocked"] = True
-                    payment_context["detail"] = "Shopee 二次支付总额在点击前发生变化或无法核验，未点击 Pay"
+                    payment_context["detail"] = "Shopee 二次支付总额在点击前发生变化或无法核验，未点击付款"
                     return "blocked", payment_context["detail"]
                 buttons = [button for button in _find_visible_elements(driver, SHOPEE_GATEWAY_PAY_XPATH)
                            if button.is_enabled()]
                 if not buttons:
-                    return "pending", "等待 Shopee Pay 按钮可用"
+                    return "pending", "等待 Shopee 付款按钮可用"
                 if len(buttons) != 1:
-                    message = "Shopee 支付页存在多个 Pay 按钮，未自动确认"
+                    message = "Shopee 支付页存在多个付款按钮，未自动确认"
+                elif warehouse_store and is_stop_requested(stop_event, driver=driver):
+                    message = "已收到停止请求，未点击 Shopee 二次付款按钮，请核对订单状态"
                 else:
                     # Mark before sending: even a timeout can mean the charge was sent.
                     payment_context["attempted_order_id"] = order_id
                     try:
                         with _TemporaryRemoteTimeout(8):
                             buttons[0].click()
-                        payment_context["detail"] = "已单次点击 Shopee 二次支付 Pay，等待最终支付状态"
+                        payment_context["detail"] = "已点击 Shopee 二次付款按钮，等待最终支付状态"
                     except Exception:
-                        payment_context["detail"] = "Shopee Pay 点击返回异常，未重复点击，正在核对支付状态"
+                        payment_context["detail"] = "Shopee 付款按钮点击返回异常，未重复点击，正在核对支付状态"
                     log.info(payment_context["detail"])
                     return "attempted", payment_context["detail"]
         payment_context["blocked"] = True
@@ -2106,10 +2124,10 @@ def _probe_current_payment_result(driver, payment_context=None):
                 return True, success_elements[0].text.strip() or "Payment Successful"
             # A generic Completed in unrelated seller-page content is not proof.
             if (popup_text and _text_has_payment_success(popup_text)) or re.search(
-                r"^\s*(?:payment successful[.!]?|支付成功[！!。]?)\s*$", result_text, re.I | re.M,
+                r"^\s*(?:payment successful[.!]?|(?:支付|付款)成功[！!。]?)\s*$", result_text, re.I | re.M,
             ):
                 return True, result_text
-            if re.search(r"payment\s+(?:failed|unsuccessful|cancelled|canceled)|支付失败", result_text, re.I):
+            if re.search(r"payment\s+(?:failed|unsuccessful|cancelled|canceled)|(?:支付|付款)失[败敗]", result_text, re.I):
                 return False, f"支付失败：{result_text}"
         except Exception:
             continue
@@ -2230,7 +2248,9 @@ def recharge_ads(webdriver_util:WebdriverUtil,store_name,recharge_amount):
     except Exception as exc:
         return False, f"{store_name}: 未能读取支付提交按钮，已停止支付：{exc}"
 
-    payment_context = _new_payment_confirmation_context(webdriver_util.driver, payment_total_content)
+    payment_context = _new_payment_confirmation_context(
+        webdriver_util.driver, payment_total_content, warehouse_store="仓发" in store_name,
+    )
     if payment_context["existing_handles"] is None:
         return False, f"{store_name}: 无法记录本次支付窗口，已停止提交支付，请重新检查浏览器连接。"
     _check_stop(store_name, webdriver_util.driver)

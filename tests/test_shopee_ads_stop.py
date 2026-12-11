@@ -696,6 +696,43 @@ class ShopeeAdsFrontendStopBrowserTests(unittest.TestCase):
         expect(stop_btn).to_be_disabled()
         expect(stop_btn).to_have_text("停止运行")
 
+    def test_picker_submits_only_checked_store_with_custom_amount(self):
+        self.page.goto(self.base_url + "shopee-ads.html?preview=1&account=ziniao")
+        self.page.evaluate("""() => {
+            const start = window.pywebview.api.start_shopee_ads_recharge;
+            window.pywebview.api.start_shopee_ads_recharge = async (payload) => {
+                window.__storeSelection = payload.selected_stores;
+                return start(payload);
+            };
+        }""")
+        self.page.select_option("#shopeeAdsSite", "th")
+        self.page.select_option("#shopeeAdsStoreSource", "catalog")
+        self.page.select_option("#shopeeAdsMode", "custom")
+        self.page.click("#shopeeAdsListStoresBtn")
+
+        run_btn = self.page.locator("#shopeeAdsRunBtn")
+        expect(run_btn).to_be_disabled()
+        self.page.get_by_label("示例仓发泰国001 · 1", exact=True).check()
+        expect(run_btn).to_be_disabled()
+        self.page.get_by_label("示例仓发泰国001充值金额").fill("180")
+        self.page.fill("#shopeeAdsStoreSearch", "本土")
+        self.page.press("#shopeeAdsStoreSearch", "Enter")
+        self.assertIsNone(self.page.evaluate("window.__storeSelection"))
+        expect(self.page.locator("#shopeeAdsStoreSummary")).to_have_text("显示 1 / 2 家，已选 1 家")
+        run_btn.click()
+
+        self.page.wait_for_function("Array.isArray(window.__storeSelection)")
+        self.assertEqual(self.page.evaluate("window.__storeSelection"), [{
+            "store_id": "1",
+            "store_name": "示例仓发泰国001",
+            "platform_name": "Shopee",
+            "amount": "180",
+        }])
+        expect(self.page.locator("#taskBadge")).to_have_text("已完成")
+        self.page.select_option("#shopeeAdsSite", "ph")
+        expect(run_btn).to_be_disabled()
+        expect(self.page.locator("#shopeeAdsStoreList")).to_be_hidden()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -76,6 +76,30 @@ class ShopeeAdsRechargeGuardTests(unittest.TestCase):
         self.assertTrue(result["retry_balance_check"])
         self.assertFalse(result["corrected_to_success"])
 
+    def test_thailand_warehouse_payment_without_baseline_stays_processing(self):
+        for observed in (Decimal("1600"), RuntimeError("balance unavailable")):
+            with self.subTest(observed=observed):
+                check = {"side_effect": observed} if isinstance(observed, Exception) else {"return_value": observed}
+                with patch.object(ads_recharge_guard, "query_ads_credit_with_reopened_store", **check) as read_balance:
+                    result = ads_recharge_guard.verify_recharge_status_with_balance_check(
+                        status="success",
+                        message="payment gateway success",
+                        recharge_amount=Decimal("600"),
+                        balance_before=None,
+                        balance_after=None,
+                        site_code="th",
+                        store_name="示例仓发泰国001",
+                        recharge_module=object(),
+                        driver=object(),
+                        default_ads_wallet_url="https://example.test",
+                    )
+
+                self.assertEqual(result["status"], "processing")
+                self.assertIn("核对充值流水", result["message"])
+                self.assertIn("请勿重复支付", result["message"])
+                self.assertFalse(result["corrected_to_success"])
+                read_balance.assert_called_once()
+
     def test_failed_result_is_corrected_when_balance_confirms(self):
         with patch.object(ads_recharge_guard, "query_ads_credit_with_reopened_store", return_value=Decimal("150")):
             result = ads_recharge_guard.verify_recharge_status_with_balance_check(

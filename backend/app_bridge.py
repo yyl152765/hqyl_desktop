@@ -130,6 +130,7 @@ from backend.services.shopee_ads_recharge import (
     get_site_options_list,
     resolve_runtime_paths,
     run_shopee_ads_recharge,
+    selectable_ads_stores,
     validate_shopee_ads_payload,
 )
 from backend.services.lazada_withdrawal_statistics import (
@@ -200,7 +201,7 @@ from backend.update_service import (
 )
 
 
-APP_VERSION = "1.0.42"
+APP_VERSION = "1.0.43"
 APP_NAME = "寰球云联自动化平台"
 
 
@@ -1906,6 +1907,23 @@ class AppBridge:
             "client_path": paths.get("client_path", ""),
             "webdriver_path": paths.get("webdriver_path", ""),
         }
+
+    @requires_internal_runtime
+    def list_shopee_ads_stores(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """读取所选紫鸟账号的 Shopee 充值店铺。"""
+        try:
+            site_code = str(payload.get("site_code") or "").strip()
+            if site_code not in {site["code"] for site in get_site_options_list()}:
+                raise ValueError("请选择充值站点")
+            request = self._payload_with_account(payload, "ziniao")
+            with self.tasks.exclusive_operation(), ZiniaoBrowser(request) as browser:
+                browser.ready()
+                stores = selectable_ads_stores(site_code, browser.list_stores())
+            return {"ok": True, "stores": stores}
+        except AccountRequiredError as exc:
+            return {"ok": False, "requires_account": True, "vendor": exc.vendor, "error": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
     @requires_internal_runtime
     def get_lazada_withdrawal_statistics_info(self) -> dict[str, Any]:

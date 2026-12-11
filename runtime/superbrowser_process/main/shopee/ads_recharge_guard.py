@@ -672,9 +672,16 @@ def verify_recharge_status_with_balance_check(
 
     retry_balance_check = True
     initial_success = status_text in SUCCESS_STATUSES
+    paid_without_baseline = (
+        status_text == "success" and site_code == "th" and "仓发" in store_name
+        and balance_before is None
+    )
+    keep_processing = initial_processing or paid_without_baseline
+    if paid_without_baseline:
+        message_text = f"Shopee 已提示支付成功，缺少充值前余额，请核对充值流水。{message_text}"
     timeout_message = (
         f"{store_name}: 支付提交后余额查询超过 {timeout_seconds} 秒，保留处理中状态"
-        if initial_processing
+        if keep_processing
         else (
             f"{store_name}: 充值成功后二次余额查询超过 {timeout_seconds} 秒，按失败处理"
             if initial_success
@@ -687,6 +694,8 @@ def verify_recharge_status_with_balance_check(
         confirmed = False
         check_error = None
         total_attempts = max(int(balance_check_attempts or 1), 1)
+        if paid_without_baseline:
+            total_attempts = 1  # A second read cannot establish the pre-payment balance.
         for attempt in range(1, total_attempts + 1):
             delay_seconds = (
                 processing_initial_delay_seconds
@@ -762,7 +771,7 @@ def verify_recharge_status_with_balance_check(
                     f"after={balance_after}, amount={amount_dec}. original={message_text}"
                 )
         else:
-            if initial_processing:
+            if keep_processing:
                 status_text = "processing"
                 message_text = (
                     f"支付已提交，延迟余额复查尚未确认到账，保留处理中，请勿重复支付。"
@@ -782,7 +791,7 @@ def verify_recharge_status_with_balance_check(
                     f"after={balance_after}, amount={amount_dec}, tolerance={success_tolerance}"
                 )
     except Exception as check_exc:
-        if initial_processing:
+        if keep_processing:
             status_text = "processing"
             message_text = (
                 f"支付已提交，延迟余额复查异常，保留处理中，请勿重复支付："

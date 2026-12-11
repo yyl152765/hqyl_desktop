@@ -2171,6 +2171,54 @@ input[type="checkbox"] {
   padding-bottom: 8px;
 }
 
+.ads-store-picker {
+  display: grid;
+  gap: 8px;
+}
+
+.ads-store-picker .input-action {
+  grid-template-columns: minmax(0, 1fr) max-content;
+}
+
+.ads-store-picker p {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.ads-store-list {
+  max-height: 244px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.ads-store-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+}
+
+.ads-store-option + .ads-store-option {
+  border-top: 1px solid var(--border);
+}
+
+.ads-store-option label.checkbox-field {
+  flex: 1;
+  min-width: 0;
+  min-height: auto;
+  border: 0;
+  padding: 0;
+  background: transparent;
+}
+
+.ads-store-option input[type="number"] {
+  width: 110px;
+  min-height: 36px;
+  height: 36px;
+}
+
 .ads-form-params {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;

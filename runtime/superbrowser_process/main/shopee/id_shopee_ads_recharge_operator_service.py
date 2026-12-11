@@ -44,6 +44,12 @@ from main.shopee.ads_recharge_success_log import (
     send_completion_text,
 )
 from util import yingdao_util
+from util.shopee_ads_store_selection import (
+    matching_sheet_row,
+    run_with_sheet_alias,
+    select_sheet_targets,
+    verify_selected_stores,
+)
 from util.dingtalk_doc_api import get_access_token, get_sheet_row_count, get_union_id, safe_read_range, safe_update_range
 from util.dingtalk_message_util import send_file_dingtalk, send_text_msg
 from util.log import setup_logger
@@ -153,6 +159,7 @@ class AdsRechargeSettings:
     sms_verification_required: bool = False
     send_notifications: bool = False
     enable_quota_limit: bool = True
+    selected_stores: list[dict] | None = None
 
 
 @dataclass
@@ -567,7 +574,9 @@ def _is_success_message(message: str) -> bool:
     return any(keyword.lower() in text for keyword in ("支付成功", "余额复查确认支付成功", "payment successful", "completed", "successful"))
 
 
-def _get_recharge_plan_shop(log: logging.Logger, pcfg: dict) -> list[dict]:
+def _get_recharge_plan_shop(
+    log: logging.Logger, pcfg: dict, *, sheet_shop_names: list[str] | None = None
+) -> list[dict]:
     doc_config = pcfg.get("dingtalk", {}).get("doc_config", {}) or {}
     app_key = doc_config.get("app_key", "")
     app_secret = doc_config.get("app_secret", "")
@@ -601,6 +610,8 @@ def _get_recharge_plan_shop(log: logging.Logger, pcfg: dict) -> list[dict]:
         update_message = _get_cell(status_row, 1)
         if not shop_name:
             continue
+        if sheet_shop_names is not None:
+            sheet_shop_names.append(shop_name)
         if _is_today_yyyy_mm_dd(update_time):
             if need_recharge == "需充值":
                 if _is_success_message(update_message):
@@ -635,6 +646,8 @@ def _write_sheet_corrected_success(
     recharge_amount,
     balance_before,
     balance_after,
+    *,
+    sheet_alias: str | None = None,
 ) -> bool:
     doc_config = pcfg.get("dingtalk", {}).get("doc_config", {}) or {}
     app_key = doc_config.get("app_key", "")
@@ -651,12 +664,15 @@ def _write_sheet_corrected_success(
         union_id = get_union_id(access_token, user_id)
         total_rows = get_sheet_row_count(access_token, union_id, config_doc_id, config_sheet)
         shop_data = safe_read_range(access_token, union_id, config_doc_id, config_sheet, f"A2:A{total_rows}")
-        row_count = -1
-        for i, row in enumerate(shop_data):
-            shop_name = _get_cell(row, 0)
-            if shop_name and shop_name in store_name:
-                row_count = i + 2
-                break
+        if sheet_alias is not None:
+            row_count = matching_sheet_row(shop_data, store_name, sheet_alias, SITE_CODE)
+        else:
+            row_count = -1
+            for i, row in enumerate(shop_data):
+                shop_name = _get_cell(row, 0)
+                if shop_name and shop_name in store_name:
+                    row_count = i + 2
+                    break
         if row_count < 0:
             log.warning(f"{store_name}: DingTalk row not found, skip corrected success writeback")
             return False
@@ -973,7 +989,10 @@ def run_ads_recharge(
     recharge_mode = str(pcfg.get("operator", {}).get("recharge_mode", "sheet") or "sheet")
     custom_recharge_amount = str(pcfg.get("operator", {}).get("custom_recharge_amount", "") or "").strip()
     custom_recharge_items = parse_custom_recharge_items(pcfg.get("operator", {}).get("custom_recharge_items", []))
+    selected_stores = getattr(effective_settings, "selected_stores", None)
+    selected_sheet_aliases: dict[str, str] = {}
     sheet_recharge_amount_map: dict[str, str] = {}
+    custom_amounts_by_store = {item["store_name"]: item["amount"] for item in custom_recharge_items}
     payment_wait_seconds = normalize_payment_wait_seconds(
         pcfg.get("operator", {}).get("payment_wait_seconds", DEFAULT_PAYMENT_WAIT_SECONDS)
     )
@@ -1070,7 +1089,10 @@ def run_ads_recharge(
             return {"status": "skipped_stopped", "message": record["message"]}
         try:
             if recharge_mode == "custom":
-                store_recharge_amount = _find_custom_recharge_amount(store_name, custom_recharge_items)
+                if selected_stores is None:
+                    store_recharge_amount = _find_custom_recharge_amount(store_name, custom_recharge_items)
+                else:
+                    store_recharge_amount = custom_amounts_by_store.get(store_name.strip())
                 if not store_recharge_amount:
                     raise RuntimeError(f"未找到自定义充值金额：{store_name}")
                 try:
@@ -1086,7 +1108,10 @@ def run_ads_recharge(
             else:
                 try:
                     result = _run_with_timeout(
-                        lambda: recharge_module.id_shopee_ads_recharge(driver, store_name, output_path),
+                        lambda: run_with_sheet_alias(
+                            selected_sheet_aliases[store_name.strip()] if selected_stores is not None else None,
+                            lambda: recharge_module.id_shopee_ads_recharge(driver, store_name, output_path),
+                        ),
                         store_task_timeout_seconds,
                         f"{store_name}: 单店铺任务超过 {store_task_timeout_seconds} 秒未结束，按失败处理并触发余额复查",
                         log,
@@ -1101,7 +1126,10 @@ def run_ads_recharge(
             message = str(result.get("message") or "任务执行完成")
             recharge_amount = result.get("recharge_amount") or guard_info.get("recharge_amount") or 0
             if not recharge_amount and recharge_mode != "custom":
-                recharge_amount = _find_sheet_recharge_amount(store_name, sheet_recharge_amount_map) or 0
+                if selected_stores is None:
+                    recharge_amount = _find_sheet_recharge_amount(store_name, sheet_recharge_amount_map) or 0
+                else:
+                    recharge_amount = sheet_recharge_amount_map.get(store_name.strip()) or 0
             balance_before = result.get("balance_before")
             if balance_before is None:
                 balance_before = guard_info.get("balance_before")
@@ -1130,7 +1158,11 @@ def run_ads_recharge(
             retry_balance_check = bool(verification["retry_balance_check"])
             corrected_to_success = bool(verification["corrected_to_success"])
             if corrected_to_success:
-                _write_sheet_corrected_success(log, pcfg, store_name, recharge_amount, balance_before, balance_after)
+                if selected_stores is None or recharge_mode == "sheet":
+                    _write_sheet_corrected_success(
+                        log, pcfg, store_name, recharge_amount, balance_before, balance_after,
+                        sheet_alias=selected_sheet_aliases.get(store_name.strip()),
+                    )
 
             if reservation:
                 if status in ("success", "corrected_success", "completed"):
@@ -1312,7 +1344,19 @@ def run_ads_recharge(
                 _sync_shop_data_to_database(log, browser_list, pcfg)
             raise_if_stopped(stop_event, message="已收到停止运行请求，已停止后续充值")
 
-            if recharge_mode == "custom":
+            if selected_stores is not None:
+                selected_browsers = verify_selected_stores(browser_list, selected_stores)
+                if recharge_mode == "custom":
+                    if set(custom_amounts_by_store) != {item["store_name"] for item in selected_stores}:
+                        raise ValueError("自定义金额与所选店铺不一致")
+                    target_store_list = selected_browsers
+                else:
+                    sheet_shop_names: list[str] = []
+                    recharge_plan = _get_recharge_plan_shop(log, pcfg, sheet_shop_names=sheet_shop_names)
+                    target_store_list, selected_sheet_aliases, sheet_recharge_amount_map = select_sheet_targets(
+                        log, browser_list, selected_browsers, recharge_plan, sheet_shop_names, SITE_CODE,
+                    )
+            elif recharge_mode == "custom":
                 target_store_list = _filter_custom_recharge_stores(log, browser_list, custom_recharge_items)
             else:
                 recharge_plan = _get_recharge_plan_shop(log, pcfg)

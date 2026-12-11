@@ -31,6 +31,7 @@ from util.sms_otp_task_api import (
     mark_sms_sent,
     wait_for_sms_otp_code,
 )
+from util.shopee_ads_store_selection import matching_sheet_row, selected_sheet_alias
 from util.webdriver_util import WebdriverUtil
 from util.yingdao_util import append_txt, create_directory, create_txt, read_txt,parse_amount
 from util import dingtalk_doc_api as dtd
@@ -207,12 +208,16 @@ def ansy_dingtalk_doc(ads_credit,sales,shop_name):
     union_id = dtd.get_union_id(access_token, app_userid)
     total_rows = dtd.get_sheet_row_count(access_token, union_id, config_doc_id, config_sheet)
     recharge_plan_data = dtd.safe_read_range(access_token, union_id, config_doc_id, config_sheet, f"A2:A{total_rows}")
-    row_count = -1
-    for i, row in enumerate(recharge_plan_data):
-        doc_shop_name = row[0].strip()
-        if doc_shop_name in shop_name:
-            row_count = i + 2
-            break
+    alias = selected_sheet_alias.get()
+    if alias is not None:
+        row_count = matching_sheet_row(recharge_plan_data, shop_name, alias, SITE_CODE)
+    else:
+        row_count = -1
+        for i, row in enumerate(recharge_plan_data):
+            doc_shop_name = row[0].strip()
+            if doc_shop_name in shop_name:
+                row_count = i + 2
+                break
     """写入广告余额"""
     dtd.safe_update_range(access_token, union_id, config_doc_id, config_sheet, f"N{row_count}:N{row_count}",[[str(ads_credit)]], number_format='#.##')
     dtd.safe_update_range(access_token, union_id, config_doc_id, config_sheet, f"D{row_count}:D{row_count}",[[str(sales)]],number_format='#.##')

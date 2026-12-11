@@ -14,6 +14,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from util.shopee_ads_money import parse_shopee_money
+from util.shopee_ads_store_selection import selected_sheet_alias
 
 
 SITE_TIMEZONE = timezone(timedelta(hours=7))
@@ -228,6 +229,9 @@ def sync_verified_ads_budget(
         candidate_row, initial = matches[0]
         if str(initial[2]).strip().lower() != site:
             raise AdsBudgetValidationError("配置表店铺站点与采集站点不一致")
+        alias = selected_sheet_alias.get()
+        if alias is not None and _name(initial[0]) != alias:
+            raise AdsBudgetValidationError("勾选店铺的充值行已变化")
         matched_name = _name(initial[0])
         row_number = candidate_row
         result["row"] = row_number
@@ -369,7 +373,11 @@ def safe_write_ads_result(
         number, candidate = matches[0]
         if str(candidate[2]).strip().lower() != site:
             raise AdsBudgetValidationError("结果写回时店铺站点不匹配")
-        return number, _name(candidate[0])
+        canonical_name = _name(candidate[0])
+        alias = selected_sheet_alias.get()
+        if alias is not None and canonical_name != alias:
+            raise AdsBudgetValidationError("结果写回时勾选店铺的充值行已变化")
+        return number, canonical_name
 
     try:
         if site not in _SITES:
