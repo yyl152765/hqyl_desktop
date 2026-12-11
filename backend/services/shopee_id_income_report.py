@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import calendar
+from dataclasses import dataclass
 from datetime import date, datetime
 import hashlib
+import os
+from uuid import uuid4
 from pathlib import Path
 import re
 import time
@@ -13,7 +16,10 @@ import zipfile
 
 from openpyxl import load_workbook
 
+from backend.services.shopee_invoice_site import get_site
+from backend.services.shopee_monthly_paths import io_path, download_workspace, DownloadWorkspace
 from backend.services.shopee_id_finance_verification import FINANCE_PASSWORD_STATE_JS
+from backend.services.shopee_id_login import ShopeeLoginRequired, is_shopee_login_url, read_shopee_page_state
 
 
 SHOPEE_ID_HOST = "seller.shopee.co.id"
@@ -51,11 +57,11 @@ GENERATION_TIMEOUT = 30 * 60.0
 TEMP_DOWNLOAD_SUFFIXES = (".crdownload", ".tmp", ".part", ".download", ".partial")
 
 _INCOME_FILENAME_RE = re.compile(
-    r"^Income\.(?P<report_type>sudah dilepas|[A-Za-z0-9_-]+)\.(?P<country>[A-Za-z0-9_-]+)\.(?P<start_ymd>\d{8})_(?P<end_ymd>\d{8})\.xlsx$"
+    r"^(?P<component>shopee_xi_)?Income\.(?P<report_type>sudah dilepas|đã phát hành|[A-Za-z0-9_-]+)\.(?P<country>[A-Za-z0-9_-]+)\.(?P<start_ymd>\d{8})_(?P<end_ymd>\d{8})\.(?P<extension>xlsx|zip)$"
 )
 
 
-def month_date_bounds(month: str) -> dict[str, Any]:
+def month_date_bounds(month: str, country: str | None = None) -> dict[str, Any]:
     """Compute exact full-calendar-month bounds and Shopee Indonesia Released Income URL."""
     text = str(month or "").strip()
     match = re.fullmatch(r"(\d{4})-(0[1-9]|1[0-2])", text)
@@ -70,7 +76,8 @@ def month_date_bounds(month: str) -> dict[str, Any]:
     start_ymd = start_dt.strftime("%Y%m%d")
     end_ymd = end_dt.strftime("%Y%m%d")
     date_range_param = f"{start_ymd}{end_ymd}"
-    expected_filename = f"Income.released.id.{start_ymd}_{end_ymd}.xlsx"
+    site = get_site(country)
+    expected_filename = f"Income.released.{site.country.lower()}.{start_ymd}_{end_ymd}.xlsx"
     return {
         "month": f"{year:04d}-{month_num:02d}",
         "year": year,
@@ -85,7 +92,7 @@ def month_date_bounds(month: str) -> dict[str, Any]:
         "date_range_param": date_range_param,
         "display_dmy_range": f"{start_dt.strftime('%d/%m/%Y')} - {end_dt.strftime('%d/%m/%Y')}",
         "expected_filename": expected_filename,
-        "income_url": f"{INCOME_URL}?type=2&dateRange={date_range_param}",
+        "income_url": f"{site.income_url}?type=2&dateRange={date_range_param}",
     }
 
 
@@ -116,6 +123,8 @@ def parse_income_report_filename(filename: Any) -> dict[str, Any] | None:
     month = f"{start_dt.year:04d}-{start_dt.month:02d}" if is_full_month else None
     return {
         "filename": cleaned,
+        "component": "shopee_xi" if match.group("component") else "main",
+        "extension": match.group("extension"),
         "report_type": report_type,
         "country": country,
         "start_ymd": start_ymd,
@@ -124,18 +133,22 @@ def parse_income_report_filename(filename: Any) -> dict[str, Any] | None:
         "end_iso": end_dt.isoformat(),
         "is_full_month": is_full_month,
         "month": month,
-        "is_released_id": report_type in RELEASED_LABELS and country == "id",
+        "is_released_id": report_type in RELEASED_LABELS and country == "id" and match.group("extension") == "xlsx" and not match.group("component"),
     }
 
 
-def is_matching_monthly_income_filename(filename: Any, target_month: str) -> bool:
+def is_matching_monthly_income_filename(filename: Any, target_month: str, country: str | None = None) -> bool:
     """Return True only if filename is the exact Released Indonesia full-month report for target_month."""
-    bounds = month_date_bounds(target_month)
+    site = get_site(country)
+    bounds = month_date_bounds(target_month, site.country)
     parsed = parse_income_report_filename(filename)
     if not parsed:
         return False
     return (
-        parsed["is_released_id"]
+        parsed["report_type"] in site.released_labels
+        and parsed["country"] == site.country.lower()
+        and parsed["component"] == "main"
+        and parsed["extension"] in ({"xlsx", "zip"} if site.country == "VN" else {"xlsx"})
         and parsed["is_full_month"]
         and parsed["month"] == bounds["month"]
     )
@@ -192,24 +205,25 @@ def _workbook_sheet_family(names: tuple[str, ...], base: str) -> list[str]:
     return [numbered[i] for i in sorted(numbered)]
 
 
-def validate_income_xlsx(path: str | Path, target_month: str) -> dict[str, Any]:
+def validate_income_xlsx(path: str | Path, target_month: str, country: str = "ID") -> dict[str, Any]:
     """Validate that a downloaded file is a complete Shopee ID Released monthly income XLSX."""
-    bounds = month_date_bounds(target_month)
+    site = get_site(country)
+    bounds = month_date_bounds(target_month, site.country)
     target = Path(path).resolve()
-    if not target.is_file():
+    if not io_path(target).is_file():
         raise ValueError("下载的月度收入报表 XLSX 文件不存在")
     lower_name = target.name.casefold()
     if any(lower_name.endswith(suffix) for suffix in TEMP_DOWNLOAD_SUFFIXES):
         raise ValueError("下载文件仍为未完成的临时文件")
     if target.suffix.casefold() != ".xlsx":
         raise ValueError(f"下载文件不是 XLSX 格式：{target.name}")
-    size = target.stat().st_size
+    size = io_path(target).stat().st_size
     if size <= 0:
         raise ValueError("下载的月度收入报表 XLSX 文件为空")
     if size > MAX_XLSX_BYTES:
         raise ValueError("下载的月度收入报表 XLSX 超过 64 MiB 大小限制")
 
-    with target.open("rb") as stream:
+    with io_path(target).open("rb") as stream:
         head = stream.read(512)
         stripped_head = head.lstrip()
         if (
@@ -229,13 +243,15 @@ def validate_income_xlsx(path: str | Path, target_month: str) -> dict[str, Any]:
         raise ValueError(
             f"收入报表文件名格式无效（应为 {bounds['expected_filename']}）：{target.name}"
         )
-    if parsed_name["report_type"] not in RELEASED_LABELS:
+    if parsed_name["component"] != "main" and site.country != "VN":
+        raise ValueError("收入报表组件与站点不一致")
+    if parsed_name["report_type"] not in site.released_labels:
         raise ValueError(
             f"收入报表类型不是 Released（当前为 {parsed_name['report_type']}）：{target.name}"
         )
-    if parsed_name["country"] != "id":
+    if parsed_name["country"] != site.country.lower():
         raise ValueError(
-            f"收入报表站点不是印尼 id（当前为 {parsed_name['country']}）：{target.name}"
+            f"收入报表站点不是{site.name} {site.country.lower()}（当前为 {parsed_name['country']}）：{target.name}"
         )
     if not parsed_name["is_full_month"]:
         raise ValueError(
@@ -247,7 +263,7 @@ def validate_income_xlsx(path: str | Path, target_month: str) -> dict[str, Any]:
         )
 
     try:
-        with zipfile.ZipFile(target, "r") as archive:
+        with zipfile.ZipFile(io_path(target), "r") as archive:
             infos = archive.infolist()
             names = {info.filename for info in infos}
             if "[Content_Types].xml" not in names or "xl/workbook.xml" not in names:
@@ -255,7 +271,7 @@ def validate_income_xlsx(path: str | Path, target_month: str) -> dict[str, Any]:
             if not any(name.startswith("xl/worksheets/") and name.endswith(".xml") for name in names):
                 raise ValueError(f"收入报表 XLSX 缺少工作表数据：{target.name}")
             total_uncompressed = sum(max(int(info.file_size or 0), 0) for info in infos)
-            if total_uncompressed > MAX_UNCOMPRESSED_ZIP_BYTES:
+            if total_uncompressed > site.max_workbook_uncompressed:
                 raise ValueError("收入报表 XLSX 解压后大小超出安全限制")
             bad_member = archive.testzip()
             if bad_member is not None:
@@ -267,7 +283,7 @@ def validate_income_xlsx(path: str | Path, target_month: str) -> dict[str, Any]:
 
     workbook = None
     try:
-        workbook = load_workbook(target, read_only=True, data_only=True)
+        workbook = load_workbook(io_path(target), read_only=True, data_only=True)
         sheet_names = tuple(workbook.sheetnames)
         missing_sheets = [name for name in REQUIRED_WORKBOOK_SHEETS if name not in sheet_names]
         if missing_sheets:
@@ -275,7 +291,7 @@ def validate_income_xlsx(path: str | Path, target_month: str) -> dict[str, Any]:
 
         summary_grid = _read_sheet_grid(workbook["Summary"], max_rows=15, max_cols=10)
         title = _clean_cell_text(summary_grid.get((1, 1))).casefold()
-        if title not in WORKBOOK_LABELS:
+        if title not in site.workbook_languages or title not in WORKBOOK_LABELS:
             raise ValueError("收入报表 Summary 工作表缺少 Income Report 标题（A1）")
         details, seller, from_text, to_text, income_sheet, income_headers, fee_headers = WORKBOOK_LABELS[title]
         if _clean_cell_text(summary_grid.get((5, 1))).casefold() != details:
@@ -283,10 +299,10 @@ def validate_income_xlsx(path: str | Path, target_month: str) -> dict[str, Any]:
         if _clean_cell_text(summary_grid.get((6, 1))).casefold() != seller:
             raise ValueError("收入报表 Summary 工作表缺少 Username (Seller) 标签（A6）")
 
-        from_label = _clean_cell_text(summary_grid.get((7, 1)))
-        from_val = _normalize_cell_date(summary_grid.get((7, 2)))
-        to_label = _clean_cell_text(summary_grid.get((8, 1)))
-        to_val = _normalize_cell_date(summary_grid.get((8, 2)))
+        from_label = _clean_cell_text(summary_grid.get((site.summary_from_row, 1)))
+        from_val = _normalize_cell_date(summary_grid.get((site.summary_from_row, 2)))
+        to_label = _clean_cell_text(summary_grid.get((site.summary_to_row, 1)))
+        to_val = _normalize_cell_date(summary_grid.get((site.summary_to_row, 2)))
         if from_label.casefold() != from_text or to_label.casefold() != to_text:
             raise ValueError("收入报表 Summary 工作表缺少 From / to 账期标签（A7:A8）")
         if from_val != bounds["start_iso"] or to_val != bounds["end_iso"]:
@@ -295,10 +311,10 @@ def validate_income_xlsx(path: str | Path, target_month: str) -> dict[str, Any]:
                 f"与所选月份 {bounds['month']}（{bounds['start_iso']} 至 {bounds['end_iso']}）不一致"
             )
 
-        summary_currency = _clean_cell_text(summary_grid.get((10, 4)))
-        if summary_currency != "Rp":
+        summary_currency = _clean_cell_text(summary_grid.get((site.summary_currency_row, 4)))
+        if summary_currency != site.currency:
             raise ValueError(
-                f"收入报表 Summary 币种不是印尼盾 Rp（D10 当前为 {summary_currency or '空'}）"
+                f"收入报表 Summary 币种不是{site.name} {site.currency}（D10 当前为 {summary_currency or '空'}）"
             )
 
         # Shopee omits this sheet entirely in valid reports without adjustments.
@@ -319,9 +335,9 @@ def validate_income_xlsx(path: str | Path, target_month: str) -> dict[str, Any]:
                     f"收入报表 Adjustment 内部账期（{adj_from_val or '空'} 至 {adj_to_val or '空'}）"
                     f"与所选月份 {bounds['month']}（{bounds['start_iso']} 至 {bounds['end_iso']}）不一致"
                 )
-            if adj_currency != "Rp":
+            if adj_currency != site.currency:
                 raise ValueError(
-                    f"收入报表 Adjustment 币种不是印尼盾 Rp（A4 当前为 {adj_currency or '空'}）"
+                    f"收入报表 Adjustment 币种不是{site.name} {site.currency}（A4 当前为 {adj_currency or '空'}）"
                 )
 
         other_family = "Penghasilan" if income_sheet == "Income" else "Income"
@@ -332,7 +348,7 @@ def validate_income_xlsx(path: str | Path, target_month: str) -> dict[str, Any]:
             labels = {_clean_cell_text(v) for v in grid.values()}
             if not income_headers.issubset(labels):
                 raise ValueError(f"收入报表 {name} 明细缺少 Order Info / Released Amount Details 表头")
-        for name in _workbook_sheet_family(sheet_names, "Seller Fee"):
+        for name in _workbook_sheet_family(sheet_names, site.fee_sheet):
             grid = _read_sheet_grid(workbook[name], max_rows=2, max_cols=10)
             labels = {_clean_cell_text(v) for v in grid.values()}
             if not fee_headers.issubset(labels):
@@ -356,9 +372,184 @@ def validate_income_xlsx(path: str | Path, target_month: str) -> dict[str, Any]:
         "month": bounds["month"],
         "period_start": bounds["start_iso"],
         "period_end": bounds["end_iso"],
-        "currency": "Rp",
+        "currency": site.currency,
+        "country": site.country,
+        "income_component": parsed_name["component"],
         "adjustment_sheet_present": "Adjustment" in sheet_names,
     }
+
+
+def unpack_income_archive(path: str | Path, target_month: str) -> dict[str, Any]:
+    """Validate a VN export container and retain every observed income component.
+
+    Never extract arbitrary archive paths and never silently choose only the
+    larger workbook: Shopee XI is a separate required part when present.
+    """
+    source = Path(path).resolve()
+    parsed = parse_income_report_filename(source.name)
+    if (not parsed or parsed["country"] != "vn" or parsed["component"] != "main"
+            or parsed["extension"] != "zip" or parsed["month"] != target_month
+            or parsed["report_type"] not in get_site("VN").released_labels):
+        raise ValueError("收入 ZIP 不是所选越南完整自然月来源")
+    if not io_path(source).is_file() or not 0 < io_path(source).stat().st_size <= MAX_XLSX_BYTES:
+        raise ValueError("越南收入 ZIP 不存在、为空或超过大小限制")
+    archive_bytes = io_path(source).read_bytes()
+    archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+    output = source.parent / "unpacked"
+    if not output.resolve().is_relative_to(source.parent):
+        raise ValueError("收入 ZIP 解包目录超出原件目录")
+    try:
+        with zipfile.ZipFile(io_path(source)) as archive:
+            members = archive.infolist()
+            if not 1 <= len(members) <= 2 or len({m.filename for m in members}) != len(members):
+                raise ValueError("越南收入 ZIP 仅支持已核验的主报表与 Shopee XI 组成件，未丢弃其他文件")
+            selected = {}
+            for member in members:
+                name = member.filename
+                info = parse_income_report_filename(name)
+                if (not info or "/" in name or "\\" in name or ":" in name
+                        or info["country"] != "vn" or info["extension"] != "xlsx"
+                        or info["month"] != target_month or info["report_type"] != parsed["report_type"]
+                        or member.is_dir() or member.flag_bits & 1
+                        or ((member.external_attr >> 16) & 0o170000) == 0o120000
+                        or not 0 < member.file_size <= MAX_XLSX_BYTES):
+                    raise ValueError("越南收入 ZIP 含未知文件、异常路径或非整月工作簿")
+                if info["component"] in selected:
+                    raise ValueError("越南收入 ZIP 包含重复组成件")
+                selected[info["component"]] = member
+            if "main" not in selected or set(selected) - {"main", "shopee_xi"}:
+                raise ValueError("越南收入 ZIP 缺少主报表或含未知组成件")
+            if sum(m.file_size for m in members) > MAX_UNCOMPRESSED_ZIP_BYTES or archive.testzip():
+                raise ValueError("越南收入 ZIP 完整性校验失败")
+            io_path(output).mkdir(exist_ok=True)
+            components = []
+            for component in ("main", "shopee_xi"):
+                if component not in selected:
+                    continue
+                member = selected[component]
+                target = output / member.filename
+                if not target.resolve().is_relative_to(output.resolve()):
+                    raise ValueError("解包目标超出收入原件目录")
+                data = archive.read(member)
+                if io_path(target).exists():
+                    if io_path(target).read_bytes() != data:
+                        raise ValueError("解包目标已存在不同内容，旧原件已保留")
+                else:
+                    temporary = target.with_name(target.name + "." + uuid4().hex + ".tmp")
+                    try:
+                        io_path(temporary).write_bytes(data)
+                        os.replace(io_path(temporary), io_path(target))
+                    finally:
+                        io_path(temporary).unlink(missing_ok=True)
+                components.append(validate_income_xlsx(target, target_month, country="VN"))
+    except zipfile.BadZipFile as exc:
+        raise ValueError("越南收入 ZIP 已损坏或尚未下载完整") from exc
+    except OSError as exc:
+        # The stable source has already downloaded. A failure to create/read
+        # its component files is not a browser download still in progress.
+        code = getattr(exc, "winerror", None) or exc.errno
+        raise ValueError(
+            f"收入 ZIP 已下载，但解包落盘或读取失败（{type(exc).__name__}，错误码 {code}）；原始 ZIP 已保留"
+        ) from exc
+    return {
+        "country": "VN", "month": target_month, "components": components,
+        "archive": {"path": str(source), "filename": source.name, "size": len(archive_bytes),
+                    "sha256": archive_sha, "components": [c["income_component"] for c in components]},
+    }
+
+
+def validate_income_bundle(entry: dict[str, Any], target_month: str, country: str, batch_root: str | Path) -> dict[str, Any]:
+    """Revalidate all originals of one monthly report, including its ZIP parts."""
+    root = Path(batch_root).resolve()
+    originals = (root / "invoices").resolve()
+    if not originals.is_relative_to(root):
+        raise ValueError("收入原件目录超出批次范围")
+
+    def resolve_original(record):
+        if not isinstance(record, dict) or not record.get("path"):
+            raise ValueError("收入原件记录缺少路径")
+        raw = Path(str(record["path"]))
+        actual = (raw if raw.is_absolute() else root / raw).resolve()
+        if not actual.is_relative_to(originals) or not io_path(actual).is_file():
+            raise ValueError("收入原件路径超出批次 invoices 范围或不存在")
+        return actual
+
+    def verify_record(record, actual, verified=None):
+        result = verified or {"size": io_path(actual).stat().st_size,
+                              "sha256": hashlib.sha256(io_path(actual).read_bytes()).hexdigest()}
+        if (record.get("size") != result["size"]
+                or str(record.get("sha256") or "").lower() != result["sha256"].lower()):
+            raise ValueError("收入组成件或原始 ZIP 的大小/SHA-256 与清单不一致")
+        if record.get("filename") and record["filename"] != actual.name:
+            raise ValueError("收入原件名称与清单不一致")
+        return result
+
+    main_path = resolve_original(entry)
+    verified = validate_income_xlsx(main_path, target_month, country=country)
+    verify_record(entry, main_path, verified)
+    components = entry.get("income_components")
+    archive_record = entry.get("source_archive")
+    if components is None and archive_record is None:
+        if verified.get("income_component") != "main":
+            raise ValueError("Shopee XI 不能单独冒充完整收入来源")
+        return verified
+    if country != "VN" or not isinstance(components, list) or not isinstance(archive_record, dict):
+        raise ValueError("收入组合来源仅支持已验证的越南 ZIP 与全部工作簿")
+    if not 1 <= len(components) <= 2:
+        raise ValueError("收入组合来源数量超出已验证范围")
+    by_component = {}
+    actual_paths = set()
+    for component in components:
+        if not isinstance(component, dict):
+            raise ValueError("收入组成件记录无效")
+        role = component.get("component")
+        if role not in {"main", "shopee_xi"} or role in by_component:
+            raise ValueError("收入组成件重复或类型未知")
+        actual = resolve_original(component)
+        if actual in actual_paths:
+            raise ValueError("收入组成件引用重复原件")
+        actual_paths.add(actual)
+        checked = validate_income_xlsx(actual, target_month, country=country)
+        verify_record(component, actual, checked)
+        if checked["income_component"] != role:
+            raise ValueError("收入组成件身份与原始文件名不一致")
+        by_component[role] = {**checked, "component": role}
+    if "main" not in by_component or Path(by_component["main"]["path"]) != main_path:
+        raise ValueError("收入组合来源缺少主报表或主记录指向其他文件")
+    archive_path = resolve_original(archive_record)
+    archive_name = parse_income_report_filename(archive_path.name)
+    if (not archive_name or archive_name["country"] != "vn" or archive_name["extension"] != "zip"
+            or archive_name["component"] != "main" or archive_name["month"] != target_month
+            or archive_name["report_type"] not in get_site("VN").released_labels):
+        raise ValueError("原始收入 ZIP 站点或月份不一致")
+    if not 0 < io_path(archive_path).stat().st_size <= MAX_XLSX_BYTES:
+        raise ValueError("收入 ZIP 大小异常")
+    archive_info = verify_record(archive_record, archive_path)
+    expected_names = [part["filename"] for part in by_component.values()]
+    members = archive_record.get("members")
+    if (not isinstance(members, list) or len(set(members)) != len(members)
+            or set(members) != set(expected_names)):
+        raise ValueError("收入 ZIP 成员清单与全部组成件不一致")
+    try:
+        with zipfile.ZipFile(io_path(archive_path)) as archive:
+            infos = archive.infolist()
+            if len(infos) != len(members) or set(archive.namelist()) != set(members):
+                raise ValueError("收入 ZIP 含未登记组成件，不能漏交工作簿")
+            if any(i.flag_bits & 1 or i.is_dir() or not 0 < i.file_size <= MAX_XLSX_BYTES
+                   or ((i.external_attr >> 16) & 0o170000) == 0o120000 for i in infos):
+                raise ValueError("收入 ZIP 含异常成员")
+            if sum(i.file_size for i in infos) > MAX_UNCOMPRESSED_ZIP_BYTES or archive.testzip():
+                raise ValueError("收入 ZIP 完整性校验失败")
+            for checked in by_component.values():
+                data = archive.read(checked["filename"])
+                if len(data) != checked["size"] or hashlib.sha256(data).hexdigest() != checked["sha256"]:
+                    raise ValueError("收入工作簿与原始 ZIP 内组成件不一致")
+    except zipfile.BadZipFile as exc:
+        raise ValueError("收入 ZIP 损坏或不完整") from exc
+    return {**verified, "income_components": list(by_component.values()),
+            "source_archive": {"path": str(archive_path), "filename": archive_path.name,
+                               "size": archive_info["size"], "sha256": archive_info["sha256"],
+                               "members": members}}
 
 
 def download_income_xlsx(
@@ -371,10 +562,24 @@ def download_income_xlsx(
     timeout: float = 120.0,
     poll_interval: float = 0.2,
 ) -> dict[str, Any]:
+    with download_workspace(download_dir) as workspace:
+        return _download_income_xlsx_in_workspace(browser, store_id, selector, workspace, target_month=target_month, timeout=timeout, poll_interval=poll_interval)
+
+
+def _download_income_xlsx_in_workspace(
+    browser: Any,
+    store_id: str,
+    selector: str,
+    workspace: DownloadWorkspace,
+    *,
+    target_month: str,
+    timeout: float = 120.0,
+    poll_interval: float = 0.2,
+) -> dict[str, Any]:
     """Set dedicated empty CDP download folder, click once, and validate one monthly income XLSX."""
-    directory = Path(download_dir).resolve()
-    directory.mkdir(parents=True, exist_ok=True)
-    if any(directory.iterdir()):
+    directory = workspace.download_path
+    io_path(directory).mkdir(parents=True, exist_ok=True)
+    if any(io_path(directory).iterdir()):
         raise ValueError("本次收入报表下载目录非空，已拒绝混用旧文件")
     driver_getter = getattr(browser, "_driver", None)
     if not callable(driver_getter):
@@ -402,11 +607,12 @@ def download_income_xlsx(
             files = []
             transient_io = False
             oversized = False
-            for path in directory.iterdir():
+            for child in io_path(directory).iterdir():
+                path = directory / child.name
                 try:
-                    if not path.is_file():
+                    if not io_path(path).is_file():
                         continue
-                    size = path.stat().st_size
+                    size = io_path(path).stat().st_size
                 except (FileNotFoundError, PermissionError):
                     transient_io = True
                     continue
@@ -432,8 +638,20 @@ def download_income_xlsx(
             if len(completed) == 1 and not pending:
                 source = completed[0]
                 try:
-                    current_size = source.stat().st_size
-                    verified = validate_income_xlsx(source, target_month)
+                    current_size = io_path(source).stat().st_size
+                    if source.suffix.lower() == ".zip" and get_site().country == "VN":
+                        if last_completed_size.get(source) != current_size:
+                            last_completed_size[source] = current_size
+                            time.sleep(min(max(float(poll_interval), 0.01), max(0.0, deadline - time.monotonic())))
+                            continue
+                        bundle = unpack_income_archive(workspace.archive_file(source), target_month)
+                        components = [{**item, "component": item["income_component"]} for item in bundle["components"]]
+                        main = next(item for item in components if item["component"] == "main")
+                        archive = bundle["archive"]
+                        verified = {**main, "income_components": components,
+                                    "source_archive": {**archive, "members": [item["filename"] for item in components]}}
+                    else:
+                        verified = validate_income_xlsx(source, target_month, country=get_site().country)
                 except (FileNotFoundError, PermissionError):
                     if time.monotonic() >= deadline:
                         raise ValueError("等待月度收入报表 XLSX 下载完成超时") from None
@@ -443,6 +661,10 @@ def download_income_xlsx(
                     last_completed_size[source] = current_size
                 else:
                     if last_completed_size.get(source) == current_size:
+                        if source.suffix.lower() != ".zip":
+                            archived = workspace.archive_file(source)
+                            if archived != source:
+                                verified = validate_income_xlsx(archived, target_month, country=get_site().country)
                         return verified
                     last_completed_size[source] = current_size
             if time.monotonic() >= deadline:
@@ -722,15 +944,17 @@ def _navigate_url(browser: Any, store_id: str, url: str) -> None:
 
 
 def _raw_income_state(browser: Any, store_id: str) -> dict[str, Any]:
-    result = browser.evaluate(store_id, INCOME_PAGE_STATE)
-    if not isinstance(result, dict) or ("history_grid" not in result and "income_page" not in result):
+    result = read_shopee_page_state(browser, store_id, INCOME_PAGE_STATE)
+    if not isinstance(result, dict):
         raise ValueError("无法识别 Shopee 印尼收入报表页面结构")
     page_url = urlsplit(str(result.get("url") or ""))
     hostname = (page_url.hostname or "").casefold()
-    if hostname == "accounts.shopee.co.id" and page_url.path.rstrip("/") == "/seller/login":
-        raise ValueError("店铺 Shopee 登录已失效，请在紫鸟中重新登录该店铺后重试；其他店铺继续处理")
-    if hostname != SHOPEE_ID_HOST:
-        raise ValueError("当前页面不是 Shopee 印尼卖家中心（seller.shopee.co.id），已拒绝操作")
+    if is_shopee_login_url(str(result.get("url") or "")):
+        raise ShopeeLoginRequired()
+    if "history_grid" not in result and "income_page" not in result:
+        raise ValueError("无法识别 Shopee 印尼收入报表页面结构")
+    if not get_site().owns_url(str(result.get("url") or "")):
+        raise ValueError(f"当前页面不是 Shopee {get_site().name}卖家中心（{get_site().host}），已拒绝操作")
     if result.get("challenge"):
         raise ValueError("店铺触发人工验证或验证码（OTP/Captcha），请在紫鸟窗口完成验证后重试")
     if result.get("login_page"):
@@ -751,7 +975,7 @@ def _is_my_reports_income_url(url: str) -> bool:
 
 def _validate_history_headers(header_columns: list[Any]) -> bool:
     normalized = tuple(" ".join(str(col or "").strip().split()).casefold() for col in header_columns)
-    return normalized in (EXPECTED_HISTORY_HEADERS, INDONESIAN_HISTORY_HEADERS)
+    return normalized in get_site().history_headers
 
 
 def _history_rows_signature(rows: list[dict[str, Any]]) -> tuple[Any, ...]:
@@ -947,6 +1171,16 @@ def _revalidate_history_download_before_click(
     row_index = int(expected_row.get("row_index") or 0)
     live_rows = list(grid.get("rows") or [])
     live_row = next((r for r in live_rows if int(r.get("row_index") or 0) == row_index), None)
+    if get_site().country == "VN":
+        expected_name = expected_row.get("report_name")
+        matched = [row for row in live_rows if is_matching_monthly_income_filename(row.get("report_name"), target_month)]
+        formats = {parse_income_report_filename(row["report_name"])["extension"] for row in matched}
+        if len(formats) > 1:
+            raise ValueError("下载前同月越南收入历史出现 XLSX/ZIP 冲突，已停止下载")
+        live_row = next((row for row in matched if row.get("report_name") == expected_name
+                         and _classify_history_row_status(row) == "download"), None)
+        if live_row is None:
+            raise ValueError("下载前所选越南收入报表身份或格式已变化，已停止下载")
     if live_row is None or not is_matching_monthly_income_filename(live_row.get("report_name"), target_month):
         live_row = next(
             (
@@ -960,7 +1194,7 @@ def _revalidate_history_download_before_click(
     if live_row is None:
         raise ValueError(f"下载前复核失败：未找到 {bounds['expected_filename']} 的可下载行")
     report_type = str(live_row.get("report_type") or "").strip()
-    if report_type and report_type.casefold() not in RELEASED_LABELS:
+    if report_type and report_type.casefold() not in get_site().released_labels:
         raise ValueError(f"下载前复核失败：历史记录类型不是 released（当前为 {report_type}）")
     if not is_matching_monthly_income_filename(live_row.get("report_name"), target_month):
         raise ValueError(f"下载前复核失败：历史记录文件名 {live_row.get('report_name')} 与 {target_month} 不匹配")
@@ -997,7 +1231,7 @@ def _wait_history_row_ready_and_download(
         if now >= next_refresh:
             # My Reports may retain a stale Processing status. Refresh only the history,
             # then locate the filename again: concurrent exports can move it to another page.
-            _navigate_url(browser, store_id, MY_REPORTS_INCOME_URL)
+            _navigate_url(browser, store_id, get_site().reports_url)
             try:
                 found = _find_history_report(
                     browser, store_id, target_month, timeout=min(timeout, max(deadline - now, 0.0)),
@@ -1040,6 +1274,9 @@ def _find_history_report(
 ) -> tuple[dict[str, Any], int] | None:
     """Search the complete income category. None means a confirmed last/empty page."""
     previous_sig = None
+    scan_all = get_site().country == "VN"
+    candidates = []
+    formats = set()
     for page in range(1, max_history_pages + 1):
         state = _wait_settled_history_page(
             browser, store_id, expected_page=page, previous_rows_sig=previous_sig,
@@ -1049,14 +1286,42 @@ def _find_history_report(
         rows = grid.get("rows") or []
         matches = [r for r in rows if is_matching_monthly_income_filename(r.get("report_name"), target_month)]
         for row in matches:
-            if str(row.get("report_type") or "").strip().casefold() not in RELEASED_LABELS:
+            if str(row.get("report_type") or "").strip().casefold() not in get_site().released_labels:
                 raise ValueError("整月报表文件名与历史记录的 Released 类型不一致，已停止导出")
         if matches:
-            # If duplicate historical requests exist, prefer a completed file on this page.
-            return next((r for r in matches if _classify_history_row_status(r) == "download"), matches[0]), page
+            if not scan_all:
+                # Preserve the established ID history-reuse behavior.
+                return next((r for r in matches if _classify_history_row_status(r) == "download"), matches[0]), page
+            candidates.extend((row, page) for row in matches)
+            formats.update(parse_income_report_filename(row["report_name"])["extension"] for row in matches)
+            if len(formats) > 1:
+                raise ValueError("同月越南收入历史同时存在 XLSX 与 ZIP，无法确认完整来源；请核对后重试，未申请新导出")
         pagination = grid.get("pagination") or {}
         if not rows or pagination.get("next_disabled"):
-            return None
+            if not candidates:
+                return None
+            selected_row, selected_page = next(
+                ((row, num) for row, num in candidates if _classify_history_row_status(row) == "download"),
+                candidates[0],
+            )
+            if selected_page != page:
+                # Finish the complete conflict scan before restoring the chosen
+                # history page. Download revalidation resolves its live row anew.
+                _navigate_url(browser, store_id, get_site().reports_url)
+                restore_sig = None
+                for restore_page in range(1, selected_page + 1):
+                    restored = _wait_settled_history_page(
+                        browser, store_id, expected_page=restore_page, previous_rows_sig=restore_sig,
+                        timeout=timeout, poll_interval=poll_interval, verify_password=verify_password,
+                    )
+                    if restore_page < selected_page:
+                        restore_grid = restored["history_grid"]
+                        restore_paging = restore_grid.get("pagination") or {}
+                        if restore_paging.get("next_disabled") or not restore_paging.get("next_selector"):
+                            raise ValueError("完整收入历史核对后页码发生变化，已停止下载")
+                        restore_sig = _history_rows_signature(restore_grid.get("rows") or [])
+                        browser.click(store_id, restore_paging["next_selector"])
+            return selected_row, selected_page
         if page == max_history_pages:
             raise ValueError(f"收入报表历史已扫描 {max_history_pages} 页仍未到达末页，已停止导出")
         selector = pagination.get("next_selector")
@@ -1116,7 +1381,7 @@ def _wait_income_export_page_ready(
                 f"Income 页面 URL dateRange 参数（{query.get('dateRange')}）"
                 f"与目标月份 {bounds['date_range_param']} 不一致"
             )
-        elif active_tab_count != 1 or active_tab_text.casefold() not in RELEASED_LABELS:
+        elif active_tab_count != 1 or active_tab_text.casefold() not in get_site().released_labels:
             settled_sig = None
             last_issue = f"Income 页面当前激活标签为 {active_tab_text or '空'}，未确认 Released 标签"
         elif date_range_count != 1 or date_range_text != bounds["display_dmy_range"]:
@@ -1163,13 +1428,13 @@ def _confirmed_empty_income_page(state: dict[str, Any], target_month: str) -> bo
     query = parse_qs(parsed.query)
     page = state.get("income_page") or {}
     return bool(
-        parsed.scheme == "https" and parsed.hostname == "seller.shopee.co.id"
+        get_site().owns_url(str(state.get("url") or ""))
         and parsed.path.rstrip("/") == "/portal/finance/income"
         and query.get("type") == ["2"] and query.get("dateRange") == [bounds["date_range_param"]]
         and not any(state.get(key) for key in ("busy", "challenge", "login_page"))
         and not (state.get("password_dialog") or {}).get("password_visible")
         and page.get("active_tab_count") == 1
-        and str(page.get("active_tab_text") or "").casefold() in RELEASED_LABELS
+        and str(page.get("active_tab_text") or "").casefold() in get_site().released_labels
         and page.get("date_range_count") == 1 and page.get("date_range_text") == bounds["display_dmy_range"]
         and page.get("transaction_table_count") == 1 and page.get("transaction_body_present") is True
         and page.get("transaction_row_count") == 0
@@ -1177,13 +1442,15 @@ def _confirmed_empty_income_page(state: dict[str, Any], target_month: str) -> bo
     )
 
 
-def validate_empty_income_evidence(evidence: Any, target_month: str) -> bool:
+def validate_empty_income_evidence(evidence: Any, target_month: str, country: str = "ID") -> bool:
     """Persisted absence has a stricter contract than a boolean or a missing file."""
     if not isinstance(evidence, dict):
         return False
-    bounds = month_date_bounds(target_month)
+    site = get_site(country)
+    bounds = month_date_bounds(target_month, site.country)
     return (
         evidence.get("month") == target_month
+        and evidence.get("country", "ID") == site.country
         and evidence.get("date_range") == bounds["date_range_param"]
         and evidence.get("history_checked") is True
         and evidence.get("reason") == "export_no_data"
@@ -1191,6 +1458,12 @@ def validate_empty_income_evidence(evidence: Any, target_month: str) -> bool:
         and evidence.get("transaction_row_count") == 0
         and str(evidence.get("transaction_empty_text") or "").casefold() in TRANSACTION_EMPTY_LABELS
     )
+
+
+@dataclass
+class _IncomeExportSubmission:
+    # Set before dispatch: a lost response must never permit another Export.
+    requested: bool = False
 
 
 def export_monthly_income_report(
@@ -1207,8 +1480,47 @@ def export_monthly_income_report(
     verify_password: Callable[[], bool] | None = None,
     refresh_interval: float = 20.0,
     progress: Callable[[str], None] | None = None,
+    recover_login: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Reuse the exact Released ID calendar-month report; generate once only if absent."""
+    submission = _IncomeExportSubmission()
+    recovered = False
+    while True:
+        try:
+            return _export_monthly_income_report_once(
+                browser, store_id, target_month, download_dir, submission=submission,
+                timeout=timeout, generation_timeout=generation_timeout,
+                download_timeout=download_timeout, poll_interval=poll_interval,
+                max_history_pages=max_history_pages, verify_password=verify_password,
+                refresh_interval=refresh_interval, progress=progress,
+            )
+        except ShopeeLoginRequired:
+            if recovered or not callable(recover_login):
+                raise
+            recovered = True
+            if not recover_login():
+                raise
+            # Login resets page state. Restart the history scan, never reuse the
+            # old page number, row selector or partial absence evidence.
+            _navigate_url(browser, store_id, get_site().reports_url)
+
+
+def _export_monthly_income_report_once(
+    browser: Any,
+    store_id: str,
+    target_month: str,
+    download_dir: str | Path,
+    *,
+    submission: _IncomeExportSubmission,
+    timeout: float,
+    generation_timeout: float,
+    download_timeout: float,
+    poll_interval: float,
+    max_history_pages: int,
+    verify_password: Callable[[], bool] | None,
+    refresh_interval: float,
+    progress: Callable[[str], None] | None,
+) -> dict[str, Any]:
     bounds = month_date_bounds(target_month)
     page_limit = max(int(max_history_pages), 1)
     target_dir = Path(download_dir).resolve()
@@ -1216,7 +1528,17 @@ def export_monthly_income_report(
     pagination = (initial_state.get("history_grid") or {}).get("pagination") or {}
     if (not _is_my_reports_income_url(str(initial_state.get("url") or ""))
             or str(pagination.get("active_page_text") or "1") != "1"):
-        _navigate_url(browser, store_id, MY_REPORTS_INCOME_URL)
+        _navigate_url(browser, store_id, get_site().reports_url)
+    if submission.requested:
+        if progress:
+            progress(f"重新登录后继续核对 {target_month} 收入报表生成结果，不会重复提交 Export")
+        return _wait_history_row_ready_and_download(
+            browser, store_id, target_month, 1, target_dir,
+            generation_timeout=generation_timeout, download_timeout=download_timeout,
+            poll_interval=poll_interval, verify_password=verify_password,
+            timeout=timeout, max_history_pages=page_limit, refresh_interval=refresh_interval,
+            source="generated", progress=progress,
+        )
     if progress:
         progress(f"核对 {target_month} 收入报表的完整导出历史")
     found = _find_history_report(
@@ -1252,6 +1574,7 @@ def export_monthly_income_report(
             raise ValueError("Income 页面仍有上一次操作提示，请稍后重试；未提交 Export")
         if progress:
             progress(f"历史中没有 {target_month} 整月收入报表，确认 Released 和日期后提交一次 Export")
+        submission.requested = True
         browser.click(store_id, ready["income_page"]["export_button_selector"])
         # Allow the asynchronous export request to acknowledge before leaving the page.
         # An uncertain click/response must never lead to a second Export.
@@ -1276,6 +1599,7 @@ def export_monthly_income_report(
                     "no_data": True, "source": "empty", "period_start": bounds["start_iso"],
                     "period_end": bounds["end_iso"],
                     "empty_evidence": {
+                        "country": get_site().country,
                         "month": target_month, "date_range": bounds["date_range_param"],
                         "history_checked": True, "reason": "export_no_data",
                         "export_notice": NO_DOWNLOAD_DATA_NOTICE, "transaction_row_count": 0,

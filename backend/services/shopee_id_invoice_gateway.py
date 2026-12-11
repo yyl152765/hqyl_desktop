@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager, nullcontext
 import hashlib
 import json
+import calendar
 from pathlib import Path
 import re
 import time
@@ -11,7 +12,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from backend.core.ziniao_browser import ZiniaoBrowserError, ZiniaoClickNotDispatchedError, ZiniaoPageNavigatingError
+from backend.services.shopee_invoice_site import get_site, use_site
+from backend.services.shopee_monthly_paths import io_path, download_workspace, DownloadWorkspace
 from backend.services.shopee_id_finance_verification import FINANCE_PASSWORD_STATE_JS, VERIFY_CLICK_GUARD_JS
+from backend.services.shopee_id_login import (
+    ShopeeLoginRequired, is_shopee_login_url, read_shopee_page_state, recover_shopee_login,
+)
 from backend.services.shopee_id_income_report import (
     INCOME_REPORT_FOLDER,
     INCOME_REPORT_LABEL,
@@ -177,30 +183,49 @@ def extract_months_from_text(text: Any) -> set[str]:
     return found
 
 
-def validate_pdf(path: str | Path) -> dict[str, Any]:
+def validate_pdf(path: str | Path, country: str = "ID") -> dict[str, Any]:
     """Validate that a downloaded file is a complete non-empty PDF with %PDF- and %%EOF."""
+    if country not in {"ID", "VN"}:
+        raise ValueError("PDF 站点仅支持 ID / VN")
     target = Path(path).resolve()
-    if not target.is_file():
+    if not io_path(target).is_file():
         raise ValueError("下载的税票 PDF 文件不存在")
     lower_name = target.name.casefold()
     if any(lower_name.endswith(suffix) for suffix in TEMP_DOWNLOAD_SUFFIXES):
         raise ValueError("下载文件仍为未完成的临时文件")
     if target.suffix.casefold() != ".pdf":
         raise ValueError(f"下载文件不是 PDF 格式：{target.name}")
-    size = target.stat().st_size
+    size = io_path(target).stat().st_size
     if size <= 0:
         raise ValueError("下载的税票 PDF 文件为空")
     if size > MAX_PDF_BYTES:
         raise ValueError("下载的税票 PDF 超过 64 MiB 大小限制")
-    with target.open("rb") as stream:
+    with io_path(target).open("rb") as stream:
         header = stream.read(16)
         if not header.startswith(b"%PDF-"):
             raise ValueError(f"下载文件缺少有效的 %PDF- 文件头：{target.name}")
-        tail_offset = max(0, size - 2048)
+        tail_limit = 128 * 1024 if country == "VN" else 2048
+        tail_offset = max(0, size - tail_limit)
         stream.seek(tail_offset)
-        tail = stream.read(2048)
+        tail = stream.read(tail_limit)
         if b"%%EOF" not in tail:
             raise ValueError(f"下载的 PDF 文件不完整，末尾缺少 %%EOF 结束标记：{target.name}")
+        if country == "VN":
+            # Observed VN Master PDFs contain zero padding after their final EOF.
+            # Preserve the signed original bytes; accept only bounded inert
+            # padding and a valid startxref pointing into this same file.
+            eof = tail.rfind(b"%%EOF")
+            if tail[eof + 5:].strip(b"\x00\r\n\t "):
+                raise ValueError("越南 PDF 结束标记后存在未知内容")
+            xref = re.search(rb"startxref\s+(\d+)\s+%%EOF$", tail[:eof + 5])
+            if not xref:
+                raise ValueError("越南 PDF 缺少有效 startxref 结构")
+            offset = int(xref[1])
+            if not 0 < offset < tail_offset + eof:
+                raise ValueError("越南 PDF 交叉引用偏移越界")
+            stream.seek(offset)
+            if not stream.read(5).startswith(b"xref"):
+                raise ValueError("越南 PDF 交叉引用表与已验收格式不一致")
         stream.seek(0)
         digest = hashlib.sha256()
         while chunk := stream.read(65536):
@@ -222,10 +247,23 @@ def download_pdf(
     timeout: float = 120,
     poll_interval: float = 0.2,
 ) -> dict[str, Any]:
+    with download_workspace(download_dir) as workspace:
+        return _download_pdf_in_workspace(browser, store_id, selector, workspace, timeout=timeout, poll_interval=poll_interval)
+
+
+def _download_pdf_in_workspace(
+    browser: Any,
+    store_id: str,
+    selector: str,
+    workspace: DownloadWorkspace,
+    *,
+    timeout: float = 120,
+    poll_interval: float = 0.2,
+) -> dict[str, Any]:
     """Set dedicated CDP download folder, click once, and validate one new PDF."""
-    directory = Path(download_dir).resolve()
-    directory.mkdir(parents=True, exist_ok=True)
-    if any(directory.iterdir()):
+    directory = workspace.download_path
+    io_path(directory).mkdir(parents=True, exist_ok=True)
+    if any(io_path(directory).iterdir()):
         raise ValueError("本次税票下载目录非空，已拒绝混用旧文件")
     driver_getter = getattr(browser, "_driver", None)
     if not callable(driver_getter):
@@ -253,11 +291,12 @@ def download_pdf(
             files = []
             transient_io = False
             oversized = False
-            for path in directory.iterdir():
+            for child in io_path(directory).iterdir():
+                path = directory / child.name
                 try:
-                    if not path.is_file():
+                    if not io_path(path).is_file():
                         continue
-                    size = path.stat().st_size
+                    size = io_path(path).stat().st_size
                 except (FileNotFoundError, PermissionError):
                     transient_io = True
                     continue
@@ -285,8 +324,8 @@ def download_pdf(
                 if source.suffix.casefold() != ".pdf":
                     raise ValueError(f"下载文件不是 PDF 格式：{source.name}")
                 try:
-                    current_size = source.stat().st_size
-                    verified = validate_pdf(source)
+                    current_size = io_path(source).stat().st_size
+                    verified = validate_pdf(source, country=get_site().country)
                 except (FileNotFoundError, PermissionError):
                     if time.monotonic() >= deadline:
                         raise ValueError("等待税票 PDF 下载完成超时") from None
@@ -296,6 +335,9 @@ def download_pdf(
                     last_completed_size[source] = current_size
                 else:
                     if last_completed_size.get(source) == current_size:
+                        archived = workspace.archive_file(source)
+                        if archived != source:
+                            verified = validate_pdf(archived, country=get_site().country)
                         return verified
                     last_completed_size[source] = current_size
             if time.monotonic() >= deadline:
@@ -317,6 +359,19 @@ PAGE_STATE = r"""(() => {
     getComputedStyle(e).display !== 'none'
   );
   const clean = v => String(v ?? '').replace(/\s+/g, ' ').trim();
+  const rectOf = e => {
+    const r = e.getBoundingClientRect();
+    return {x:r.x, y:r.y, width:r.width, height:r.height};
+  };
+  const animationSettled = e => {
+    if (!visible(e)) return false;
+    for (let node = e; node && node.nodeType === 1; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (Number(style.opacity) < 0.999 || style.visibility === 'hidden' || style.display === 'none' ||
+          [...node.classList].some(name => /-(?:enter|leave)-(?:active|from|to)$/.test(name))) return false;
+    }
+    return true;
+  };
   const isDisabled = e => Boolean(
     !e || e.matches(':disabled') ||
     e.getAttribute('aria-disabled') === 'true' ||
@@ -376,8 +431,13 @@ PAGE_STATE = r"""(() => {
     e => !optionContainers.some(other => other !== e && other.contains(e))
   );
   let options = [];
+  let menuInteractable = false;
+  let menuRect = null;
   if (uniqueContainers.length === 1) {
     const container = uniqueContainers[0];
+    const popper = container.closest('.eds-popper');
+    menuInteractable = Boolean(popper && animationSettled(container));
+    menuRect = popper ? rectOf(popper) : null;
     const optionNodes = [...container.querySelectorAll(':scope > .eds-option')].filter(visible);
     options = optionNodes.map((node, i) => {
       const nth = i + 1;
@@ -391,6 +451,7 @@ PAGE_STATE = r"""(() => {
         is_empty_month: node.classList.contains('is-empty-month'),
         disabled: isDisabled(node),
         selector: sel,
+        rect: rectOf(node),
       };
     });
   }
@@ -457,6 +518,8 @@ PAGE_STATE = r"""(() => {
     month_options: {
       popper_count: uniqueContainers.length,
       options,
+      interactable: menuInteractable,
+      rect: menuRect,
     },
     table_count: tableCount,
     pagination_count: paginationCount,
@@ -464,6 +527,42 @@ PAGE_STATE = r"""(() => {
     rows,
   });
 })()"""
+
+
+
+# Verified on the Vietnam seller centre: six columns, Master Invoice downloads
+# a PDF directly; "PDF Format" is a tooltip, not a second download action.
+VN_INVOICE_HEADERS = (
+    "invoices", "fees included", "invoice period", "total amount paid", "total vat paid", "action",
+)
+VN_PAGE_STATE = (PAGE_STATE
+    .replace("querySelectorAll('tr.eds-table__row')", "querySelectorAll('tr.eds-table__row:not(.invoice-row-total)')")
+    .replace("const amount = cells[1] ? clean(cells[1].innerText || cells[1].textContent) : '';",
+             "const amount = cells[3] ? clean(cells[3].innerText || cells[3].textContent) : '';")
+    .replace("const downloadRow = cells[3] ? cells[3].querySelector('.download-row') : null;",
+             "const downloadRow = cells[5] ? cells[5].querySelector('.download-row') : null;")
+    .replace("disabled: isDisabled(btn),\n        selector,",
+             "disabled: isDisabled(btn),\n        format: clean(pop.querySelector('.eds-popover__content')?.textContent),\n        selector,")
+    .replace("table_count: tableCount,", "table_count: tableCount, header_columns: [...document.querySelectorAll('.eds-table__header th')].map(e => clean(e.textContent)),")
+)
+
+
+def _vn_invoice_period_matches(period: str, month: str) -> bool:
+    # The observed invoice period is "1 Oct - 31 Oct 2026". Do not mistake
+    # a partial period in the right month for the requested whole month.
+    match = re.fullmatch(r"(\d{1,2}) ([A-Za-z]+) - (\d{1,2}) ([A-Za-z]+) (20\d{2})", " ".join(period.split()))
+    if not match:
+        return False
+    day_from, month_from, day_to, month_to, year = match.groups()
+    first = MONTH_NAME_TO_NUMBER.get(month_from.casefold())
+    last = MONTH_NAME_TO_NUMBER.get(month_to.casefold())
+    return bool(first and first == last and f"{int(year):04d}-{first:02d}" == month
+                and int(day_from) == 1 and int(day_to) == calendar.monthrange(int(year), first)[1])
+
+
+def finance_verify_guard() -> str:
+    """Bind the pre-click predicate to exactly this worker's current site."""
+    return VERIFY_CLICK_GUARD_JS.replace("https://seller.shopee.co.id", f"https://{get_site().host}")
 
 
 class ShopeeIdInvoiceGateway:
@@ -507,6 +606,7 @@ class ShopeeIdInvoiceGateway:
         self.client_prepared = client_prepared
         self.current_stores: dict[str, dict[str, Any]] = {}
         self._session_store_id: str | None = None
+        self._login_recovery_used = False
         self.stop_event = None
         self.launch_lock = None
 
@@ -538,24 +638,35 @@ class ShopeeIdInvoiceGateway:
         }
 
     def _raw_state(self, store_id: str, *, require_invoice_fields: bool = True) -> dict[str, Any]:
-        result = self.browser.evaluate(store_id, PAGE_STATE)
+        result = read_shopee_page_state(self.browser, store_id, VN_PAGE_STATE if get_site().country == "VN" else PAGE_STATE)
         if not isinstance(result, dict):
             raise ValueError("无法识别 Shopee 印尼税票页面结构")
+        if is_shopee_login_url(str(result.get("url") or "")):
+            raise ShopeeLoginRequired()
         if require_invoice_fields and ("month_selector" not in result or "rows" not in result):
             raise ValueError("无法识别 Shopee 印尼税票页面结构")
         if not require_invoice_fields and "password_dialog" not in result:
             raise ValueError("无法识别 Shopee 印尼密码验证弹窗结构")
         page_url = urlsplit(str(result.get("url") or ""))
         hostname = (page_url.hostname or "").casefold()
-        if hostname == "accounts.shopee.co.id" and page_url.path.rstrip("/") == "/seller/login":
-            raise ValueError("店铺 Shopee 登录已失效，请在紫鸟中重新登录该店铺后重试；其他店铺继续处理")
-        if hostname != SHOPEE_ID_HOST:
-            raise ValueError("当前页面不是 Shopee 印尼卖家中心（seller.shopee.co.id），已拒绝操作")
+        if not get_site().owns_url(str(result.get("url") or "")):
+            raise ValueError(f"当前页面不是 Shopee {get_site().name}卖家中心（{get_site().host}），已拒绝操作")
         if result.get("challenge"):
             raise ValueError("店铺触发人工验证或验证码（OTP/Captcha），请在紫鸟窗口完成验证后重试")
         if result.get("login_page") and not (result.get("password_dialog") or {}).get("password_visible"):
             raise ValueError("店铺未登录 Shopee 印尼卖家中心，请在紫鸟中完成登录后重试")
         return result
+
+    def _recover_login(self, store_id: str) -> bool:
+        # One recovery budget spans both income and invoices for this store/month.
+        if self._login_recovery_used:
+            raise ValueError("本店重新登录后会话再次失效，已停止重复登录；已下载文件保留")
+        self._login_recovery_used = True
+        return recover_shopee_login(
+            self.browser, store_id, autofill_timeout=self.autofill_timeout,
+            wait_timeout=self.verify_wait_timeout, poll_interval=self.poll_interval,
+            progress=self.progress, stop_event=self.stop_event,
+        )
 
     def _complete_password_verification(self, store_id: str) -> bool:
         state = self._raw_state(store_id, require_invoice_fields=False)
@@ -605,7 +716,7 @@ class ShopeeIdInvoiceGateway:
                 last_wait_reason = wait_reason
             if ready and not observing_submission and next_click_at <= time.monotonic() < deadline:
                 try:
-                    self.browser.click_verified(store_id, dialog["verify_selector"], VERIFY_CLICK_GUARD_JS)
+                    self.browser.click_verified(store_id, dialog["verify_selector"], finance_verify_guard())
                 except ZiniaoClickNotDispatchedError:
                     undispatched += 1
                     delay = min(3.0, self.poll_interval * (1 + min(undispatched, self.max_verify_attempts)))
@@ -649,6 +760,7 @@ class ShopeeIdInvoiceGateway:
         deadline = time.monotonic() + max(self.timeout, 0.0)
         clicked_more = False
         verified = False
+        previous_ready = None
         while True:
             state = self._raw_state(store_id)
             dialog = state.get("password_dialog") or {}
@@ -659,6 +771,7 @@ class ShopeeIdInvoiceGateway:
                 self._complete_password_verification(store_id)
                 deadline += time.monotonic() - started
                 verified = True
+                previous_ready = None
                 continue
             path = urlsplit(str(state.get("url") or "")).path.rstrip("/")
             if (
@@ -669,6 +782,7 @@ class ShopeeIdInvoiceGateway:
             ):
                 self.browser.click(store_id, state["more_button_selector"])
                 clicked_more = True
+                previous_ready = None
                 continue
             if (
                 path == "/portal/finance/income/invoice"
@@ -677,9 +791,16 @@ class ShopeeIdInvoiceGateway:
             ):
                 selector_count = (state.get("month_selector") or {}).get("count", 0)
                 if selector_count == 1:
-                    return state
+                    ready = self._month_navigation_signature(state)
+                    if ready == previous_ready:
+                        return state
+                    previous_ready = ready
                 if selector_count > 1:
                     raise ValueError("税票页面存在多个月份下拉选择器，无法唯一确认")
+                if selector_count != 1:
+                    previous_ready = None
+            else:
+                previous_ready = None
             if time.monotonic() >= deadline:
                 raise ValueError("等待 Shopee 印尼 My Tax Invoices 页面就绪超时")
             time.sleep(min(self.poll_interval, max(0.0, deadline - time.monotonic())))
@@ -688,6 +809,18 @@ class ShopeeIdInvoiceGateway:
     def _validate_layout_guards(state: dict[str, Any]) -> None:
         if (state.get("month_selector") or {}).get("count") != 1:
             raise ValueError("税票页面月份选择器不唯一或缺失")
+        if get_site().country == "VN":
+            headers = tuple(str(x).strip().casefold() for x in state.get("header_columns", []))
+            # The verified VN empty-month view omits the entire table, including
+            # its header. This permits choosing another month, not claiming the
+            # target month is empty: selection and settled-state checks below
+            # still require that month's explicit empty option and two readings.
+            confirmed_empty_without_table = (
+                not headers and not state.get("rows")
+                and state.get("no_receipt_found") is True
+            )
+            if headers != VN_INVOICE_HEADERS and not confirmed_empty_without_table:
+                raise ValueError("越南税票表格列头与已核验的六列结构不一致")
         if int(state.get("table_count") or 0) > 1:
             raise ValueError("税票页面存在多个数据表格，无法唯一确认下载范围")
         if int(state.get("pagination_count") or 0) > 0:
@@ -698,10 +831,14 @@ class ShopeeIdInvoiceGateway:
         row_index = row.get("row_index")
         if int(row.get("cell_count") or 0) < 4 or not row.get("download_row_present"):
             raise ValueError(f"第 {row_index} 行结构异常，缺少描述、日期或下载操作区")
+        if get_site().country == "VN" and int(row.get("cell_count") or 0) != 6:
+            raise ValueError(f"第 {row_index} 行不是已核验的越南六列税票结构")
         description = str(row.get("description") or "").strip()
         date_text = str(row.get("date") or "").strip()
         if not description and not date_text:
             raise ValueError(f"第 {row_index} 行缺少描述和日期信息")
+        if get_site().country == "VN" and not _vn_invoice_period_matches(date_text, target_month):
+            raise ValueError(f"第 {row_index} 行费用期间不是所选完整自然月")
         row_months = extract_months_from_text(f"{description} {date_text}")
         if row_months != {target_month}:
             found_text = "、".join(sorted(row_months)) if row_months else "无法识别月份"
@@ -717,6 +854,8 @@ class ShopeeIdInvoiceGateway:
             if lower == "master invoice":
                 by_type["master_invoice"].append(action)
             elif lower == "tax invoice":
+                if get_site().country == "VN":
+                    raise ValueError("越南费用行出现未验收的独立 Tax Invoice，请核对站点能力后重试")
                 by_type["tax_invoice"].append(action)
             else:
                 raise ValueError(f"第 {row_index} 行出现未识别的下载按钮：{label or '空'}")
@@ -734,6 +873,8 @@ class ShopeeIdInvoiceGateway:
                 raise ValueError(
                     f"第 {row_index} 行（{description}）的 {expected_label} 按钮不可操作"
                 )
+            if get_site().country == "VN" and key == "master_invoice" and candidate.get("format") != "PDF Format":
+                raise ValueError("越南 Master Invoice 未确认 PDF Format，已停止下载")
             selected_actions[key] = candidate
         return selected_actions
 
@@ -772,7 +913,8 @@ class ShopeeIdInvoiceGateway:
                 verified = True
                 previous_signature = None
                 continue
-            self._validate_layout_guards(state)
+            if not state.get("busy"):
+                self._validate_layout_guards(state)
             selected_text = (state.get("month_selector") or {}).get("selected_text", "")
             selected_month = parse_month_label(selected_text)
             popper_count = (state.get("month_options") or {}).get("popper_count", 0)
@@ -826,25 +968,106 @@ class ShopeeIdInvoiceGateway:
             time.sleep(min(self.poll_interval, max(0.0, deadline - time.monotonic())))
 
     def _select_month(self, store_id: str, target_month: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        try:
+            return self._select_month_once(store_id, target_month)
+        except ShopeeLoginRequired:
+            self._recover_login(store_id)
+            self._navigate_to_invoice_page(store_id)
+            return self._select_month_once(store_id, target_month)
+
+    @classmethod
+    def _month_navigation_signature(cls, state: dict[str, Any]) -> tuple[Any, ...]:
+        selector = state.get("month_selector") or {}
+        menu = state.get("month_options") or {}
+        return (
+            selector.get("count"), selector.get("selector"),
+            cls._settled_snapshot_signature(state),
+            tuple(state.get("header_columns") or []),
+            state.get("table_count"), state.get("pagination_count"),
+            int(menu.get("popper_count") or 0),
+            tuple((o.get("text"), o.get("selector"), o.get("disabled"), o.get("is_empty_month"))
+                  for o in (menu.get("options") or [])),
+        )
+
+    @staticmethod
+    def _month_reopen_guard(selector_info: dict[str, Any]) -> str:
+        page_state = VN_PAGE_STATE if get_site().country == "VN" else PAGE_STATE
+        expected = json.dumps({"origin": f"https://{get_site().host}",
+                               "selector": selector_info["selector"],
+                               "month": selector_info.get("selected_text")})
+        return "const expected = " + expected + "; const state = JSON.parse(" + page_state + ");" + r"""
+const menu = state.month_options;
+return location.origin === expected.origin && location.pathname.replace(/\/$/, '') === '/portal/finance/income/invoice' &&
+  !state.busy && !state.challenge && !state.password_dialog.password_visible &&
+  state.month_selector.count === 1 && state.month_selector.selected_text === expected.month &&
+  document.querySelectorAll(expected.selector).length === 1 && document.querySelector(expected.selector) === arguments[0] &&
+  menu.popper_count === 0 && menu.options.length === 0;
+"""
+
+    def _select_month_once(self, store_id: str, target_month: str) -> tuple[dict[str, Any], dict[str, Any]]:
         state = self._ensure_invoice_page(store_id)
         self._validate_layout_guards(state)
         selector_info = state["month_selector"]
-        self.browser.click(store_id, selector_info["selector"])
-
+        initial_signature = self._month_navigation_signature(state)
         deadline = time.monotonic() + max(self.timeout, 0.0)
+        retry_at = deadline
+        opened_once = False
+        retried_open = False
+        previous_closed = None
+        previous_menu = None
         options: list[dict[str, Any]] = []
         while True:
-            state = self._raw_state(store_id)
             month_options = state.get("month_options") or {}
             popper_count = int(month_options.get("popper_count") or 0)
             if popper_count > 1:
                 raise ValueError("页面出现多个月份下拉选项浮层（.eds-popper），无法唯一确认")
-            if popper_count == 1 and month_options.get("options"):
-                options = list(month_options["options"])
-                break
+            if (popper_count == 1 and month_options.get("options")
+                    and month_options.get("interactable") is True and not state.get("busy")
+                    and not (state.get("password_dialog") or {}).get("password_visible")):
+                menu_signature = (
+                    month_options.get("rect"),
+                    tuple((option.get("text"), option.get("selector"), option.get("disabled"),
+                           option.get("is_empty_month"), option.get("rect"))
+                          for option in month_options["options"]),
+                )
+                if menu_signature == previous_menu:
+                    options = list(month_options["options"])
+                    break
+                previous_menu = menu_signature
+            else:
+                previous_menu = None
+            if not opened_once:
+                # A previously expanded menu must never be toggled closed.
+                if popper_count == 0:
+                    self.browser.click(store_id, selector_info["selector"])
+                    retry_at = time.monotonic() + min(1.0, max(self.timeout, 0.0) / 3)
+                opened_once = True
+            else:
+                closed = (
+                    not state.get("busy") and not (state.get("password_dialog") or {}).get("password_visible")
+                    and urlsplit(str(state.get("url") or "")).path.rstrip("/") == "/portal/finance/income/invoice"
+                    and popper_count == 0 and not month_options.get("options")
+                    and self._month_navigation_signature(state) == initial_signature
+                )
+                if closed and previous_closed and not retried_open and time.monotonic() >= retry_at:
+                    # Opening a filter is reversible. Retry only once after two
+                    # unchanged, closed observations; never replay a month
+                    # selection, Export, Verify or invoice download here.
+                    retried_open = True
+                    try:
+                        self.browser.click_verified(store_id, selector_info["selector"],
+                                                    self._month_reopen_guard(selector_info))
+                    except ZiniaoClickNotDispatchedError:
+                        # The menu may have opened between the read and guard.
+                        # Re-observe it without spending another click.
+                        pass
+                previous_closed = closed
             if time.monotonic() >= deadline:
+                if popper_count == 1:
+                    raise ValueError("月份选项列表动画或位置尚未稳定，已停止以防选错月份")
                 raise ValueError("点击月份选择器后未弹出月份选项列表（.eds-popper）")
             time.sleep(min(self.poll_interval, max(0.0, deadline - time.monotonic())))
+            state = self._raw_state(store_id)
 
         matched_options = [
             opt for opt in options if parse_month_label(opt.get("text")) == target_month
@@ -874,6 +1097,22 @@ class ShopeeIdInvoiceGateway:
         expected_row: dict[str, Any],
         action_key: str,
     ) -> str:
+        try:
+            return self._revalidate_before_click_once(
+                store_id, target_month, expected_row_count, expected_row, action_key
+            )
+        except ShopeeLoginRequired:
+            self._recover_login(store_id)
+            self._navigate_to_invoice_page(store_id)
+            self._select_month(store_id, target_month)
+            return self._revalidate_before_click_once(
+                store_id, target_month, expected_row_count, expected_row, action_key
+            )
+
+    def _revalidate_before_click_once(
+        self, store_id: str, target_month: str, expected_row_count: int,
+        expected_row: dict[str, Any], action_key: str,
+    ) -> str:
         state = self._raw_state(store_id)
         dialog = state.get("password_dialog") or {}
         if dialog.get("password_visible"):
@@ -892,6 +1131,9 @@ class ShopeeIdInvoiceGateway:
         live_rows = state.get("rows") or []
         if len(live_rows) != expected_row_count:
             raise ValueError("下载前复核失败：税票表格行数发生变化")
+        identities = [(r.get("description"), r.get("date"), r.get("amount")) for r in live_rows]
+        if len(identities) != len(set(identities)):
+            raise ValueError("税票行存在无法凭费用、期间和金额唯一区分的重复票据，已停止以防错票")
         row_index = int(expected_row["row_index"])
         live_row = next((r for r in live_rows if int(r.get("row_index") or 0) == row_index), None)
         if live_row is None:
@@ -901,6 +1143,8 @@ class ShopeeIdInvoiceGateway:
             or live_row.get("date") != expected_row.get("date")
         ):
             raise ValueError(f"下载前复核失败：第 {row_index} 行的描述或日期已发生变化")
+        if live_row.get("amount") != expected_row.get("amount"):
+            raise ValueError(f"下载前复核失败：第 {row_index} 行金额已发生变化")
         validated_actions = self._validate_row_actions_and_month(live_row, target_month)
         planned_actions = self._validate_row_actions_and_month(expected_row, target_month)
         if set(validated_actions) != set(planned_actions):
@@ -912,6 +1156,13 @@ class ShopeeIdInvoiceGateway:
         return str(live_action["selector"])
 
     def export(self, store: dict[str, Any], month: str, store_dir: str | Path) -> dict[str, Any]:
+        country = str(store.get("country") or "ID").upper()
+        if self._session_store_id is not None and get_site().country != country:
+            raise ValueError("当前店铺会话国家与下载任务不一致")
+        with use_site(country):
+            return self._export_in_site(store, month, store_dir)
+
+    def _export_in_site(self, store: dict[str, Any], month: str, store_dir: str | Path) -> dict[str, Any]:
         if self._session_store_id is not None:
             if self._session_store_id != str(store["store_id"]):
                 raise ValueError("当前工作会话已绑定其他店铺")
@@ -939,7 +1190,7 @@ class ShopeeIdInvoiceGateway:
         return result
 
     def _navigate_to_invoice_page(self, store_id: str) -> None:
-        _navigate_url(self.browser, store_id, INVOICE_URL)
+        _navigate_url(self.browser, store_id, get_site().invoice_url)
 
     def _validate_store(self, store: dict[str, Any]) -> str:
         store_id = str(store.get("store_id") or "").strip()
@@ -958,6 +1209,12 @@ class ShopeeIdInvoiceGateway:
 
     @contextmanager
     def store_session(self, store: dict[str, Any]):
+        with use_site(str(store.get("country") or "ID").upper()):
+            with self._store_session_in_site(store):
+                yield
+
+    @contextmanager
+    def _store_session_in_site(self, store: dict[str, Any]):
         """Open once for a store's selected months, and verify closure once."""
         store_id = self._validate_store(store)
         if self._session_store_id is not None:
@@ -967,7 +1224,7 @@ class ShopeeIdInvoiceGateway:
             if self.stop_event is not None and self.stop_event.is_set():
                 raise ValueError("批次已暂停，未打开后续店铺")
             try:
-                self.browser.open_store(store, url=MY_REPORTS_INCOME_URL)
+                self.browser.open_store(store, url=get_site().reports_url)
             except Exception:
                 if self.halted and self.stop_event is not None:
                     self.stop_event.set()
@@ -988,8 +1245,9 @@ class ShopeeIdInvoiceGateway:
 
     def _export(self, store: dict[str, Any], month: str, store_dir: Path) -> dict[str, Any]:
         store_id = self._validate_store(store)
+        self._login_recovery_used = False
         if self._session_store_id is None:
-            self.browser.open_store(store, url=MY_REPORTS_INCOME_URL)
+            self.browser.open_store(store, url=get_site().reports_url)
 
         downloaded_files: list[dict[str, Any]] = []
         row_records: list[dict[str, Any]] = []
@@ -1007,19 +1265,22 @@ class ShopeeIdInvoiceGateway:
                 poll_interval=self.poll_interval,
                 max_history_pages=self.max_history_pages,
                 verify_password=lambda: self._complete_password_verification(store_id),
+                recover_login=lambda: self._recover_login(store_id),
                 progress=self.progress,
             )
             income_empty = income_info.get("no_data") is True
-            if income_empty and not validate_empty_income_evidence(income_info.get("empty_evidence"), month):
+            if income_empty and not validate_empty_income_evidence(income_info.get("empty_evidence"), month, country=get_site().country):
                 raise ValueError("收入报表无数据证据无效，不能跳过下载")
             income_summary = {
                 "filename": income_info.get("filename", ""),
                 "period_start": income_info["period_start"], "period_end": income_info["period_end"],
                 "source": income_info["source"], "no_data": income_empty,
-                "currency": income_info.get("currency", "Rp"),
+                "currency": income_info.get("currency", get_site().currency),
                 "history_page": income_info.get("history_page"),
             }
             income_evidence = {
+                "country": get_site().country,
+                "tax_invoice_policy": "not_applicable" if get_site().country == "VN" else "required",
                 "income_report_count": 0 if income_empty else 1,
                 "income_report_source": income_info["source"],
                 "income_report_period": f"{income_info['period_start']}_{income_info['period_end']}",
@@ -1037,7 +1298,9 @@ class ShopeeIdInvoiceGateway:
                     "report_period": f"{income_info['period_start']}_{income_info['period_end']}",
                     "period_start": income_info["period_start"],
                     "period_end": income_info["period_end"],
-                    "currency": income_info.get("currency", "Rp"),
+                    "currency": income_info.get("currency", get_site().currency),
+                    **({"income_components": income_info["income_components"], "source_archive": income_info["source_archive"]}
+                       if "income_components" in income_info else {}),
                     "report_source": income_info["source"],
                     "filename": income_info["filename"],
                     "path": income_info["path"],
@@ -1081,7 +1344,7 @@ class ShopeeIdInvoiceGateway:
             unavailable_documents = []
             for row in rows:
                 actions = self._validate_row_actions_and_month(row, month)
-                if "tax_invoice" not in actions:
+                if "tax_invoice" not in actions and get_site().country != "VN":
                     unavailable_documents.append({
                         "row_index": int(row["row_index"]),
                         "invoice_type": "tax_invoice",
@@ -1151,7 +1414,7 @@ class ShopeeIdInvoiceGateway:
         income_count = sum(1 for item in downloaded_files if item["invoice_type"] == INCOME_REPORT_TYPE)
         master_count = sum(1 for item in downloaded_files if item["invoice_type"] == "master_invoice")
         tax_count = sum(1 for item in downloaded_files if item["invoice_type"] == "tax_invoice")
-        if income_count != (0 if income_empty else 1) or master_count != expected_row_count or tax_count != expected_row_count - len(unavailable_documents):
+        if income_count != (0 if income_empty else 1) or master_count != expected_row_count or tax_count != (0 if get_site().country == "VN" else expected_row_count - len(unavailable_documents)):
             raise InvoiceExportError(
                 f"下载数量不完整：收入报表 {income_count} 份，税票共 {expected_row_count} 行（Master Invoice {master_count} 份，Tax Invoice {tax_count} 份）",
                 partial_files=downloaded_files,

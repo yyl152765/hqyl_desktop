@@ -33,15 +33,31 @@ from backend.services.temu_on_sale_export import (
 from backend.services.shopee_id_income_report import INCOME_REPORT_TYPE, validate_income_xlsx, validate_empty_income_evidence
 
 
-SCHEMA = "shopee_id_monthly_invoice_v5"
+SCHEMA = "shopee_monthly_invoice_v6"
+V5_SCHEMA = "shopee_id_monthly_invoice_v5"
 V4_SCHEMA = "shopee_id_monthly_invoice_v4"
 V3_SCHEMA = "shopee_id_monthly_invoice_v3"
 PREVIOUS_SCHEMA = "shopee_id_monthly_invoice_v2"
 LEGACY_SCHEMA = "shopee_id_monthly_invoice_v1"
 TERMINAL = {"success", "unavailable", "empty_month"}
-STORE_SCOPES = {"named", "all_indonesia"}
+STORE_SCOPES = {"named", "all_indonesia", "all_selected"}
+COUNTRY_NAMES = {"ID": "印尼", "VN": "越南"}
+# Approved finance output: one workbook, keeping both sets of sheets intact.
+SUPPORTED_INCOME_DELIVERY_MODES: frozenset[str] = frozenset({"merged_workbook"})
 MAX_WORKERS = 5
 RETRYABLE = {"pending", "running", "failed", "no_data"}
+
+
+def validate_countries(payload: Mapping[str, Any]) -> list[str]:
+    raw = payload.get("countries", [payload.get("country", "ID")])
+    if not isinstance(raw, list) or not raw or any(not isinstance(c, str) for c in raw):
+        raise ValueError("请至少选择一个支持的站点：印尼、越南")
+    countries = sorted({c.strip().upper() for c in raw})
+    if any(c not in COUNTRY_NAMES for c in countries):
+        raise ValueError("仅支持 Shopee 印尼和越南站点")
+    if "country" in payload and countries != [str(payload["country"]).strip().upper()]:
+        raise ValueError("country 与 countries 站点参数不一致")
+    return countries
 
 
 def validate_months(payload: Mapping[str, Any], *, today: date | None = None) -> list[str]:
@@ -69,10 +85,10 @@ def validate_workers(value: Any = MAX_WORKERS) -> int:
     return value
 
 _OTHER_COUNTRY_CN_RE = re.compile(
-    r"泰国|菲律宾|越南|马来(?:西亚)?|新加坡|台湾|巴西|墨西哥|哥伦比亚|智利"
+    r"泰国|菲律宾|马来(?:西亚)?|新加坡|台湾|巴西|墨西哥|哥伦比亚|智利"
 )
 _OTHER_COUNTRY_CODE_RE = re.compile(
-    r"(?:^|[\s\-_]|sp|shopee)(?:th|ph|vn|my|sg|tw|br|mx|co|cl)(?:\d+|[\s\-_]|$)",
+    r"(?:^|[\s\-_]|sp|shopee)(?:th|ph|my|sg|tw|br|mx|co|cl)(?:\d+|[\s\-_]|$)",
     re.IGNORECASE,
 )
 _OTHER_PLATFORM_NAME_RE = re.compile(
@@ -101,6 +117,17 @@ _SHORTHAND_OTHER_COUNTRY_RE = re.compile(
     r"(?:泰国|菲律宾|越南|马来(?:西亚)?|新加坡|台湾|巴西|墨西哥|哥伦比亚|智利|th|ph|vn|my|sg|tw|br|mx|co|cl)"
     r"(?:本土|跨境|仓发|企业|自营|官方|商城|mall|[\s\-_])*(?<!\d)(\d+)(?!\d)[\s号店]*$",
     re.IGNORECASE,
+)
+_VN_MARKER_RE = re.compile(
+    r"越南|\bviet\s*nam\b|\.vn\b|(?:^|[\s\-_]|sp|shopee|虾皮)vn(?:\d+|[\s\-_]|$)", re.I,
+)
+_VN_NUMBER_RE = re.compile(
+    r"(?:越南|(?:^|[\s\-_])(?:sp|shopee|虾皮)?[\s\-_]*vn)"
+    r"(?:本土|跨境|仓发|企业|自营|官方|商城|mall|店|号|[\s\-_])*(?<!\d)(\d+)(?!\d)", re.I,
+)
+_SHORTHAND_VN_RE = re.compile(
+    r"^\s*(?:sp|shopee|虾皮)?[\s\-_]*(?:越南|vietnam|vn)"
+    r"(?:本土|跨境|仓发|企业|自营|官方|商城|mall|[\s\-_])*(?<!\d)(\d+)(?!\d)[\s号店]*$", re.I,
 )
 
 
@@ -149,23 +176,26 @@ def parse_store_names(value: Any) -> list[str]:
             seen.add(key)
             names.append(cleaned)
     if not names:
-        raise ValueError("请至少填写一个 Shopee 印尼店铺名或店号简称，每行一个")
+        raise ValueError("请至少填写一个 Shopee 店铺名或国家店号简称，每行一个")
     return names
 
 
 def validate_store_selection(payload: Mapping[str, Any]) -> dict[str, Any]:
     # Older callers omit the scope and retain explicit-name behavior.
+    countries = validate_countries(payload)
     scope = payload.get("store_scope", "named")
     if not isinstance(scope, str) or scope not in STORE_SCOPES:
-        raise ValueError("店铺范围无效，请选择全部印尼 Shopee 店铺或指定店铺")
-    if scope == "all_indonesia":
-        return {"store_scope": scope, "store_names": []}
+        raise ValueError("店铺范围无效，请选择所选国家全部 Shopee 店铺或指定店铺")
+    if scope == "all_indonesia" and countries != ["ID"]:
+        raise ValueError("旧版全部印尼范围仅支持印尼站点，请改选所选国家全部店铺")
+    if scope in {"all_indonesia", "all_selected"}:
+        return {"store_scope": scope, "store_names": [], "countries": countries}
     raw_stores = payload.get("store_names")
     names = parse_store_names(raw_stores)
     raw_lines = raw_stores.splitlines() if isinstance(raw_stores, str) else raw_stores
     if len([line for line in raw_lines if _normalize_text(line)]) != len(names):
         raise ValueError("店铺名称不能重复，请删除重复项")
-    return {"store_scope": scope, "store_names": names}
+    return {"store_scope": scope, "store_names": names, "countries": countries}
 
 
 def validate_request(
@@ -203,20 +233,32 @@ def is_shopee_store(store: Mapping[str, Any]) -> bool:
     return True
 
 
+def _unsupported_site_reason(store: Mapping[str, Any], country: str) -> str:
+    platform = _normalize_text(store.get("platform_name") or store.get("platformName") or store.get("platform"))
+    if country == "VN" and re.search(r"中国|\bchina\b", platform, re.I):
+        return "越南本土账单入口尚不支持中国卖家中心多站点平台，请勿按越南店名猜选"
+    return ""
+
+
 def classify_store_country(store: Mapping[str, Any]) -> str:
-    platform = _normalize_text(store.get("platform_name") or "")
-    if _OTHER_COUNTRY_CN_RE.search(platform) or _OTHER_COUNTRY_CODE_RE.search(platform):
-        return "OTHER"
-    explicit = _normalize_text(store.get("site") or store.get("country") or "").upper()
-    if explicit and explicit not in {"ID", "INDONESIA", "印尼", "印度尼西亚"}:
-        return "OTHER"
-    store_name = _normalize_text(store.get("store_name") or store.get("browserName") or "")
-    if _OTHER_COUNTRY_CN_RE.search(store_name) or _OTHER_COUNTRY_CODE_RE.search(store_name):
-        return "OTHER"
-    if (explicit in {"ID", "INDONESIA", "印尼", "印度尼西亚"}
-            or _INDONESIA_MARKER_RE.search(platform) or _INDONESIA_MARKER_RE.search(store_name)):
-        return "ID"
-    return "UNKNOWN"
+    markers: set[str] = set()
+    aliases = {"ID": "ID", "INDONESIA": "ID", "印尼": "ID", "印度尼西亚": "ID",
+               "VN": "VN", "VIETNAM": "VN", "VIET NAM": "VN", "越南": "VN"}
+    for field in ("site", "country"):
+        explicit = _normalize_text(store.get(field)).upper()
+        if explicit:
+            markers.add(aliases.get(explicit, "OTHER"))
+    for text in (_normalize_text(store.get("platform_name")),
+                 _normalize_text(store.get("store_name") or store.get("browserName"))):
+        if _INDONESIA_MARKER_RE.search(text):
+            markers.add("ID")
+        if _VN_MARKER_RE.search(text):
+            markers.add("VN")
+        if _OTHER_COUNTRY_CN_RE.search(text) or _OTHER_COUNTRY_CODE_RE.search(text):
+            markers.add("OTHER")
+    if len(markers) > 1:
+        return "CONFLICT"
+    return next(iter(markers), "UNKNOWN")
 
 
 def extract_id_shop_numbers(store_name: str) -> set[int]:
@@ -233,6 +275,17 @@ def extract_id_shop_numbers(store_name: str) -> set[int]:
     return {int(match.group(1)) for match in _ID_SHOP_NUMBER_FALLBACK_RE.finditer(text)}
 
 
+def extract_shop_numbers(store_name: str, country: str = "ID") -> set[int]:
+    if country == "ID":
+        return extract_id_shop_numbers(store_name)
+    primary = {int(m.group(1)) for m in re.finditer(
+        r"越南(?:本土|跨境|仓发|企业|自营|官方|商城|mall|店|号|[\s\-_])*(?<!\d)(\d+)(?!\d)",
+        _normalize_text(store_name), re.I)}
+    if primary:
+        return primary
+    return {int(m.group(1)) for m in _VN_NUMBER_RE.finditer(_normalize_text(store_name))}
+
+
 def _parse_shorthand(query: str) -> tuple[str, int] | None:
     text = _normalize_text(query)
     if not text:
@@ -240,6 +293,9 @@ def _parse_shorthand(query: str) -> tuple[str, int] | None:
     match_id = _SHORTHAND_ID_RE.match(text)
     if match_id:
         return ("ID", int(match_id.group(1)))
+    match_vn = _SHORTHAND_VN_RE.match(text)
+    if match_vn:
+        return ("VN", int(match_vn.group(1)))
     match_other = _SHORTHAND_OTHER_COUNTRY_RE.match(text)
     if match_other:
         return ("OTHER", int(match_other.group(1)))
@@ -274,24 +330,52 @@ def _validated_catalog(catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def select_stores(selection: Mapping[str, Any], catalog: list[dict[str, Any]]) -> dict[str, Any]:
     selected = validate_store_selection(selection)
     if selected["store_scope"] == "named":
-        return match_stores(selected["store_names"], catalog)
-    stores = [store for store in _validated_catalog(catalog)
-              if is_shopee_store(store) and classify_store_country(store) == "ID"]
+        return match_stores(selected["store_names"], catalog, countries=selected["countries"])
+    countries = selected["countries"]
+    validated_catalog = _validated_catalog(catalog)
+    conflicting = [s for s in validated_catalog if is_shopee_store(s) and classify_store_country(s) == "CONFLICT"]
+    unsupported = [{"store_id": s["store_id"], "store_name": s["store_name"],
+                 "country": classify_store_country(s), "reason": _unsupported_site_reason(s, classify_store_country(s))}
+                for s in validated_catalog if is_shopee_store(s) and classify_store_country(s) in countries
+                and _unsupported_site_reason(s, classify_store_country(s))]
+    # All-store scopes select only confirmed entries. A conflicting catalogue
+    # row must be excluded, without blocking unrelated confirmed stores.
+    excluded = [{"store_id": s["store_id"], "store_name": s["store_name"],
+                 "country": "CONFLICT", "reason": "店铺国家信息冲突，请核对站点和名称"}
+                for s in conflicting] + unsupported
+    stores = [store for store in validated_catalog
+              if is_shopee_store(store) and classify_store_country(store) in countries
+              and not _unsupported_site_reason(store, classify_store_country(store))]
     def ordering(store):
-        numbers = extract_id_shop_numbers(store["store_name"])
-        return (min(numbers) if len(numbers) == 1 else float("inf"),
+        country = classify_store_country(store)
+        numbers = extract_shop_numbers(store["store_name"], country)
+        return (country, min(numbers) if len(numbers) == 1 else float("inf"),
                 store["store_name"].casefold(), store["store_id"])
     stores.sort(key=ordering)
+    label = "、".join(COUNTRY_NAMES[c] for c in countries)
+    issues = []
+    if not stores:
+        issues.append({"name": f"全部{label} Shopee 店铺", "error": f"当前紫鸟账号下未找到可确认的{label} Shopee 店铺", "candidates": []})
+    notices = []
+    if conflicting:
+        notices.append(f"已排除 {len(conflicting)} 家国家信息冲突的 Shopee 账号")
+    if unsupported:
+        notices.append(f"已排除 {len(unsupported)} 家尚未支持的中国卖家中心越南多站点账号")
     return {
-        "stores": [{**copy.deepcopy(s), "requested_name": s["store_name"]} for s in stores],
-        "issues": [] if stores else [{"name": "全部印尼 Shopee 店铺", "error": "当前紫鸟账号下未找到可确认的印尼 Shopee 店铺", "candidates": []}],
-        "can_start": bool(stores),
+        "stores": [{**copy.deepcopy(s), "country": classify_store_country(s), "requested_name": s["store_name"]} for s in stores],
+        "issues": issues,
+        "can_start": bool(stores) and not issues,
+        "excluded_stores": excluded,
+        "excluded_count": len(excluded),
+        "selection_notice": "；".join(notices),
     }
 
 
-def match_stores(names: Any, catalog: list[dict[str, Any]]) -> dict[str, Any]:
+def match_stores(names: Any, catalog: list[dict[str, Any]], *, countries: list[str] | None = None) -> dict[str, Any]:
     """Match requested names against ZiNiao catalog by exact full name or unique ID shorthand."""
     requested = parse_store_names(names)
+    countries = validate_countries({"countries": countries} if countries is not None else {})
+    label = "、".join(COUNTRY_NAMES[c] for c in countries)
     sanitized_catalog = _validated_catalog(catalog)
 
     matched: list[dict[str, Any]] = []
@@ -322,19 +406,16 @@ def match_stores(names: Any, catalog: list[dict[str, Any]]) -> dict[str, Any]:
                 })
                 continue
             country = classify_store_country(store)
-            if country == "OTHER":
+            if country not in countries:
                 issues.append({
                     "name": name,
-                    "error": "店铺站点不是印尼，仅支持 Shopee 印尼站点店铺",
+                    "error": f"店铺站点未确认为所选{label}，或国家信息冲突，请核对紫鸟站点和名称",
                     "candidates": [store["store_name"]],
                 })
                 continue
-            if country != "ID":
-                issues.append({
-                    "name": name,
-                    "error": "店铺名称未确认为印尼站点，请核对紫鸟店铺名称",
-                    "candidates": [store["store_name"]],
-                })
+            unsupported = _unsupported_site_reason(store, country)
+            if unsupported:
+                issues.append({"name": name, "error": unsupported, "candidates": [store["store_name"]]})
                 continue
             if store["store_id"] in used_ids:
                 issues.append({
@@ -343,7 +424,7 @@ def match_stores(names: Any, catalog: list[dict[str, Any]]) -> dict[str, Any]:
                     "candidates": [store["store_name"]],
                 })
                 continue
-            matched.append({**copy.deepcopy(store), "requested_name": name})
+            matched.append({**copy.deepcopy(store), "country": country, "requested_name": name})
             used_ids.add(store["store_id"])
             continue
 
@@ -351,23 +432,23 @@ def match_stores(names: Any, catalog: list[dict[str, Any]]) -> dict[str, Any]:
         if shorthand is None:
             issues.append({
                 "name": name,
-                "error": "未匹配到完整紫鸟店铺名；如需按简称匹配请使用“印尼+店号”（例如 印尼046）",
+                "error": "未匹配到完整紫鸟店铺名；请使用国家+店号（例如 印尼046、越南005）",
                 "candidates": [],
             })
             continue
 
         kind, target_number = shorthand
-        if kind == "OTHER":
+        if kind not in countries and kind != "MISSING_COUNTRY":
             issues.append({
                 "name": name,
-                "error": "仅支持 Shopee 印尼站点店铺，不支持其他国家站点",
+                "error": f"仅匹配所选 Shopee {label}站点店铺，不支持其他国家站点",
                 "candidates": [],
             })
             continue
         if kind == "MISSING_COUNTRY":
             issues.append({
                 "name": name,
-                "error": "店号简称必须包含印尼站点标识（例如 印尼046），不能仅输入纯数字",
+                "error": "店号简称必须包含国家站点标识（例如 印尼046、越南005），不能仅输入纯数字",
                 "candidates": [],
             })
             continue
@@ -376,14 +457,15 @@ def match_stores(names: Any, catalog: list[dict[str, Any]]) -> dict[str, Any]:
             store
             for store in sanitized_catalog
             if is_shopee_store(store)
-            and classify_store_country(store) == "ID"
-            and extract_id_shop_numbers(store["store_name"]) == {target_number}
+            and classify_store_country(store) == kind
+            and not _unsupported_site_reason(store, kind)
+            and extract_shop_numbers(store["store_name"], kind) == {target_number}
         ]
         if len(shopee_id_candidates) > 1:
             candidate_names = [store["store_name"] for store in shopee_id_candidates]
             issues.append({
                 "name": name,
-                "error": f"简称匹配到多个 Shopee 印尼店铺（{'、'.join(candidate_names[:5])}），请填写完整紫鸟店铺名",
+                "error": f"简称匹配到多个 Shopee {COUNTRY_NAMES[kind]}店铺（{'、'.join(candidate_names[:5])}），请填写完整紫鸟店铺名",
                 "candidates": candidate_names,
             })
             continue
@@ -397,7 +479,7 @@ def match_stores(names: Any, catalog: list[dict[str, Any]]) -> dict[str, Any]:
                     "candidates": [store["store_name"]],
                 })
                 continue
-            matched.append({**copy.deepcopy(store), "requested_name": name})
+            matched.append({**copy.deepcopy(store), "country": kind, "requested_name": name})
             used_ids.add(store["store_id"])
             continue
 
@@ -405,8 +487,8 @@ def match_stores(names: Any, catalog: list[dict[str, Any]]) -> dict[str, Any]:
             store
             for store in sanitized_catalog
             if not is_shopee_store(store)
-            and classify_store_country(store) == "ID"
-            and extract_id_shop_numbers(store["store_name"]) == {target_number}
+            and classify_store_country(store) == kind
+            and extract_shop_numbers(store["store_name"], kind) == {target_number}
         ]
         if non_shopee_same_number:
             issues.append({
@@ -415,10 +497,15 @@ def match_stores(names: Any, catalog: list[dict[str, Any]]) -> dict[str, Any]:
                 "candidates": [store["store_name"] for store in non_shopee_same_number],
             })
         else:
+            excluded = [s for s in sanitized_catalog if is_shopee_store(s)
+                        and classify_store_country(s) == kind
+                        and extract_shop_numbers(s["store_name"], kind) == {target_number}
+                        and _unsupported_site_reason(s, kind)]
             issues.append({
                 "name": name,
-                "error": "当前紫鸟账号下未找到对应的 Shopee 印尼店铺，请核对店号或完整名称",
-                "candidates": [],
+                "error": (_unsupported_site_reason(excluded[0], kind) if excluded else
+                          f"当前紫鸟账号下未找到对应的 Shopee {COUNTRY_NAMES[kind]}店铺，请核对店号或完整名称"),
+                "candidates": [s["store_name"] for s in excluded],
             })
 
     return {
@@ -437,11 +524,23 @@ def create_batch(
     store_scope: str = "named",
     months: list[str] | None = None,
     max_workers: int = MAX_WORKERS,
+    countries: list[str] | None = None,
 ) -> Path:
     if not isinstance(store_scope, str) or store_scope not in STORE_SCOPES:
         raise ValueError("店铺范围无效")
     if not stores:
         raise ValueError("批次没有可处理的店铺")
+    selected_countries = validate_countries({"countries": countries} if countries is not None else {})
+    if store_scope == "all_indonesia" and selected_countries != ["ID"]:
+        raise ValueError("全部印尼范围不能包含其他站点")
+    stores = copy.deepcopy(stores)
+    for store in stores:
+        store.setdefault("country", "ID")
+        country = store["country"]
+        if country not in selected_countries or classify_store_country(store) != country:
+            raise ValueError("店铺国家与批次范围不一致或站点信息冲突")
+        if _unsupported_site_reason(store, country):
+            raise ValueError(_unsupported_site_reason(store, country))
     selected_months = validate_months({"months": months} if months is not None else {"month": month})
     max_workers = validate_workers(max_workers)
     if len({str(s["store_id"]) for s in stores}) != len(stores):
@@ -463,6 +562,7 @@ def create_batch(
         "profile": profile,
         "month": validated_month,
         "months": selected_months,
+        "countries": selected_countries,
         "max_workers": max_workers,
         "store_scope": store_scope,
         "status": "pending",
@@ -471,6 +571,7 @@ def create_batch(
             {
                 "store_id": str(store["store_id"]),
                 "month": selected_month,
+                "country": store["country"],
                 "store_name": str(store["store_name"]),
                 "requested_name": str(store.get("requested_name") or store["store_name"]),
                 "platform_name": str(store.get("platform_name") or "Shopee"),
@@ -502,8 +603,15 @@ def load_batch(path: str | Path, profile: str | None = None) -> dict[str, Any]:
         record = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ValueError(f"无法读取税票批次清单：{exc}") from None
-    if not isinstance(record, dict) or record.get("schema") not in {SCHEMA, V4_SCHEMA, V3_SCHEMA, PREVIOUS_SCHEMA, LEGACY_SCHEMA}:
-        raise ValueError("不是有效的 Shopee 印尼月度税票批次清单")
+    if not isinstance(record, dict) or record.get("schema") not in {SCHEMA, V5_SCHEMA, V4_SCHEMA, V3_SCHEMA, PREVIOUS_SCHEMA, LEGACY_SCHEMA}:
+        raise ValueError("不是有效的 Shopee月度账单与税票批次清单")
+    legacy = record["schema"] != SCHEMA
+    if not legacy and "countries" not in record:
+        raise ValueError("批次缺少国家范围")
+    countries = validate_countries(record)
+    if legacy and countries != ["ID"]:
+        raise ValueError("旧版印尼批次不能包含其他国家")
+    record["countries"] = countries
     if profile is not None and record.get("profile") != profile:
         raise ValueError("所选紫鸟账号与此批次不一致，请切换回原账号或重新开始下载")
     if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", str(record.get("month") or "")):
@@ -519,20 +627,33 @@ def load_batch(path: str | Path, profile: str | None = None) -> dict[str, Any]:
     scope = record.get("store_scope", "named")
     if not isinstance(scope, str) or scope not in STORE_SCOPES:
         raise ValueError("批次店铺范围无效")
+    if scope == "all_indonesia" and countries != ["ID"]:
+        raise ValueError("全部印尼批次不能包含其他国家")
     record["store_scope"] = scope
     invoices_root = (manifest_path.parent / "invoices").resolve()
+    if not invoices_root.is_relative_to(manifest_path.parent):
+        raise ValueError("原件目录超出该批次目录")
     seen_ids: set[tuple[str, str]] = set()
-    identities: dict[str, tuple[str, str]] = {}
+    identities: dict[str, tuple[str, str, str]] = {}
     for store in stores:
         if not isinstance(store, dict) or not store.get("store_id") or not store.get("store_name"):
             raise ValueError("批次缺少稳定店铺 ID 或完整店铺名称")
         store_id = str(store["store_id"])
         store["store_id"] = store_id
+        if legacy:
+            store.setdefault("country", "ID")
+        country = store.get("country")
+        if country not in countries or (legacy and country != "ID"):
+            raise ValueError("店铺国家与批次范围不一致")
+        if classify_store_country(store) != country:
+            raise ValueError("店铺国家与名称或站点信息冲突")
+        if _unsupported_site_reason(store, country):
+            raise ValueError(_unsupported_site_reason(store, country))
         store.setdefault("month", record["month"])
         key = (store_id, store["month"])
         if store["month"] not in months or key in seen_ids:
             raise ValueError("批次包含无效月份或重复店铺月份")
-        identity = (store["store_name"], store.get("platform_name", ""))
+        identity = (store["store_name"], store.get("platform_name", ""), country)
         if store_id in identities and identities[store_id] != identity:
             raise ValueError("同一店铺的跨月份身份不一致")
         identities[store_id] = identity
@@ -546,6 +667,15 @@ def load_batch(path: str | Path, profile: str | None = None) -> dict[str, Any]:
             resolved = (manifest_path.parent / rel).resolve()
             if rel.is_absolute() or not resolved.is_relative_to(invoices_root):
                 raise ValueError("税票文件路径超出该批次目录")
+            for nested in _income_bundle_documents(file_entry):
+                nested_rel = Path(str(nested.get("path") or ""))
+                nested_path = (manifest_path.parent / nested_rel).resolve()
+                if (not str(nested.get("path") or "").strip() or nested_rel.is_absolute()
+                        or not nested_path.is_relative_to(invoices_root)):
+                    raise ValueError("收入组件或源 ZIP 路径超出该批次目录")
+            if country == "VN" and _income_bundle_documents(file_entry):
+                if file_entry.get("income_delivery_mode") in {None, "", "pending"}:
+                    file_entry["income_delivery_mode"] = "merged_workbook"
     if record["schema"] == LEGACY_SCHEMA:
         record.update(schema=SCHEMA, migrated_from=LEGACY_SCHEMA, status="incomplete",
                       error="此批次由旧版仅下载税票；请重试补齐整月收入 Excel，原文件保留")
@@ -553,7 +683,7 @@ def load_batch(path: str | Path, profile: str | None = None) -> dict[str, Any]:
             store["income_report_count"] = 0
             if store["status"] in {"success", "no_data"}:
                 store.update(status="failed", error="旧版批次尚未下载整月收入 Excel")
-    elif record["schema"] in {PREVIOUS_SCHEMA, V3_SCHEMA, V4_SCHEMA}:
+    elif record["schema"] in {PREVIOUS_SCHEMA, V3_SCHEMA, V4_SCHEMA, V5_SCHEMA}:
         record.update(migrated_from=record["schema"], schema=SCHEMA)
     return record
 
@@ -569,7 +699,13 @@ def public_result(path: str | Path, record: dict[str, Any] | None = None) -> dic
             if file_entry.get("path"):
                 abs_path = (manifest_path.parent / file_entry["path"]).resolve()
                 file_entry["path"] = str(abs_path)
-                output_files.append(str(abs_path))
+                if str(abs_path) not in output_files:
+                    output_files.append(str(abs_path))
+                for nested in _income_bundle_documents(file_entry):
+                    nested_path = (manifest_path.parent / nested["path"]).resolve()
+                    nested["path"] = str(nested_path)
+                    if str(nested_path) not in output_files:
+                        output_files.append(str(nested_path))
                 if not store_dir:
                     # Both Income_Report/file.xlsx and row_N/Type/file.pdf live under attempt_N.
                     store_dir = str(next((p for p in abs_path.parents if re.fullmatch(r"attempt_\d+", p.name)), abs_path.parent))
@@ -594,7 +730,8 @@ def public_result(path: str | Path, record: dict[str, Any] | None = None) -> dic
         try:
             for store in stores:
                 _validate_completeness(store.get("files") or [], int(store.get("row_count") or 0),
-                                       store.get("evidence") or {}, store.get("month", record["month"]))
+                                       store.get("evidence") or {}, store.get("month", record["month"]),
+                                       store.get("country", "ID"))
                 if store["status"] != _saved_status(store.get("files") or [], store.get("evidence") or {}):
                     raise ValueError("店铺状态与已保存文件及税票证据不一致")
         except (ValueError, TypeError, KeyError):
@@ -625,6 +762,7 @@ def public_result(path: str | Path, record: dict[str, Any] | None = None) -> dic
         "profile": record["profile"],
         "month": record["month"],
         "months": record.get("months", [record["month"]]),
+        "countries": record.get("countries", ["ID"]),
         "max_workers": record.get("max_workers", MAX_WORKERS),
         "store_scope": record.get("store_scope", "named"),
         "status": record["status"],
@@ -652,30 +790,48 @@ def public_result(path: str | Path, record: dict[str, Any] | None = None) -> dic
         "completion_message": message,
         "can_retry": any(s["status"] in RETRYABLE for s in stores) and record.get("status") != "running",
         "can_supplement": unavailable_count > 0 and record.get("status") != "running",
+        "delivery_dir": record.get("delivery_dir", ""),
+        "delivery_files": copy.deepcopy(record.get("delivery_files", [])),
+        "delivery_status": record.get("delivery_status", "pending"),
+        "delivery_error": record.get("delivery_error", ""),
+        "can_build_delivery": bool(output_files) and record.get("status") not in {"pending", "running"},
     }
 
 
 def fail_batch(path: str | Path, profile: str | None, error: str) -> dict[str, Any]:
     manifest_path = Path(path).resolve()
-    record = load_batch(manifest_path, profile)
-    record["status"] = "failed"
-    record["error"] = str(error)
-    for store in record["stores"]:
-        if store["status"] in {"pending", "running"}:
-            store["status"] = "failed"
-            store["error"] = str(error)
-    write_json(manifest_path, record)
-    return public_result(manifest_path, record)
+    with batch_lock(manifest_path):
+        record = load_batch(manifest_path, profile)
+        _backup_migrated_manifest(manifest_path, record)
+        record["status"] = "failed"
+        record["error"] = str(error)
+        for store in record["stores"]:
+            if store["status"] in {"pending", "running"}:
+                store["status"] = "failed"
+                store["error"] = str(error)
+        write_json(manifest_path, record)
+        return public_result(manifest_path, record)
 
 
-def _validate_completeness(files: list[dict[str, Any]], row_count: int, evidence: dict[str, Any], month: str | None = None) -> None:
+def _validate_completeness(files: list[dict[str, Any]], row_count: int, evidence: dict[str, Any], month: str | None = None,
+                           country: str = "ID") -> None:
+    if country not in COUNTRY_NAMES:
+        raise ValueError("文件校验站点无效")
+    policy = evidence.get("tax_invoice_policy", "required")
+    if policy not in {"required", "not_applicable"} or (policy == "not_applicable" and country != "VN"):
+        raise ValueError("站点税票策略证据无效")
+    required_actions = {"master_invoice"} if policy == "not_applicable" else set(REQUIRED_ACTIONS)
     income_empty = "income_no_data" in evidence
-    if income_empty and (not month or not validate_empty_income_evidence(evidence["income_no_data"], month)):
+    if income_empty and (not month or not (
+            validate_empty_income_evidence(evidence["income_no_data"], month) if country == "ID"
+            else validate_empty_income_evidence(evidence["income_no_data"], month, country=country))):
         raise ValueError("缺少目标整月收入报表无数据的有效证据")
     expected_income_count = 0 if income_empty else 1
     unavailable = evidence.get("unavailable_documents", [])
     if not isinstance(unavailable, list):
         raise ValueError("缺失税票的页面证据无效")
+    if policy == "not_applicable" and unavailable:
+        raise ValueError("不适用税票的站点不能同时标记缺失税票")
     missing_tax_rows = set()
     for item in unavailable:
         if not isinstance(item, dict):
@@ -692,7 +848,7 @@ def _validate_completeness(files: list[dict[str, Any]], row_count: int, evidence
                 or any(label not in {"master invoice", "itemised billing", "itemized billing"} for label in normalized_labels)):
             raise ValueError("缺失税票的页面证据未确认 Master Invoice 或含未知按钮")
         missing_tax_rows.add(row)
-    if row_count < 0 or len(files) != expected_income_count + row_count * len(REQUIRED_ACTIONS) - len(missing_tax_rows):
+    if row_count < 0 or len(files) != expected_income_count + row_count * len(required_actions) - len(missing_tax_rows):
         raise ValueError("下载结果需包含一份整月收入 Excel，以及每行 Master Invoice 和 Tax Invoice PDF")
     income = [f for f in files if f["invoice_type"] == INCOME_REPORT_TYPE]
     if len(income) != expected_income_count or (income and income[0]["row_index"] != 0):
@@ -704,7 +860,7 @@ def _validate_completeness(files: list[dict[str, Any]], row_count: int, evidence
         if item["invoice_type"] != INCOME_REPORT_TYPE:
             by_row.setdefault(item["row_index"], set()).add(item["invoice_type"])
     if set(by_row) != set(range(1, row_count + 1)) or any(
-        kinds != ({"master_invoice"} if row in missing_tax_rows else set(REQUIRED_ACTIONS))
+        kinds != ({"master_invoice"} if row in missing_tax_rows else required_actions)
         for row, kinds in by_row.items()
     ):
         raise ValueError("部分税票行缺少 Master Invoice 或 Tax Invoice")
@@ -716,29 +872,39 @@ def _validate_completeness(files: list[dict[str, Any]], row_count: int, evidence
 
 def _verify_saved_store_files(batch_root: Path, store: dict[str, Any], month: str) -> None:
     files = store.get("files") or []
-    _validate_completeness(files, int(store.get("row_count") or 0), store.get("evidence") or {}, month)
+    _validate_completeness(files, int(store.get("row_count") or 0), store.get("evidence") or {}, month,
+                           store.get("country", "ID"))
     if store.get("status") == "empty_month" and files:
         raise ValueError("无账单店铺存在文件，需重新核对")
     for entry in files:
         file_path = (batch_root / str(entry.get("path") or "")).resolve()
-        info = (validate_income_xlsx(file_path, month) if entry["invoice_type"] == INCOME_REPORT_TYPE
-                else validate_pdf(file_path))
+        info = (_validate_income_entry(entry, month, store.get("country", "ID"), batch_root) if entry["invoice_type"] == INCOME_REPORT_TYPE
+                else _validate_country_pdf(file_path, store.get("country", "ID")))
         if info["sha256"] != entry.get("sha256"):
             raise ValueError(f"文件校验值发生变化：{file_path.name}")
 
 
 def _normalize_store_files(
-    batch_root: Path, attempt_dir: Path, files: list[dict[str, Any]], month: str,
+    batch_root: Path, attempt_dir: Path, files: list[dict[str, Any]], month: str, country: str = "ID",
 ) -> list[dict[str, Any]]:
     normalized: list[dict[str, Any]] = []
     for item in files:
-        raw_path = Path(str(item.get("path") or "")).resolve()
+        raw = Path(str(item.get("path") or ""))
+        raw_path = (raw if raw.is_absolute() else batch_root / raw).resolve()
         if not raw_path.is_relative_to(attempt_dir.resolve()):
             raise ValueError("下载的文件不在本店本次尝试目录内")
         kind = str(item.get("invoice_type") or "")
         if kind not in {*REQUIRED_ACTIONS, INCOME_REPORT_TYPE}:
             raise ValueError("下载文件类型无效")
-        verified = validate_income_xlsx(raw_path, month) if kind == INCOME_REPORT_TYPE else validate_pdf(raw_path)
+        if kind != INCOME_REPORT_TYPE and ("income_components" in item or "source_archive" in item):
+            raise ValueError("非收入文件不能包含收入组件或源 ZIP")
+        if kind == INCOME_REPORT_TYPE:
+            # Check every nested path against this attempt before any validator
+            # reads bytes; no component may borrow an older attempt's file.
+            _normalize_income_bundle(item, batch_root, attempt_dir)
+            verified = _validate_income_entry(item, month, country, batch_root)
+        else:
+            verified = _validate_country_pdf(raw_path, country)
         if item.get("sha256") and verified["sha256"] != item["sha256"]:
             raise ValueError("下载文件 SHA-256 校验不一致")
         entry = {
@@ -753,14 +919,198 @@ def _normalize_store_files(
             "size": verified["size"],
             "sha256": verified["sha256"],
         }
+        for key in ("fee_name", "invoice_no", "invoice_number", "invoice_period"):
+            if item.get(key):
+                entry[key] = str(item[key])
         if kind == INCOME_REPORT_TYPE:
             source = item.get("report_source")
             if source not in {"history", "generated"}:
                 raise ValueError("收入报表缺少历史复用或新建来源记录")
             entry.update(period_start=verified["period_start"], period_end=verified["period_end"],
                          currency=verified["currency"], report_source=source)
+            entry.update(_normalize_income_bundle(verified, batch_root, attempt_dir))
+            if country == "VN" and _income_bundle_documents(entry):
+                entry["income_delivery_mode"] = "merged_workbook"
+            elif "income_delivery_mode" in item:
+                entry["income_delivery_mode"] = copy.deepcopy(item["income_delivery_mode"])
         normalized.append(entry)
     return normalized
+
+
+def _validate_country_income(path: Path, month: str, country: str) -> dict[str, Any]:
+    # Keep older ID integrations and injected validators compatible.
+    return validate_income_xlsx(path, month) if country == "ID" else validate_income_xlsx(path, month, country=country)
+
+
+def _income_bundle_documents(entry: Mapping[str, Any]) -> list[dict[str, Any]]:
+    if "income_components" not in entry and "source_archive" not in entry:
+        return []
+    if entry.get("invoice_type", INCOME_REPORT_TYPE) != INCOME_REPORT_TYPE:
+        raise ValueError("非收入记录不能包含收入组件")
+    components, archive = entry.get("income_components"), entry.get("source_archive")
+    if (not isinstance(components, list) or len(components) != 2
+            or any(not isinstance(c, dict) for c in components)
+            or any(not isinstance(c.get("component"), str) for c in components)
+            or {c.get("component") for c in components} != {"main", "shopee_xi"}
+            or not isinstance(archive, dict)):
+        raise ValueError("收入组件必须包含 main、shopee_xi 和源 ZIP 记录")
+    return [*components, archive]
+
+
+def _normalize_income_bundle(entry: Mapping[str, Any], batch_root: Path, attempt_dir: Path) -> dict[str, Any]:
+    if not _income_bundle_documents(entry):
+        return {}
+    value = {key: copy.deepcopy(entry[key]) for key in ("income_components", "source_archive")}
+    for nested in _income_bundle_documents(value):
+        raw = str(nested.get("path") or "").strip()
+        relative = Path(raw)
+        path = (relative if relative.is_absolute() else batch_root / relative).resolve()
+        if (not raw or not path.is_relative_to(attempt_dir.resolve())
+                or not path.is_relative_to(batch_root.resolve())):
+            raise ValueError("收入组件或源 ZIP 不在本店本次尝试目录内")
+        nested["path"] = str(path.relative_to(batch_root.resolve()))
+    return value
+
+
+def _validate_income_entry(entry: Mapping[str, Any], month: str, country: str, batch_root: Path) -> dict[str, Any]:
+    if _income_bundle_documents(entry):
+        from backend.services.shopee_id_income_report import validate_income_bundle
+        verified = validate_income_bundle(entry, month, country, batch_root)
+        if not _income_bundle_documents(verified):
+            raise ValueError("收入组件校验结果缺少完整组件和源 ZIP，不允许退化为仅主报表")
+        return verified
+    path = Path(str(entry.get("path") or ""))
+    if not path.is_absolute():
+        path = batch_root / path
+    return _validate_country_income(path.resolve(), month, country)
+
+
+def _validate_country_pdf(path: Path, country: str) -> dict[str, Any]:
+    return validate_pdf(path) if country == "ID" else validate_pdf(path, country=country)
+
+
+def _backup_migrated_manifest(path: Path, record: dict[str, Any]) -> None:
+    names = {LEGACY_SCHEMA: "manifest.tax_only_v1.json", PREVIOUS_SCHEMA: "manifest.v2.json",
+             V3_SCHEMA: "manifest.v3.json", V4_SCHEMA: "manifest.v4.json", V5_SCHEMA: "manifest.v5.json"}
+    if record.get("migrated_from") in names:
+        backup = path.with_name(names[record["migrated_from"]])
+        if not backup.exists():
+            shutil.copyfile(path, backup)
+
+
+def _remember_delivery_ownership(record: dict[str, Any], successful: list[dict] | None = None) -> None:
+    """Keep the last successful ownership proof separately from current output.
+
+    Failed copies and conflicts never authorize replacement. Preserve conflicting
+    old proofs for the delivery validator to reject; only a newly verified
+    delivery may replace the previous proof for its target path.
+    """
+    sources = [record.get("delivery_ownership_files"), record.get("delivery_files")]
+    sources.extend(s.get("delivery_files") for s in record.get("stores", []) if isinstance(s, Mapping))
+    if "delivery_ownership_files" not in record:
+        sources.append(record.get("finance_delivery_files"))
+        legacy = record.get("finance_delivery")
+        if isinstance(legacy, Mapping):
+            sources.append(legacy.get("delivery_files"))
+            sources.extend(s.get("delivery_files") for s in legacy.get("stores") or [] if isinstance(s, Mapping))
+    valid = lambda e: (isinstance(e, dict) and isinstance(e.get("relative_path"), str)
+                       and bool(e["relative_path"]) and not e.get("conflict")
+                       and e.get("status") in {"delivered", "generated", "reused", "repaired"})
+    key = lambda e: e["relative_path"].replace("\\", "/").casefold()
+    history = []
+    for items in sources:
+        for entry in items if isinstance(items, list) else []:
+            if valid(entry) and entry not in history:
+                history.append(copy.deepcopy(entry))
+    if successful is not None:
+        updates = [copy.deepcopy(e) for e in successful if valid(e)]
+        replaced = {key(e) for e in updates}
+        history = [e for e in history if key(e) not in replaced] + updates
+    record["delivery_ownership_files"] = history
+
+
+def _build_delivery_in_record(path: Path, record: dict[str, Any]) -> None:
+    """Build verified copies under the caller's batch lock; never alter download state."""
+    _remember_delivery_ownership(record)
+    source = copy.deepcopy(record)
+    errors: dict[tuple[str, str, str], list[str]] = {}
+    pending_modes: dict[tuple[str, str, str], str] = {}
+    identity = lambda s: (str(s["store_id"]), s["month"], s["country"])
+    for store in source["stores"]:
+        checked = []
+        for entry in store.get("files") or []:
+            try:
+                rel = Path(str(entry.get("path") or ""))
+                file_path = (path.parent / rel).resolve()
+                if rel.is_absolute() or not file_path.is_relative_to((path.parent / "invoices").resolve()):
+                    raise ValueError("原件路径超出批次")
+                kind = entry.get("invoice_type")
+                if kind not in {*REQUIRED_ACTIONS, INCOME_REPORT_TYPE}:
+                    raise ValueError("原件类型无效")
+                info = (_validate_income_entry(entry, store["month"], store["country"], path.parent)
+                        if kind == INCOME_REPORT_TYPE else _validate_country_pdf(file_path, store["country"]))
+                if info["sha256"] != entry.get("sha256") or info["size"] != entry.get("size"):
+                    raise ValueError("原件大小或 SHA-256 与清单不一致")
+                if _income_bundle_documents(entry):
+                    mode = str(entry.get("income_delivery_mode") or record.get("income_delivery_mode") or "").strip()
+                    if mode not in SUPPORTED_INCOME_DELIVERY_MODES:
+                        pending_modes[identity(store)] = "收入原件包含两套工作簿，财务交付方式待确认；两套原件和源 ZIP 均已保留"
+                        # PDFs may still be copied. Never let an older writer
+                        # silently treat the main workbook as the whole bundle.
+                        continue
+                checked.append(entry)
+            except Exception as exc:
+                errors.setdefault(identity(store), []).append(f"{entry.get('filename') or '原件'}：{exc}")
+        store["files"] = checked
+    try:
+        from backend.services.shopee_monthly_delivery import build_finance_delivery
+        delivery = build_finance_delivery(path, source)
+        if not isinstance(delivery, dict) or delivery.get("delivery_status") not in {"complete", "partial", "failed", "pending"}:
+            raise ValueError("财务交付结果状态无效")
+        returned_stores = delivery.get("stores")
+        if not isinstance(returned_stores, list):
+            raise ValueError("财务交付结果缺少店铺清单")
+        updates = {identity(s): s for s in returned_stores}
+        if len(updates) != len(returned_stores) or set(updates) != {identity(s) for s in record["stores"]}:
+            raise ValueError("财务交付结果店铺月份与批次不一致")
+        for store in record["stores"]:
+            update = updates[identity(store)]
+            for key in ("delivery_dir", "delivery_files", "delivery_status", "delivery_error"):
+                store[key] = copy.deepcopy(update.get(key, [] if key == "delivery_files" else ""))
+            if identity(store) in pending_modes:
+                remaining_error = str(store["delivery_error"] or "").replace("收入报表尚未下载或不可用", "").strip("； ")
+                store["delivery_error"] = "；".join(filter(None, [remaining_error, pending_modes[identity(store)]]))
+                if not remaining_error:
+                    store["delivery_status"] = "pending"
+            if identity(store) in errors:
+                store["delivery_status"] = "failed"
+                store["delivery_error"] = "；".join(filter(None, [store["delivery_error"], *errors[identity(store)]]))
+        for key in ("delivery_dir", "delivery_files", "delivery_status", "delivery_error"):
+            record[key] = copy.deepcopy(delivery.get(key, [] if key == "delivery_files" else ""))
+        if pending_modes:
+            record["delivery_status"] = ("pending" if all(s.get("delivery_status") in {"complete", "pending"}
+                                                          for s in record["stores"]) else "partial")
+            record["delivery_error"] = "；".join(dict.fromkeys(s["delivery_error"] for s in record["stores"] if s.get("delivery_error")))
+        if errors:
+            record["delivery_status"] = "partial" if record["delivery_files"] else "failed"
+            record["delivery_error"] = "；".join(filter(None, [record["delivery_error"], "部分原件复核失败，请查看各店交付说明"]))
+        _remember_delivery_ownership(record, record["delivery_files"])
+    except Exception as exc:
+        record.update(delivery_status="failed", delivery_error=str(exc), delivery_dir="", delivery_files=[])
+        for store in record["stores"]:
+            store.update(delivery_status="failed", delivery_error=str(exc), delivery_dir="", delivery_files=[])
+
+
+def rebuild_finance_delivery(path: str | Path, profile: str) -> dict[str, Any]:
+    """Recreate finance copies locally, including verified partial downloads."""
+    manifest_path = Path(path).resolve()
+    with batch_lock(manifest_path):
+        record = load_batch(manifest_path, profile)
+        _backup_migrated_manifest(manifest_path, record)
+        _build_delivery_in_record(manifest_path, record)
+        record["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        write_json(manifest_path, record)
+        return public_result(manifest_path, record)
 
 
 def _file_counts(files: list[dict[str, Any]]) -> dict[str, int]:
@@ -860,12 +1210,7 @@ def run_batch(
     manifest_path = Path(path).resolve()
     with batch_lock(manifest_path):
         record = load_batch(manifest_path, gateway.profile if gateway is not None else profile)
-        backup_names = {LEGACY_SCHEMA: "manifest.tax_only_v1.json", PREVIOUS_SCHEMA: "manifest.v2.json",
-                        V3_SCHEMA: "manifest.v3.json", V4_SCHEMA: "manifest.v4.json"}
-        if record.get("migrated_from") in backup_names:
-            backup = manifest_path.with_name(backup_names[record["migrated_from"]])
-            if not backup.exists():
-                shutil.copyfile(manifest_path, backup)
+        _backup_migrated_manifest(manifest_path, record)
         state_lock = threading.RLock()
         log_lock = threading.Lock()
         launch_lock = threading.Lock()
@@ -953,8 +1298,8 @@ def run_batch(
                 result = local_gateway.export(store, month, attempt_dir)
                 row_count = int(result.get("row_count") or 0)
                 evidence = copy.deepcopy(result.get("evidence") or {})
-                files = _normalize_store_files(manifest_path.parent, attempt_dir, result.get("files") or [], month)
-                _validate_completeness(files, row_count, evidence, month)
+                files = _normalize_store_files(manifest_path.parent, attempt_dir, result.get("files") or [], month, store["country"])
+                _validate_completeness(files, row_count, evidence, month, store["country"])
                 missing = len(evidence.get("unavailable_documents") or [])
                 update = dict(
                     status=_saved_status(files, evidence),
@@ -973,7 +1318,7 @@ def run_batch(
                 partial = []
                 for item in candidates:
                     try:
-                        entry = _normalize_store_files(manifest_path.parent, attempt_dir, [item], month)[0]
+                        entry = _normalize_store_files(manifest_path.parent, attempt_dir, [item], month, store["country"])[0]
                         if not any(f["path"] == entry["path"] for f in partial):
                             partial.append(entry)
                     except Exception:
@@ -985,8 +1330,8 @@ def run_batch(
                         continue
                     try:
                         file_path = manifest_path.parent / entry["path"]
-                        verified = (validate_income_xlsx(file_path, month) if entry["invoice_type"] == INCOME_REPORT_TYPE
-                                    else validate_pdf(file_path))
+                        verified = (_validate_income_entry(entry, month, store["country"], manifest_path.parent) if entry["invoice_type"] == INCOME_REPORT_TYPE
+                                    else _validate_country_pdf(file_path, store["country"]))
                         if verified["sha256"] == entry.get("sha256"):
                             partial.append(entry)
                     except Exception:
@@ -1074,6 +1419,8 @@ def run_batch(
             else:
                 record["status"] = ("complete_with_unavailable" if any(s["status"] == "unavailable" for s in record["stores"])
                                     else "complete")
+            save()
+            _build_delivery_in_record(manifest_path, record)
             save()
             result = public_result(manifest_path, record)
         log(result["completion_message"])

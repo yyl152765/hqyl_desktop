@@ -11,6 +11,7 @@ import zipfile
 
 from backend.services import shopee_id_income_report as income
 from tests.shopee_id_fixtures import income_file
+from backend.services.shopee_monthly_paths import io_path
 
 
 def history_row(month="2026-10", status="Download", index=1):
@@ -335,13 +336,13 @@ class IncomeReportTests(unittest.TestCase):
 
         def racing_stat(path_self, *args, **kwargs):
             nonlocal cr_stat_calls, xlsx_stat_calls
-            if path_self.name == crdownload_name and path_self.parent == download_dir.resolve():
+            if path_self.name == crdownload_name and path_self.parent == io_path(download_dir.resolve()):
                 cr_stat_calls += 1
                 if cr_stat_calls == 2:
                     path_self.unlink()
                     income_file(download_dir, "2026-10")
                     raise FileNotFoundError(2, "No such file or directory", str(path_self))
-            if path_self.name == expected_name and path_self.parent == download_dir.resolve():
+            if path_self.name == expected_name and path_self.parent == io_path(download_dir.resolve()):
                 xlsx_stat_calls += 1
                 if xlsx_stat_calls == 2:
                     raise PermissionError(13, "Sharing violation", str(path_self))

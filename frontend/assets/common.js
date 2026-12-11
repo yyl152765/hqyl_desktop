@@ -68,7 +68,7 @@ const HQYL = (() => {
       { id: "temu_activity_export", href: "temu-activity-export.html", name: "活动报名导出", icon: "活", tag: "TEMU", category: "TEMU 活动", description: "按店铺批量导出活动申报模板并核对范围", keywords: "营销活动 批量报名 限时秒杀 官方大促 专题 清仓 模板 报价 库存" },
       { id: "temu_balance_statistics", href: "temu-balance-statistics.html", name: "余额统计", icon: "余", tag: "TEMU", category: "TEMU 财务", description: "当前账户总金额与指定月份待处理款项", keywords: "资金 月份 余额 财务 截图" },
       { id: "shopee_ads", href: "shopee-ads.html", name: "广告充值", icon: "充", tag: "Shopee", category: "Shopee 广告", description: "多站点店铺充值", keywords: "印尼 泰国 菲律宾 越南 马来西亚 马来 按表充值 营销" },
-      { id: "shopee_id_monthly_invoice", href: "shopee-id-monthly-invoice.html", name: "印尼月度账单与税票下载", icon: "票", tag: "Shopee", category: "Shopee 印尼", description: "按月下载收入 Excel 与 Master / Tax Invoice PDF，优先复用导出历史", keywords: "Shopee 印尼 税票 Faktur Pajak Master Tax Invoice My Tax Invoices Income Released Excel PDF" },
+      { id: "shopee_id_monthly_invoice", href: "shopee-id-monthly-invoice.html", name: "Shopee月度账单与税票下载", icon: "票", tag: "Shopee", category: "Shopee 财务", description: "越南、印尼整月收入 Excel 与费用 PDF，按国家店号命名交付", keywords: "Shopee 越南 印尼 月度账单 税票 Faktur Pajak Master Tax Invoice My Tax Invoices Income Released Excel PDF" },
       { id: "lazada_withdrawal_statistics", href: "lazada-withdrawal-statistics.html", name: "跨境店铺提现统计", icon: "提", tag: "Lazada", category: "Lazada 财务", description: "四站月度登记与来源截图", keywords: "菲律宾 马来西亚 泰国 越南 跨境 提现 月度 截图" },
       { id: "lazada_balance_statistics", href: "lazada-balance-statistics.html", name: "余额统计", icon: "余", tag: "Lazada", category: "Lazada 财务", description: "多站点当前余额与处理中提现截图", keywords: "Income Balance Ads processing 菲律宾 马来西亚 泰国 印尼 越南 新加坡" },
       { id: "lazada_monthly_report", href: "lazada-monthly-report.html", name: "月度账单下载", icon: "月", tag: "Lazada", category: "Lazada 财务", description: "按月份批量下载账单", keywords: "泰国 马来西亚 菲律宾 月报" },
@@ -593,7 +593,9 @@ const HQYL = (() => {
     } else if (task.status === "stopped") {
       summary.textContent = `${task.name || "最近任务"}已停止`;
     } else if (task.status === "success") {
-      if (task.tool === "shopee_id_monthly_invoice" && task.result?.status === "complete_with_unavailable") {
+      if (task.tool === "shopee_id_monthly_invoice" && ["failed", "partial", "pending"].includes(task.result?.delivery_status)) {
+        summary.textContent = `${task.name || "最近任务"}财务交付待处理`;
+      } else if (task.tool === "shopee_id_monthly_invoice" && task.result?.status === "complete_with_unavailable") {
         summary.textContent = `${task.name || "最近任务"}已完成，可补查税票`;
       } else {
         summary.textContent = task.result && task.result.success === false
@@ -903,7 +905,7 @@ const HQYL = (() => {
       const code = country || (tool === "lazada_ads_data" || tool === "lazada_bill_detail" ? "TH" : "");
       const name = { TH: "泰国", PH: "菲律宾", MY: "马来西亚", ID: "印尼", VN: "越南" }[code] || "泰国";
       const root = "C:\\Users\\Demo\\Desktop\\log";
-      const folder = { mabang_order_weight_export: "马帮出库订单重量核查", mabang_order_sku_export: "马帮订单SKU汇总", ph_cancel_refund_sync: "菲律宾取消订单同步退款", lazada_ads_data: "lz泰国广告数据", temu_activity_export: "TEMU活动报名导出", temu_financial_export: "TEMU财务报表导出", lz_warehouse_inventory: "lz各仓库存", warehouse_sales_export: "商品仓库报表导出", shopee_id_monthly_invoice: "Shopee印尼月度税票" }[tool] || "lz各仓库存";
+      const folder = { mabang_order_weight_export: "马帮出库订单重量核查", mabang_order_sku_export: "马帮订单SKU汇总", ph_cancel_refund_sync: "菲律宾取消订单同步退款", lazada_ads_data: "lz泰国广告数据", temu_activity_export: "TEMU活动报名导出", temu_financial_export: "TEMU财务报表导出", lz_warehouse_inventory: "lz各仓库存", warehouse_sales_export: "商品仓库报表导出", shopee_id_monthly_invoice: "Shopee月度账单与税票" }[tool] || "lz各仓库存";
       const defaults = tool === "lazada_bill_detail"
         ? { output_dir: `${root}\\Lazada${name}账单明细`, screenshot_root: `${root}\\Lazada${name}账单明细截图` }
         : { output_dir: `${root}\\${folder}` };
@@ -965,36 +967,46 @@ const HQYL = (() => {
       },
       async get_temu_financial_export_progress() { return { ok: true, result: null }; },
       async get_shopee_id_monthly_invoice_info() {
-        return { ok: true, default_month: "2026-10", output_dir: previewScopedDirs("shopee_id_monthly_invoice").output_dir, client_path: "C:\\Preview\\ziniao.exe", webdriver_path: "C:\\Preview\\drivers", profile: "preview-profile", account_id: activeAccountIds.ziniao || "", latest: null };
+        return { ok: true, default_month: "2026-10", countries: ["ID", "VN"], output_dir: previewScopedDirs("shopee_id_monthly_invoice").output_dir, client_path: "C:/Preview/ziniao.exe", webdriver_path: "C:/Preview/drivers", profile: "preview-profile", account_id: activeAccountIds.ziniao || "", latest: null };
       },
       async preview_shopee_id_monthly_invoice_stores(payload = {}) {
-        const names = payload.store_scope === "all_indonesia"
-          ? ["预览-SP印尼001", "预览-SP印尼002", "预览-SP印尼003"]
+        const selected = payload.store_scope === "all_indonesia" ? ["ID"] : (payload.countries || ["ID"]);
+        const countryName = { ID: "印尼", VN: "越南" };
+        const names = ["all_selected", "all_indonesia"].includes(payload.store_scope)
+          ? selected.flatMap(country => [1, 2].map(i => `演示-SP${countryName[country]}00${i}`))
           : String(payload.store_names || "").split(/\r?\n/).map(name => name.trim()).filter(Boolean);
-        const stores = names.map((name, index) => ({ store_id: `preview-${index + 1}`, store_name: name, requested_name: name, platform_name: "Shopee" }));
-        return { ok: true, stores, store_scope: payload.store_scope || "named", issues: [], can_start: stores.length > 0, month: payload.month || "2026-10", preview_token: "preview-token", profile: "preview-profile" };
+        const stores = names.map((name, index) => ({ store_id: `preview-${index + 1}`, store_name: name, requested_name: name, platform_name: "Shopee", country: name.includes("越南") ? "VN" : "ID" }));
+        return { ok: true, preview: true, countries: selected, stores, store_scope: payload.store_scope || "named", issues: [], can_start: stores.length > 0, month: payload.month || "2026-10", preview_token: "preview-token", profile: "preview-profile" };
       },
       async start_shopee_id_monthly_invoice(payload = {}) {
-        const stores = payload.store_scope === "all_indonesia"
-          ? ["预览-SP印尼001", "预览-SP印尼002", "预览-SP印尼003"]
-          : String(payload.store_names || "").split(/\r?\n/).map(name => name.trim()).filter(Boolean);
+        const preview = await this.preview_shopee_id_monthly_invoice_stores(payload);
+        const months = payload.months || [payload.month || "2026-10"];
+        const stores = preview.stores.flatMap(store => months.map(month => ({
+          ...store, month, status: "preview", row_count: 3, file_count: store.country === "VN" ? 4 : 7,
+          income_report_count: 1, master_invoice_count: 3, tax_invoice_count: store.country === "VN" ? 0 : 3,
+          evidence: { tax_invoice_policy: store.country === "VN" ? "not_applicable" : "required" },
+          store_output_dir: "", delivery_dir: "", delivery_status: "preview", error: "",
+        })));
+        const sum = key => stores.reduce((total, store) => total + store[key], 0);
         const result = {
-          preview: true, run_id: "Shopee印尼税票_2026-10_preview", month: payload.month || "2026-10", status: "complete",
-          store_scope: payload.store_scope || "named",
-          profile: "preview-profile", manifest_path: "C:\\Preview\\Shopee印尼月度税票\\manifest.json",
-          output_dir: previewScopedDirs("shopee_id_monthly_invoice").output_dir,
-          store_count: stores.length, success_count: stores.length, no_data_count: 0, failed_count: 0, completed_count: stores.length,
-          row_count: stores.length * 3, file_count: stores.length * 7, income_report_count: stores.length, pdf_count: stores.length * 6, master_invoice_count: stores.length * 3, tax_invoice_count: stores.length * 3,
-          is_complete: true, can_retry: false, completion_message: `全部 ${stores.length} 个店铺已完成（收入 Excel ${stores.length} 份，PDF ${stores.length * 6} 份）`,
-          stores: stores.map((name, index) => ({ store_id: `preview-${index + 1}`, store_name: name, requested_name: name, status: "success", row_count: 3, file_count: 7, income_report_count: 1, master_invoice_count: 3, tax_invoice_count: 3, store_output_dir: "", error: "" })),
+          preview: true, run_id: "Shopee月度账单_演示", month: months[0], months, countries: preview.countries, status: "preview",
+          store_scope: payload.store_scope || "named", max_workers: payload.max_workers || 5,
+          profile: "preview-profile", manifest_path: "C:/Preview/Shopee月度账单/manifest.json", output_dir: "",
+          store_count: preview.stores.length, task_count: stores.length, success_count: 0, no_data_count: 0, failed_count: 0, completed_count: 0,
+          row_count: sum("row_count"), file_count: sum("file_count"), income_report_count: sum("income_report_count"),
+          pdf_count: sum("master_invoice_count") + sum("tax_invoice_count"), master_invoice_count: sum("master_invoice_count"), tax_invoice_count: sum("tax_invoice_count"),
+          is_complete: false, can_retry: false, can_supplement: false, can_build_delivery: false,
+          delivery_dir: "", delivery_files: [], delivery_status: "preview", delivery_error: "",
+          completion_message: "[界面演示] 以下为示例数量和国家分类，未下载或生成真实文件。", stores,
         };
         const task = startPreviewTask("shopee_id_monthly_invoice", result);
-        task.context = { account_id: payload.account_id || activeAccountIds.ziniao || "", manifest_path: "C:\\Preview\\Shopee印尼月度税票\\manifest.json", profile: "preview-profile", month: payload.month || "2026-10" };
-        task.logs = ["[界面演示] 展示 Shopee 印尼月度收入 Excel、Master Invoice 与 Tax Invoice 下载流程，不启动真实浏览器。"];
+        task.context = { account_id: payload.account_id || activeAccountIds.ziniao || "", manifest_path: result.manifest_path, profile: "preview-profile", month: months[0], months, countries: preview.countries };
+        task.logs = ["[界面演示] 展示越南、印尼月度账单及财务命名流程，不启动真实浏览器，也不生成文件。"];
         task.created_at = new Date().toISOString();
         return task;
       },
-      async retry_shopee_id_monthly_invoice() { return startPreviewTask("shopee_id_monthly_invoice", { preview: true, status: "complete", is_complete: true, completion_message: "重试完成" }); },
+      async retry_shopee_id_monthly_invoice() { return { ok: false, preview: true, error: "界面演示没有可重试的真实批次" }; },
+      async build_shopee_monthly_delivery() { return { ok: false, preview: true, error: "界面演示没有可生成财务交付的真实原件" }; },
       async get_shopee_id_monthly_invoice_progress() { return { ok: true, result: null }; },
       async start_temu_activity_export(payload = {}) {
         const stores = String(payload.store_names || "").split(/\r?\n/).map(name => name.trim()).filter(Boolean);

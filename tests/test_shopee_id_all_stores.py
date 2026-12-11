@@ -34,7 +34,7 @@ class AllIndonesiaStoresTests(TestCase):
 
     def test_legacy_named_callers_keep_required_names_and_duplicate_checks(self):
         self.assertEqual(service.validate_store_selection({"store_names": "印尼001"}),
-                         {"store_scope": "named", "store_names": ["印尼001"]})
+                         {"store_scope": "named", "store_names": ["印尼001"], "countries": ["ID"]})
         for payload in ({}, {"store_scope": "named"}, {"store_names": "印尼001\n印尼001"}):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 service.validate_store_selection(payload)
@@ -60,6 +60,9 @@ class AllIndonesiaStoresTests(TestCase):
         result = service.select_stores({"store_scope": "all_indonesia"}, rejected + valid[::-1])
         self.assertTrue(result["can_start"])
         self.assertEqual([s["store_id"] for s in result["stores"]], [s["store_id"] for s in valid])
+        self.assertEqual(result["issues"], [])
+        self.assertEqual({s["store_id"] for s in result["excluded_stores"]}, {"902", "903", "905"})
+        self.assertIn("3 家国家信息冲突", result["selection_notice"])
         valid[0]["store_name"] = "changed after selection"
         self.assertNotEqual(result["stores"][0]["store_name"], valid[0]["store_name"])
 

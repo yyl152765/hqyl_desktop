@@ -86,6 +86,62 @@ class ShopeeIdMonthlyBridgeTests(TestCase):
         paths_patch.start()
         self.addCleanup(paths_patch.stop)
 
+    def test_countries_round_trip_and_retry_uses_saved_country_scope(self):
+        service = app_bridge.shopee_id_monthly_invoice
+        self.browser.list_stores.return_value.append(
+            {"store_id": "201", "store_name": "测试-SP越南005", "platform_name": "Shopee"})
+        request = {"countries": ["ID", "VN"], "store_scope": "all_selected", "month": "2026-10",
+                   "output_dir": str(self.root / "monthly")}
+        info = self.bridge.get_shopee_id_monthly_invoice_info()
+        self.assertEqual(info["default_countries"], ["ID"])
+        self.assertEqual({c["code"] for c in info["countries"]}, {"ID", "VN"})
+        preview = self.bridge.preview_shopee_id_monthly_invoice_stores(request)
+        self.assertEqual(preview["countries"], ["ID", "VN"])
+        self.assertEqual([s["country"] for s in preview["stores"]], ["ID", "ID", "VN"])
+        self.assertTrue(self.bridge.start_shopee_id_monthly_invoice(request)["ok"])
+        runner = self.bridge.tasks.start.call_args.args[1]
+        with patch.object(service, "run_batch", return_value={}):
+            runner(lambda _: None)
+        context = self.bridge.tasks.start.call_args.kwargs["context"]
+        record = load_batch(context["manifest_path"])
+        self.assertEqual(record["countries"], ["ID", "VN"])
+        self.assertEqual([s["country"] for s in record["stores"]], ["ID", "ID", "VN"])
+        self.assertEqual(self.browser.list_stores.call_count, 2)
+        # Current form options never retarget the countries stored in the batch.
+        self.assertTrue(self.bridge.retry_shopee_id_monthly_invoice({**context, "countries": ["VN"]})["ok"])
+        self.assertEqual(self.bridge.tasks.start.call_args.kwargs["context"]["countries"], ["ID", "VN"])
+
+    def test_local_finance_delivery_never_starts_browser_and_keeps_account_boundary(self):
+        service = app_bridge.shopee_id_monthly_invoice
+        path = service.create_batch(self.root / "monthly", self.profile, "2026-10", self.browser.list_stores.return_value)
+        def build(_path, record):
+            record.update(delivery_status="complete", delivery_dir=str(path.parent / "财务交付"),
+                          delivery_files=[], delivery_error="")
+        self.factory.reset_mock()
+        with patch.object(service, "_build_delivery_in_record", side_effect=build) as builder:
+            result = self.bridge.build_shopee_monthly_delivery({"manifest_path": str(path)})
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["result"]["delivery_status"], "complete")
+            self.assertEqual(result["result"]["countries"], ["ID"])
+            builder.assert_called_once()
+            wrong = self.bridge.build_shopee_monthly_delivery({"manifest_path": str(path), "account_id": self.other.id})
+            self.assertFalse(wrong["ok"])
+            self.assertIn("账号", wrong["error"])
+            self.bridge._shopee_id_invoice_active = True
+            busy = self.bridge.build_shopee_monthly_delivery({"manifest_path": str(path)})
+            self.assertFalse(busy["ok"])
+            builder.assert_called_once()
+        self.factory.assert_not_called()
+        self.bridge.tasks.start.assert_not_called()
+
+    def test_invalid_country_never_starts_task_or_browser(self):
+        for countries in ([], ["TH"], "VN"):
+            payload = {"countries": countries, "store_scope": "all_selected", "month": "2026-10"}
+            self.assertFalse(self.bridge.preview_shopee_id_monthly_invoice_stores(payload)["ok"])
+            self.assertFalse(self.bridge.start_shopee_id_monthly_invoice(payload)["ok"])
+        self.factory.assert_not_called()
+        self.bridge.tasks.start.assert_not_called()
+
     def test_production_modules_do_not_import_ziniao_cli_or_lazada_matchers(self) -> None:
         for rel in (
             "backend/services/shopee_id_monthly_invoice.py",
@@ -235,7 +291,8 @@ class ShopeeIdMonthlyBridgeTests(TestCase):
         self.assertEqual(call_kwargs["tool"], "shopee_id_monthly_invoice")
         self.assertTrue(call_kwargs["exclusive"])
         context = call_kwargs["context"]
-        self.assertEqual(set(context), {"manifest_path", "profile", "account_id", "month"})
+        self.assertEqual(set(context), {"manifest_path", "profile", "account_id", "month", "countries"})
+        self.assertEqual(context["countries"], ["ID"])
         self.assertEqual(context["account_id"], self.account.id)
         self.assertEqual(context["month"], "2026-10")
         self.assertTrue(Path(context["manifest_path"]).is_relative_to(Path(scoped_dir)))
@@ -423,18 +480,18 @@ vm.runInThisContext(fs.readFileSync(process.argv[1], 'utf8'));
   await page.init();
   assert.equal(e('invoiceMonth').value, '2026-10');
   assert.equal(e('outputDir').value, 'D:/ShopeeIDInvoices');
-  assert.equal(e('storeScope').value, 'all_indonesia');
+  assert.equal(e('storeScope').value, 'all_selected');
   assert.equal(e('namesPanel').hidden, true);
   assert.equal(e('storeNames').disabled, true);
   assert.equal(e('startBtn').disabled, false);
   e('previewBtn').listeners.click();
   assert.equal(e('storeScope').disabled, true);
   await new Promise(r => setTimeout(r, 0));
-  assert.equal(sentPreview.store_scope, 'all_indonesia');
+  assert.equal(sentPreview.store_scope, 'all_selected');
   assert.equal(sentPreview.store_names, '');
   e('exportForm').listeners.submit({ preventDefault() {} });
   await new Promise(r => setTimeout(r, 0));
-  assert.equal(sentStart.store_scope, 'all_indonesia');
+  assert.equal(sentStart.store_scope, 'all_selected');
   assert.equal(sentStart.store_names, '');
   page.setRunning(true);
   assert.equal(e('storeScope').disabled, true);
@@ -478,9 +535,9 @@ vm.runInThisContext(fs.readFileSync(process.argv[1], 'utf8'));
   assert.equal(e('retryBtn').disabled, false);
   assert.equal(e('storeResults').childNodes.length, 2);
   assert.equal(e('recordCount').textContent, '3');
-  assert.equal(e('invoiceBreakdown').textContent, '收入 Excel 2 · Master 1 · Tax 0');
-  assert.equal(e('storeResults').childNodes[0].childNodes.length, 9);
-  assert.match(e('storeResults').childNodes[0].childNodes[8].textContent, /当月无税票/);
+  assert.equal(e('invoiceBreakdown').textContent, '收入报表 2 组 · Master 1 · Tax 0');
+  assert.equal(e('storeResults').childNodes[0].childNodes.length, 10);
+  assert.match(e('storeResults').childNodes[0].childNodes[9].textContent, /当月无税票/);
   e('retryBtn').listeners.click();
   await new Promise(r => setTimeout(r, 0));
   assert.equal(sentRetry.retry_mode, 'failed');

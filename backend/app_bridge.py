@@ -367,7 +367,7 @@ class AppBridge:
                 },
                 {
                     "key": "shopee_id_monthly_invoice",
-                    "name": "Shopee 印尼月度账单与税票下载",
+                    "name": "Shopee月度账单与税票下载",
                     "description": "按月下载 Released 收入 Excel 与全部服务费账单、税票 PDF，优先复用导出历史。",
                     "status": "ready",
                     "vendor": "ziniao",
@@ -2544,6 +2544,8 @@ class AppBridge:
                 return {
                     "ok": True,
                     "default_month": default_month,
+                    "countries": [{"code": c, "name": n} for c, n in shopee_id_monthly_invoice.COUNTRY_NAMES.items()],
+                    "default_countries": ["ID"],
                     **paths,
                     **directories,
                     "profile": "",
@@ -2567,6 +2569,8 @@ class AppBridge:
             return {
                 "ok": True,
                 "default_month": default_month,
+                "countries": [{"code": c, "name": n} for c, n in shopee_id_monthly_invoice.COUNTRY_NAMES.items()],
+                "default_countries": ["ID"],
                 **paths,
                 **directories,
                 "profile": profile,
@@ -2581,7 +2585,7 @@ class AppBridge:
         with self._shopee_id_invoice_lock:
             try:
                 if self._shopee_id_invoice_active:
-                    raise ValueError("已有 Shopee 印尼月度账单与税票下载任务正在运行，请完成后再匹配")
+                    raise ValueError("已有 Shopee月度账单与税票下载任务正在运行，请完成后再匹配")
                 data = dict(payload or {})
                 months = shopee_id_monthly_invoice.validate_months(data)
                 month = months[0]
@@ -2599,6 +2603,7 @@ class AppBridge:
                     self._shopee_id_invoice_previews[token] = {
                         "profile": profile,
                         "month": month,
+                        "countries": selection["countries"],
                         "stores": result["stores"],
                         "created": time.monotonic(),
                     }
@@ -2608,6 +2613,7 @@ class AppBridge:
                     "month": month,
                     "months": months,
                     "store_scope": selection["store_scope"],
+                    "countries": selection["countries"],
                     "preview_token": token,
                     "profile": profile,
                     "account_id": request["account_id"],
@@ -2645,9 +2651,11 @@ class AppBridge:
         retry: bool = False,
         retry_mode: str = "failed",
         options: dict[str, Any] | None = None,
+        countries: list[str] | None = None,
     ) -> dict[str, Any]:
         profile = ziniao_account_profile(request)
-        context = {"profile": profile, "account_id": request["account_id"], "month": month}
+        context = {"profile": profile, "account_id": request["account_id"], "month": month,
+                   "countries": countries or (options or {}).get("countries", ["ID"])}
         if path is not None:
             context["manifest_path"] = str(path)
 
@@ -2677,6 +2685,8 @@ class AppBridge:
                         matched = shopee_id_monthly_invoice.select_stores(
                             options, browser.list_stores()
                         )
+                        if matched.get("selection_notice"):
+                            progress(matched["selection_notice"])
                         if not matched["can_start"]:
                             raise ValueError("\n".join(
                                 f"{issue['name']}：{issue['error']}" for issue in matched["issues"]
@@ -2685,8 +2695,10 @@ class AppBridge:
                             options["output_dir"], profile, month, matched["stores"],
                             store_scope=options["store_scope"],
                             months=options["months"], max_workers=options["max_workers"],
+                            countries=options["countries"],
                         )
-                        progress(f"已确认 {len(matched['stores'])} 家印尼 Shopee 店铺、{len(options['months'])} 个月份，最多同时 {options['max_workers']} 家；重试沿用本批名单和月份")
+                        country_label = "、".join(shopee_id_monthly_invoice.COUNTRY_NAMES[c] for c in options["countries"])
+                        progress(f"已确认 {len(matched['stores'])} 家{country_label} Shopee 店铺、{len(options['months'])} 个月份，最多同时 {options['max_workers']} 家；重试沿用本批名单和月份")
                         # TaskManager retains this context mapping; subsequent
                         # snapshots expose the manifest as soon as it exists.
                         context["manifest_path"] = str(path)
@@ -2725,8 +2737,8 @@ class AppBridge:
                 release()
 
         try:
-            title = ("Shopee 印尼月度税票补查" if retry_mode == "supplement" else
-                     "Shopee 印尼月度账单与税票失败重试" if retry else "Shopee 印尼月度账单与税票下载")
+            title = ("Shopee月度税票补查" if retry_mode == "supplement" else
+                     "Shopee月度账单与税票失败重试" if retry else "Shopee月度账单与税票下载")
             task = self.tasks.start(
                 title,
                 runner,
@@ -2746,7 +2758,7 @@ class AppBridge:
         with self._shopee_id_invoice_lock:
             try:
                 if self._shopee_id_invoice_active:
-                    raise ValueError("已有 Shopee 印尼月度账单与税票下载任务正在运行，请等待完成")
+                    raise ValueError("已有 Shopee月度账单与税票下载任务正在运行，请等待完成")
                 request = self._payload_with_account(payload, "ziniao")
                 directories = resolve_output_directories(self.config_store.load(), "shopee_id_monthly_invoice")
                 validated = shopee_id_monthly_invoice.validate_request(
@@ -2773,7 +2785,7 @@ class AppBridge:
         with self._shopee_id_invoice_lock:
             try:
                 if self._shopee_id_invoice_active:
-                    raise ValueError("已有 Shopee 印尼月度账单与税票下载任务正在运行，请等待完成")
+                    raise ValueError("已有 Shopee月度账单与税票下载任务正在运行，请等待完成")
                 path = Path(str((payload or {}).get("manifest_path") or "")).resolve()
                 request = self._payload_with_account(payload, "ziniao")
                 record = shopee_id_monthly_invoice.load_batch(path, ziniao_account_profile(request))
@@ -2790,8 +2802,25 @@ class AppBridge:
                     temu_export.writable_directory(path.parent)
                 self._shopee_id_invoice_active = True
                 return self._launch_shopee_id_monthly_invoice(
-                    path, request, month=record["month"], retry=True, retry_mode=retry_mode
+                    path, request, month=record["month"], retry=True, retry_mode=retry_mode,
+                    countries=record["countries"],
                 )
+            except AccountRequiredError as exc:
+                return {"ok": False, "requires_account": True, "vendor": exc.vendor, "error": str(exc)}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+    @requires_internal_runtime
+    def build_shopee_monthly_delivery(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Rebuild finance copies from this account's verified local originals."""
+        with self._shopee_id_invoice_lock:
+            try:
+                if self._shopee_id_invoice_active:
+                    raise ValueError("下载任务正在运行，请完成后再整理财务交付")
+                request = self._payload_with_account(payload, "ziniao")
+                path = Path(str((payload or {}).get("manifest_path") or "")).resolve()
+                result = shopee_id_monthly_invoice.rebuild_finance_delivery(path, ziniao_account_profile(request))
+                return {"ok": True, "result": result}
             except AccountRequiredError as exc:
                 return {"ok": False, "requires_account": True, "vendor": exc.vendor, "error": str(exc)}
             except Exception as exc:

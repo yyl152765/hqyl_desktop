@@ -59,7 +59,7 @@ def default_output_directories(tool: str, country: str = "TH") -> dict[str, str]
     if tool == "ph_cancel_refund_sync":
         return {"output_dir": str(root / "菲律宾取消订单同步退款")}
     if tool == "shopee_id_monthly_invoice":
-        return {"output_dir": str(root / "Shopee印尼月度税票")}
+        return {"output_dir": str(root / "Shopee月度账单与税票")}
     name = COUNTRY_NAMES[code]
     return {
         "output_dir": str(root / f"Lazada{name}账单明细"),

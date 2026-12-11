@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 from tests.shopee_id_fixtures import income_file
+from backend.services.shopee_monthly_paths import io_path
 from backend.core.ziniao_browser import ZiniaoBrowserError, ZiniaoClickNotDispatchedError
 from backend.services.shopee_id_income_report import INCOME_PAGE_STATE, validate_income_xlsx
 from backend.services.shopee_id_finance_verification import VERIFY_CLICK_GUARD_JS
@@ -198,6 +199,8 @@ class FakeWebDriverBrowser:
             },
             "month_options": {
                 "popper_count": 1 if self.popper_open else 0,
+                "interactable": self.popper_open,
+                "rect": {"x": 10, "y": 20, "width": 240, "height": 260} if self.popper_open else None,
                 "options": copy.deepcopy(self.options) if self.popper_open else [],
             },
             "table_count": self.table_count,
@@ -873,13 +876,13 @@ class ShopeeIdInvoiceGatewayTests(unittest.TestCase):
 
         def racing_stat(path_self: Path, *args, **kwargs):
             nonlocal cr_stat_calls, pdf_stat_calls
-            if path_self.name == crdownload_name and path_self.parent == download_dir.resolve():
+            if path_self.name == crdownload_name and path_self.parent == io_path(download_dir.resolve()):
                 cr_stat_calls += 1
                 if cr_stat_calls == 2:
                     path_self.unlink()
                     (download_dir / expected_name).write_bytes(valid_pdf_bytes("race"))
                     raise FileNotFoundError(2, "No such file or directory", str(path_self))
-            if path_self.name == expected_name and path_self.parent == download_dir.resolve():
+            if path_self.name == expected_name and path_self.parent == io_path(download_dir.resolve()):
                 pdf_stat_calls += 1
                 if pdf_stat_calls == 2:
                     raise PermissionError(13, "Sharing violation", str(path_self))
