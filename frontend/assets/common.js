@@ -1626,7 +1626,9 @@ const HQYL = (() => {
         };
       },
       async choose_kec_reconciliation_file(payload) {
-        if ((payload || {}).kind === "quote") return { ok: true, kind: "quote", path: "C:\\Preview\\KEC报价表.xlsx", name: "KEC报价表.xlsx" };
+        const kind = payload?.kind || "input";
+        const names = { quote: "KEC报价表.xlsx", previous: "KEC上月账单.xlsx", receipt: "实际上架明细.xlsx", warehouse_reference: "马帮仓库业务明细.xlsx" };
+        if (Object.hasOwn(names, kind)) return { ok: true, kind, path: `C:\\Preview\\${names[kind]}`, name: names[kind] };
         return {
           ok: true, kind: "input", path: "C:\\Preview\\KEC对账账单.xlsx", name: "KEC对账账单.xlsx",
           input_file: "C:\\Preview\\KEC对账账单.xlsx",

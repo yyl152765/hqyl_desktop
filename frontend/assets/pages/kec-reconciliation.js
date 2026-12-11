@@ -7,16 +7,17 @@
   let defaultBaseUrl = "https://900853.private.mabangerp.com";
   let basisText = "实际体积（长 × 宽 × 高 × 数量 × 0.000001）";
   const QUOTE_SCOPE = "报价表仅用于原有仓储费分档、日均不超过 2000 单的操作费和包材；新条款优先";
-
-  const SUMMARY_ROWS = [
-    { label: "仓储费", billed: "仓储费_账单金额", expected: "仓储费_核对金额", count: "仓储费_异常数" },
-    { label: "卸货费", billed: "卸货费_账单金额", expected: "卸货费_核对金额", count: "卸货费_异常数" },
-    { label: "出库+耗材", billed: "出库+耗材_账单金额", expected: "出库+耗材_核对金额", count: "出库+耗材_异常数" },
-    { label: "退件上架费", billed: "退件上架费_账单金额", expected: "退件上架费_核对金额", count: "退件上架费_待确认数" },
-    { label: "杂费", billed: "杂费_账单金额", expected: "杂费_核对金额", count: "杂费_待确认数" },
+  const evidenceFiles = [
+    { key: "previous_bill_file", kind: "previous", input: "kecPreviousBillFile", button: "kecChoosePreviousBtn" },
+    { key: "return_receipt_file", kind: "receipt", input: "kecReturnReceiptFile", button: "kecChooseReceiptBtn" },
+    { key: "warehouse_reference_file", kind: "warehouse_reference", input: "kecWarehouseReferenceFile", button: "kecChooseWarehouseBtn" },
   ];
 
+  const SUMMARY_ROWS = ["仓储费", "卸货费", "出库+耗材", "退件上架费", "杂费"];
+
   const AUX_ROWS = [
+    ["本期账单", "本期账单"],
+    ["报价来源", "报价来源"],
     ["核算基数", "仓储费核算基数"],
     ["仓储费体积差额合计(CBM)", "仓储费_体积差额合计"],
     ["仓储费缺失尺寸行数", "仓储费_缺失尺寸行数"],
@@ -25,6 +26,12 @@
     ["出库未命中订单数", "出库+耗材_未命中订单数"],
     ["出库数量不一致数", "出库+耗材_数量不一致数"],
     ["退件待确认数", "退件上架费_待确认数"],
+    ["实际上架数量待确认行数", "退件上架数量_待确认行数"],
+    ["实际上架数量差异行数", "退件上架数量_差异行数"],
+    ["跨月查重上月账单", "跨月查重_上月账单"],
+    ["跨月查重本月行数", "跨月查重_本月行数"],
+    ["疑似跨月重复行数", "跨月查重_疑似重复行数"],
+    ["跨月查重待确认行数", "跨月查重_待确认行数"],
   ];
 
   function basename(path) {
@@ -159,6 +166,8 @@
         account_id: account.id,
         input_file: inputFile,
         quote_file: quoteFile,
+        ...Object.fromEntries(evidenceFiles.filter(({ input }) => $(input).value.trim())
+          .map(({ key, input }) => [key, $(input).value.trim()])),
         output_dir: selectedOutputRoot,
         base_url: baseUrl,
       });
@@ -169,17 +178,17 @@
     const body = $("kecSummaryTableBody");
     body.innerHTML = "";
     const stats = summary || {};
-    SUMMARY_ROWS.forEach((row) => {
-      const billed = stats[row.billed];
-      const expected = stats[row.expected];
+    SUMMARY_ROWS.forEach((label) => {
+      const billed = stats[`${label}_账单金额`];
+      const expected = stats[`${label}_核对金额`];
       const diff = number(billed) - number(expected);
       const tr = document.createElement("tr");
       const cells = [
-        row.label,
+        label,
         money(billed),
         money(expected),
         money(diff),
-        String(stats[row.count] ?? 0),
+        String(number(stats[`${label}_异常数`]) + number(stats[`${label}_待确认数`])),
       ];
       cells.forEach((value, index) => {
         const td = document.createElement("td");
@@ -195,7 +204,7 @@
   function renderAux(stats) {
     const lines = AUX_ROWS
       .filter(([, key]) => stats[key] !== undefined && stats[key] !== null && stats[key] !== "")
-      .map(([label, key]) => `${label}：${typeof stats[key] === "number" ? decimal(stats[key]) : stats[key]}`);
+      .map(([label, key]) => `${label}：${typeof stats[key] === "number" && !Number.isInteger(stats[key]) ? decimal(stats[key]) : stats[key]}`);
     const box = $("kecAuxSummary");
     box.hidden = !lines.length;
     box.textContent = lines.join("；");
@@ -241,6 +250,13 @@
       });
       $("kecChooseBillBtn").addEventListener("click", chooseBill);
       $("kecChooseQuoteBtn").addEventListener("click", chooseQuote);
+      for (const { kind, input, button } of evidenceFiles) {
+        $(button).addEventListener("click", async () => {
+          const result = await HQYL.api().choose_kec_reconciliation_file({ kind });
+          if (result.ok) $(input).value = result.path;
+          else if (!result.cancelled) HQYL.showToast(result.error || "选择文件失败");
+        });
+      }
       $("kecChooseDirBtn").addEventListener("click", chooseOutputDir);
       $("kecBillFile").addEventListener("change", inspectBill);
       $("kecOpenOutputBtn").addEventListener("click", () => HQYL.openOutput(resultOutputDir || outputFile || outputRoot));
@@ -255,6 +271,10 @@
       $("kecChooseBillBtn").disabled = running;
       $("kecChooseQuoteBtn").disabled = running;
       $("kecChooseDirBtn").disabled = running;
+      for (const { input, button } of evidenceFiles) {
+        $(input).disabled = running;
+        $(button).disabled = running;
+      }
     },
     resetResult() {
       resultOutputDir = "";
@@ -278,6 +298,9 @@
       }
       const restoredInput = String(task?.context?.input_file || "");
       if (restoredInput && !$("kecBillFile").value.trim()) $("kecBillFile").value = restoredInput;
+      for (const { key, input } of evidenceFiles) {
+        if (task?.context?.[key] && !$(input).value.trim()) $(input).value = String(task.context[key]);
+      }
       const restoredQuote = String(task?.context?.quote_file || "");
       if (restoredQuote && !$("kecQuoteFile").value.trim()) {
         $("kecQuoteFile").value = restoredQuote;

@@ -1712,7 +1712,8 @@ class AppBridge:
 
     def choose_kec_reconciliation_file(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         kind = str((payload or {}).get("kind") or "input").strip()
-        is_input = kind != "quote"
+        if kind not in {"input", "quote", "previous", "receipt", "warehouse_reference"}:
+            return {"ok": False, "error": "无法识别 KEC 对账文件类型"}
         try:
             import webview
 
@@ -1725,8 +1726,8 @@ class AppBridge:
                 return {"ok": False, "cancelled": True}
             selected = result[0] if isinstance(result, (list, tuple)) else result
             path = str(Path(selected).expanduser())
-            if not is_input:
-                return {"ok": True, "kind": "quote", "path": path, "name": Path(path).name}
+            if kind != "input":
+                return {"ok": True, "kind": kind, "path": path, "name": Path(path).name}
             preview = self.inspect_kec_reconciliation_source({"input_file": path})
             if not preview.get("ok"):
                 return preview
@@ -1770,6 +1771,9 @@ class AppBridge:
             context={
                 "input_file": str(job.input_file),
                 "quote_file": str(job.quote_file or ""),
+                "previous_bill_file": str(job.previous_bill_file or ""),
+                "return_receipt_file": str(job.return_receipt_file or ""),
+                "warehouse_reference_file": str(job.warehouse_reference_file or ""),
                 "output_dir": str(job.output_dir),
                 "base_url": job.base_url,
                 "account_id": str(request_payload.get("account_id") or ""),

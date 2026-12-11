@@ -231,7 +231,7 @@ class MabangClient:
                 selected = row
                 break
         if selected is None:
-            selected = rows[0]
+            return None
 
         return self._build_order_info(selected, fallback_tracking_number=normalized_tracking)
 
@@ -407,7 +407,8 @@ class MabangClient:
                 "X-Requested-With": "XMLHttpRequest",
             },
         )
-        return parse_return_records(payload.get("message") or "", default_tracking_number=tracking_number)
+        return [record for record in parse_return_records(payload.get("message") or "")
+                if tracking_number in (record.tracking_number, record.platform_return_order_no)]
 
     def search_refunds_by_platform_order_id(self, platform_order_id: str) -> list[MabangRefundRecord]:
         self._ensure_refunds_context()
@@ -424,7 +425,8 @@ class MabangClient:
                 "X-Requested-With": "XMLHttpRequest",
             },
         )
-        return parse_refund_records(payload.get("message") or "")
+        return [record for record in parse_refund_records(payload.get("message") or "")
+                if record.platform_order_id == platform_order_id]
 
     def _build_order_info(
         self,
@@ -614,7 +616,7 @@ class MabangLookupCoordinator:
         ) as client:
             client.login(username, password)
             try:
-                batch_results = client.search_orders_by_tracking_numbers(chunk)
+                batch_results = client.search_orders_by_tracking_numbers(chunk, fallback_single=False)
             except Exception as exc:
                 LOGGER.warning("Mabang batch order lookup failed, fallback to single lookup: %s", exc)
                 batch_results = {}
@@ -628,12 +630,10 @@ class MabangLookupCoordinator:
                 )
                 try:
                     order = batch_results.get(tracking_number) or client.search_order_by_tracking_number(tracking_number)
-                    return_records: list[MabangReturnRecord] = []
+                    return_records = client.search_returns_by_tracking_number(tracking_number)
                     refund_records: list[MabangRefundRecord] = []
-                    if order is not None:
-                        return_records = client.search_returns_by_tracking_number(tracking_number)
-                        if order.platform_order_id:
-                            refund_records = client.search_refunds_by_platform_order_id(order.platform_order_id)
+                    if order is not None and order.platform_order_id:
+                        refund_records = client.search_refunds_by_platform_order_id(order.platform_order_id)
                     chunk_results[tracking_number] = MabangLookupResult(
                         tracking_number=tracking_number,
                         order=order,

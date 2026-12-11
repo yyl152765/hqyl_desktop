@@ -1,4 +1,4 @@
-﻿"""KEC supplier bill reconciliation.
+"""KEC supplier bill reconciliation.
 
 Ported from ``finance_process/app/modules/kec_reconciliation/service.py`` and
 adapted to the desktop platform (payload validation, task progress callback).
@@ -27,6 +27,11 @@ from urllib.parse import urlsplit
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.utils import get_column_letter
+from backend.services.kec_previous_bill import CrossMonthFeeAudit, iter_kec_detail_rows, kec_identifier, load_previous_bill, write_cross_month_checks
+from backend.services.kec_warehouse_evidence import WarehouseBillAudit, load_warehouse_reference, unique_bill_warehouse
+from backend.services.kec_return_receipts import (
+    ReceiptMatch, ReturnKey, ReturnReceipts, load_return_receipts, piece_count, return_warehouse_columns,
+)
 
 from backend.core.mabang_reconciliation_client import (
     DEFAULT_ORDER_BATCH_SIZE,
@@ -49,7 +54,7 @@ CUBIC_METER_SCALE = Decimal('0.000001')
 #: 单元格里的长宽高可能带单位或千分位，取数时按第一个数字解析。
 NUMERIC_PREFIX_PATTERN = re.compile(r'-?\d+(?:\.\d+)?')
 ACTUAL_VOLUME_BASIS_LABEL = '实际体积'
-CONTRACT_RULE_VERSION = '越南KEC-2026-10-21'
+CONTRACT_RULE_VERSION = '越南KEC-2026-11-28'
 #: 长宽高与数量列既用于核对，也决定实际体积能否算出来。
 STORAGE_DIMENSION_COLUMNS: tuple[tuple[str, tuple[str, ...], int], ...] = (
     ('长(CM)', ('Unit Length', '长(CM)', '长（CM）', '长度', 'Length', '长'), 7),
@@ -97,6 +102,9 @@ class KecReconciliationJob:
     verify_ssl: bool = True
     sample_outbound_orders: int = 0
     sample_return_trackings: int = 0
+    previous_bill_file: Path | None = None
+    return_receipt_file: Path | None = None
+    warehouse_reference_file: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,6 +214,25 @@ def validate_kec_reconciliation_payload(payload: dict[str, Any] | None) -> KecRe
         # Reject a broken explicit quote before opening any ERP session.
         KecQuoteRules.from_workbook(quote_file)
 
+    attachments = {}
+    occupied = {input_file.resolve()}
+    if quote_file:
+        occupied.add(quote_file.resolve())
+    for field_name, label in (('previous_bill_file', '上月 KEC 账单'),
+                              ('return_receipt_file', '退件实际上架明细'),
+                              ('warehouse_reference_file', '马帮仓库业务凭证')):
+        value = _text(data.get(field_name))
+        if not value:
+            continue
+        path = Path(value).expanduser()
+        if path.suffix.lower() not in {'.xlsx', '.xlsm'} or not path.is_file():
+            raise ValueError(f'{label}需要有效的 .xlsx 或 .xlsm 文件：{path}')
+        if path.resolve() in occupied:
+            raise ValueError(f'{label}与账单或报价重复，请核对所选文件')
+        if field_name == 'previous_bill_file':
+            occupied.add(path.resolve())
+        attachments[field_name] = path
+
     base_url = (_text(data.get('base_url')) or DEFAULT_MABANG_BASE_URL).rstrip('/')
     try:
         parsed_url = urlsplit(base_url)
@@ -225,6 +252,7 @@ def validate_kec_reconciliation_payload(payload: dict[str, Any] | None) -> KecRe
         input_file=input_file,
         output_dir=output_dir,
         quote_file=quote_file,
+        **attachments,
         base_url=base_url,
         timeout_seconds=_bounded_int(
             data.get('timeout_seconds'), default=DEFAULT_TIMEOUT_SECONDS, minimum=5, maximum=600
@@ -255,6 +283,7 @@ class KecScanResult:
     outbound_order_count: int = 0
     return_tracking_numbers: list[str] = field(default_factory=list)
     return_quantity_by_order: dict[str, Decimal | None] = field(default_factory=dict)
+    return_orders_by_tracking: dict[str, set[str]] = field(default_factory=dict)
 
     @property
     def avg_daily_orders(self) -> Decimal:
@@ -344,7 +373,7 @@ class KecQuoteRules:
     ) -> Decimal | None:
         if age_days is None or age_days < 0:
             return None
-        if (bill_date is not None and bill_date.month in (9, 10, 11, 12)) or avg_daily_orders >= Decimal('3000'):
+        if _fixed_storage_period(bill_date) or avg_daily_orders >= Decimal('3000'):
             return Decimal('0') if age_days <= self.storage_contract_free_days else self.storage_contract_unit_price
         if age_days <= 30:
             return self.storage_price_day_0_30
@@ -414,6 +443,10 @@ class KecReconciliationService:
         self._emit(f'读取账单: {input_path.name}（{input_path.stat().st_size / 1048576:.1f} MB）')
         scan_result = self._scan_workbook(input_path)
         quote_rules = KecQuoteRules.from_workbook(job.quote_file)
+        previous = load_previous_bill(job.previous_bill_file, current_path=input_path,
+                                      current_month=scan_result.outbound_month, resolve_sheets=self._resolve_source_sheets)
+        receipts = load_return_receipts(job.return_receipt_file) if job.return_receipt_file else None
+        evidence = load_warehouse_reference(job.warehouse_reference_file)
         self._emit(f'计费准则：{CONTRACT_RULE_VERSION}；本次修订条款优先于旧报价表')
         if job.quote_file is None:
             self._emit('未提供报价表，本次使用内置默认费率核对，请确认费率是否仍然有效')
@@ -445,6 +478,7 @@ class KecReconciliationService:
         return_lookup_results = self._fetch_return_lookups(
             job=job,
             tracking_numbers=sampled_return_trackings,
+            orders_by_tracking=scan_result.return_orders_by_tracking,
         )
         output_path = _unique_output_path(output_dir, f'{input_path.stem}{RESULT_FILENAME_SUFFIX}')
         summary_stats = self._write_result_workbook(
@@ -456,6 +490,10 @@ class KecReconciliationService:
             outbound_orders_by_order=outbound_orders_by_order,
             outbound_orders_by_tracking=outbound_orders_by_tracking,
             return_lookup_results=return_lookup_results,
+            previous=previous,
+            receipts=receipts,
+            warehouse_evidence=evidence,
+            quote_source=job.quote_file.name if job.quote_file else '内置报价（未提供报价单）',
             included_outbound_orders=included_outbound_orders,
             included_return_trackings=included_return_trackings,
             sample_outbound_order_count=len(sampled_outbound_orders) if included_outbound_orders is not None else 0,
@@ -524,7 +562,8 @@ class KecReconciliationService:
             scan_result.invoice_amounts = self._read_invoice_amounts(sheets['invoice'])
             scan_result.outbound_order_numbers, scan_result.outbound_tracking_numbers_by_order, scan_result.outbound_month = self._read_outbound_identifiers(sheets['outbound'])
             scan_result.outbound_order_count = len(scan_result.outbound_order_numbers)
-            scan_result.return_tracking_numbers, scan_result.return_quantity_by_order = self._read_return_identifiers(sheets['return'])
+            scan_result.return_tracking_numbers, scan_result.return_quantity_by_order = self._read_return_identifiers(
+                sheets['return'], scan_result.return_orders_by_tracking)
             return scan_result
         finally:
             workbook.close()
@@ -555,12 +594,13 @@ class KecReconciliationService:
         tracking_numbers_by_order: dict[str, str] = {}
         outbound_month: date | None = None
         seen_orders: set[str] = set()
-        for row in _iter_non_empty_rows(worksheet, key_indexes=[5, 6]):
-            order_number = _text(row[5] if len(row) > 5 else None)
-            tracking_number = _text(row[6] if len(row) > 6 else None)
+        columns = _outbound_columns(next(worksheet.iter_rows(min_row=1, max_row=1, values_only=True), ()))
+        for _, row in _iter_bill_rows(worksheet):
+            order_number = _text(_row_value(row, columns['order']))
+            tracking_number = _text(_row_value(row, columns['tracking']))
             if not order_number:
                 continue
-            handover_dt = _parse_datetime(row[4] if len(row) > 4 else None)
+            handover_dt = _parse_datetime(_row_value(row, columns['handover']))
             if handover_dt is None:
                 raise ValueError('出库订单缺少有效交接日期，无法确定账期和日均单量，请修正账单后重试')
             if order_number not in seen_orders:
@@ -575,7 +615,7 @@ class KecReconciliationService:
                     raise ValueError('出库明细包含多个自然月，请按月拆分账单后核对，不能混算日均单量')
         return order_numbers, tracking_numbers_by_order, outbound_month
 
-    def _read_return_identifiers(self, worksheet) -> tuple[list[str], dict[str, Decimal | None]]:
+    def _read_return_identifiers(self, worksheet, orders_by_tracking: dict[str, set[str]] | None = None) -> tuple[list[str], dict[str, Decimal | None]]:
         raw_headers = list(next(worksheet.iter_rows(min_row=1, max_row=1, values_only=True)))
         tracking_index = _find_header_index(raw_headers, include_keywords=('ASN #',), default=5)
         order_index = _find_header_index(raw_headers, include_keywords=('PO Number',), default=6)
@@ -583,18 +623,21 @@ class KecReconciliationService:
         tracking_numbers: list[str] = []
         quantity_by_order: dict[str, Decimal | None] = defaultdict(lambda: Decimal('0'))
         seen_tracking_numbers: set[str] = set()
-        for row in _iter_non_empty_rows(worksheet, key_indexes=[5, 7, 8]):
-            tracking_number = _text(_row_value(row, tracking_index))
-            order_number = _text(_row_value(row, order_index)) or tracking_number
-            lookup_identifier = tracking_number or order_number
+        for _, row in _iter_bill_rows(worksheet):
+            tracking_number = kec_identifier(_row_value(row, tracking_index))
+            po = kec_identifier(_row_value(row, order_index))
+            order_number = po or tracking_number
+            lookup_identifier = tracking_number or po
             if not lookup_identifier:
                 continue
+            if orders_by_tracking is not None and po:
+                orders_by_tracking.setdefault(lookup_identifier, set()).add(order_number)
             if lookup_identifier not in seen_tracking_numbers:
                 seen_tracking_numbers.add(lookup_identifier)
                 tracking_numbers.append(lookup_identifier)
             if order_number:
-                quantity = _to_decimal(_row_value(row, quantity_index))
-                if quantity is None or not quantity.is_finite() or quantity < 0:
+                quantity = piece_count(_row_value(row, quantity_index))
+                if quantity is None:
                     quantity_by_order[order_number] = None
                 elif quantity_by_order[order_number] is not None:
                     quantity_by_order[order_number] += quantity
@@ -616,7 +659,7 @@ class KecReconciliationService:
             orders_by_tracking = client.search_orders_by_tracking_numbers(missing_tracking_numbers, batch_size=max(1, min(job.order_batch_size, DEFAULT_ORDER_BATCH_SIZE)))
         return orders_by_order, orders_by_tracking
 
-    def _fetch_return_lookups(self, *, job: KecReconciliationJob, tracking_numbers: Iterable[str]) -> dict[str, MabangLookupResult]:
+    def _fetch_return_lookups(self, *, job: KecReconciliationJob, tracking_numbers: Iterable[str], orders_by_tracking: dict[str, set[str]]) -> dict[str | tuple[str, str], MabangLookupResult]:
         ordered_tracking_numbers = list(dict.fromkeys(_text(value) for value in tracking_numbers if _text(value)))
         if not ordered_tracking_numbers:
             return {}
@@ -625,9 +668,43 @@ class KecReconciliationService:
             f'（{max(1, job.max_workers)} 个并发，耗时较长，请勿关闭窗口）...'
         )
         coordinator = MabangLookupCoordinator(base_url=job.base_url, timeout_seconds=job.timeout_seconds, verify_ssl=job.verify_ssl)
-        results = coordinator.lookup_tracking_numbers(tracking_numbers=ordered_tracking_numbers, username=job.username, password=job.password, max_workers=max(1, job.max_workers))
-        failed_count = sum(1 for item in results.values() if item.error_message)
-        self._emit(f'退件查询完成：成功 {len(results) - failed_count} 个，失败 {failed_count} 个')
+        results: dict[str | tuple[str, str], MabangLookupResult] = dict(coordinator.lookup_tracking_numbers(
+            tracking_numbers=ordered_tracking_numbers, username=job.username, password=job.password,
+            max_workers=max(1, job.max_workers)))
+        # A warehouse ASN can differ from the original shipping label, especially for cancelled orders.
+        missing = []
+        for tracking in ordered_tracking_numbers:
+            lookup = results.get(tracking)
+            for po in sorted(orders_by_tracking.get(tracking, ())):
+                if lookup is None or lookup.order is None or lookup.order.platform_order_id != po:
+                    missing.append((tracking, po))
+                elif any(record.platform_order_id and record.platform_order_id != po for record in lookup.return_records):
+                    results[tracking, po] = MabangLookupResult(
+                        tracking_number=tracking, order=lookup.order,
+                        return_records=[r for r in lookup.return_records if r.platform_order_id == po],
+                        refund_records=lookup.refund_records, error_message=lookup.error_message)
+        if missing:
+            order_ids = list(dict.fromkeys(po for tracking, po in missing))
+            self._emit(f'退件按账单 PO 精确回查 {len(order_ids)} 个平台订单')
+            with MabangClient(job.base_url, timeout_seconds=job.timeout_seconds, verify_ssl=job.verify_ssl) as client:
+                client.login(job.username, job.password)
+                orders = client.search_orders_by_platform_order_ids(order_ids, batch_size=job.order_batch_size)
+                refunds_by_po = {}
+                errors_by_po = {}
+                for po in order_ids:
+                    try:
+                        refunds_by_po[po] = client.search_refunds_by_platform_order_id(po)
+                    except Exception as exc:
+                        errors_by_po[po] = str(exc)
+            for tracking, po in missing:
+                lookup = results.get(tracking)
+                records = lookup.return_records if lookup else []
+                results[tracking, po] = MabangLookupResult(
+                    tracking_number=tracking, order=orders.get(po),
+                    return_records=[record for record in records if record.platform_order_id == po],
+                    refund_records=refunds_by_po.get(po, []),
+                    error_message=' / '.join(filter(None, [lookup.error_message if lookup else '', errors_by_po.get(po)])))
+        self._emit(f'退件查询完成：已回查 {len(ordered_tracking_numbers)} 个账单编号')
         return results
 
     def _slice_identifiers(self, identifiers: list[str], limit: int) -> list[str]:
@@ -635,22 +712,41 @@ class KecReconciliationService:
             return list(identifiers)
         return list(identifiers[:limit])
 
-    def _write_result_workbook(self, *, input_path: Path, output_path: Path, scan_result: KecScanResult, quote_rules: KecQuoteRules, outbound_base_fee: Decimal, outbound_orders_by_order: dict[str, MabangOrderInfo], outbound_orders_by_tracking: dict[str, MabangOrderInfo], return_lookup_results: dict[str, MabangLookupResult], included_outbound_orders: set[str] | None, included_return_trackings: set[str] | None, sample_outbound_order_count: int, sample_return_tracking_count: int) -> dict[str, Any]:
+    def _write_result_workbook(self, *, input_path: Path, output_path: Path, scan_result: KecScanResult, quote_rules: KecQuoteRules, outbound_base_fee: Decimal, outbound_orders_by_order: dict[str, MabangOrderInfo], outbound_orders_by_tracking: dict[str, MabangOrderInfo], return_lookup_results: dict[str, MabangLookupResult], included_outbound_orders: set[str] | None, included_return_trackings: set[str] | None, sample_outbound_order_count: int, sample_return_tracking_count: int, previous=None, receipts=None, warehouse_evidence=None, quote_source='内置报价') -> dict[str, Any]:
         workbook = load_workbook(input_path, read_only=True, data_only=True)
         try:
             sheets = self._resolve_source_sheets(workbook)
             output_workbook = Workbook(write_only=True)
-            summary_stats: dict[str, Any] = {}
+            summary_stats: dict[str, Any] = {'本期账单': input_path.name, '报价来源': quote_source}
+            reports = {name: output_workbook.create_sheet(name) for name in (
+                '卸货费核对', '仓储费核对', '出库耗材核对', '退件上架费核对', '杂费核对', '跨月查重')}
+            cross_results = {}
+            summary_stats.update(write_cross_month_checks(reports['跨月查重'], sheets, previous,
+                                                         current_file=input_path, detail_results=cross_results))
+            unloading_final = CrossMonthFeeAudit(reports['卸货费核对'], cross_results['unloading'])
+            outbound = CrossMonthFeeAudit(reports['出库耗材核对'], cross_results['outbound'])
+            returned = CrossMonthFeeAudit(reports['退件上架费核对'], cross_results['return'])
+            evidence = warehouse_evidence or {}
+            warehouse = unique_bill_warehouse(sheets) if evidence or (receipts and receipts.has_warehouse) else ''
+            unloading = WarehouseBillAudit(unloading_final, '卸货费', evidence, sheets['unloading'], warehouse)
             self._emit('核对卸货费...')
-            summary_stats.update(self._write_unloading_sheet(output_workbook.create_sheet('卸货费核对'), sheets['unloading'], quote_rules))
+            summary_stats.update(self._write_unloading_sheet(unloading, sheets['unloading'], quote_rules))
             self._emit(f'核对仓储费（核算基数：{ACTUAL_VOLUME_BASIS_LABEL}）...')
-            summary_stats.update(self._write_storage_sheet(output_workbook.create_sheet('仓储费核对'), sheets['storage'], quote_rules, avg_daily_orders=scan_result.avg_daily_orders))
+            storage = WarehouseBillAudit(reports['仓储费核对'], '仓储费', evidence, sheets['storage'], warehouse)
+            summary_stats.update(self._write_storage_sheet(storage, sheets['storage'], quote_rules, avg_daily_orders=scan_result.avg_daily_orders))
             self._emit('核对出库+耗材...')
-            summary_stats.update(self._write_outbound_sheet(output_workbook.create_sheet('出库耗材核对'), sheets['outbound'], quote_rules, outbound_base_fee, outbound_orders_by_order, outbound_orders_by_tracking, included_outbound_orders, avg_daily_orders=scan_result.avg_daily_orders))
+            summary_stats.update(self._write_outbound_sheet(outbound, sheets['outbound'], quote_rules, outbound_base_fee, outbound_orders_by_order, outbound_orders_by_tracking, included_outbound_orders, avg_daily_orders=scan_result.avg_daily_orders))
             self._emit('核对退件上架费...')
-            summary_stats.update(self._write_return_sheet(output_workbook.create_sheet('退件上架费核对'), sheets['return'], quote_rules, scan_result.return_quantity_by_order, return_lookup_results, included_return_trackings))
+            summary_stats.update(self._write_return_sheet(returned, sheets['return'], quote_rules, scan_result.return_quantity_by_order, return_lookup_results, included_return_trackings, receipts=receipts, bill_warehouse=warehouse))
             self._emit('核对杂费...')
-            summary_stats.update(self._write_misc_sheet(output_workbook.create_sheet('杂费核对'), sheets['misc'], quote_rules))
+            misc = WarehouseBillAudit(reports['杂费核对'], '杂费', evidence, sheets['misc'], warehouse)
+            summary_stats.update(self._write_misc_sheet(misc, sheets['misc'], quote_rules))
+            for role, audit in (('卸货费', unloading), ('仓储费', storage), ('杂费', misc)):
+                summary_stats[role + '_马帮待核行数'] = audit.unverified
+            for role, audit in (('卸货费', unloading_final), ('仓储费', storage), ('出库+耗材', outbound),
+                                ('退件上架费', returned), ('杂费', misc)):
+                summary_stats[role + '_异常数'] = audit.abnormal
+                summary_stats[role + '_待确认数'] = audit.pending
             self._write_summary_sheet(output_workbook.create_sheet('汇总'), scan_result, summary_stats, sample_outbound_order_count=sample_outbound_order_count, sample_return_tracking_count=sample_return_tracking_count)
             self._emit('写出核对结果工作簿...')
             output_workbook.save(output_path)
@@ -667,18 +763,18 @@ class KecReconciliationService:
         billed_total = Decimal('0')
         expected_total = Decimal('0')
         abnormal_count = 0
-        for row_number, row in enumerate(_iter_non_empty_rows(source_sheet, key_indexes=[1]), start=2):
+        for row_number, row in _iter_bill_rows(source_sheet):
             cbm = _to_decimal(row[cbm_index] if len(row) > cbm_index else None)
-            billed_fee = _to_decimal(row[billed_fee_index] if len(row) > billed_fee_index else None, default=Decimal('0')) or Decimal('0')
+            billed_fee = _to_decimal(_row_value(row, billed_fee_index))
             rounded_cbm = _round_up_cubic_meter(cbm)
             expected_fee = None if rounded_cbm is None else rounded_cbm * quote_rules.unloading_lcl_unit_price
             diff_amount = _decimal_diff(billed_fee, expected_fee)
-            status = '正常' if expected_fee is not None and _is_zero(diff_amount) else '异常'
-            notes = ('缺少有效方数，无法核算装卸费' if expected_fee is None else
+            status = '正常' if diff_amount is not None and _is_zero(diff_amount) else '异常'
+            notes = ('账单卸货费金额缺失' if billed_fee is None else '缺少有效方数，无法核算装卸费' if expected_fee is None else
                      '' if status == '正常' else '卸货费与方数向上取整规则不一致')
             if status == '异常':
                 abnormal_count += 1
-            billed_total += billed_fee
+            billed_total += billed_fee or Decimal('0')
             expected_total += expected_fee or Decimal('0')
             worksheet.append([row_number, *list(row[: len(raw_headers)]), _excel_decimal(rounded_cbm), _excel_decimal(quote_rules.unloading_lcl_unit_price), _excel_decimal(expected_fee), _excel_decimal(diff_amount), status, notes])
         return {'卸货费_账单金额': billed_total, '卸货费_核对金额': expected_total, '卸货费_异常数': abnormal_count}
@@ -708,14 +804,14 @@ class KecReconciliationService:
             '账单行号', *raw_headers,
             '核对数量', f'核算基数({ACTUAL_VOLUME_BASIS_LABEL})', '账单 Total CBM', '体积差额',
             '核对库龄', '库龄差额', '核对单价', '单价差额',
-            '核对金额', '金额差额', '核对结果', '核对说明',
+            '核对金额', '金额差额', '核对结果', '核对说明', '仓储计费档', '出库月均日单量',
         ])
         billed_total = Decimal('0')
         expected_total = Decimal('0')
         volume_diff_total = Decimal('0')
         abnormal_count = 0
         missing_dimension_count = 0
-        for row_number, row in enumerate(_iter_non_empty_rows(source_sheet, key_indexes=dimension_indexes, min_row=header_row + 1), start=header_row + 1):
+        for row_number, row in _iter_bill_rows(source_sheet, min_row=header_row + 1):
             length = _to_decimal(_row_value(row, length_index))
             width = _to_decimal(_row_value(row, width_index))
             height = _to_decimal(_row_value(row, height_index))
@@ -726,7 +822,7 @@ class KecReconciliationService:
             billed_total_cbm = _to_decimal(_row_value(row, total_cbm_index))
             billed_age = _to_int(_row_value(row, age_index))
             billed_unit_price = _to_decimal(_row_value(row, unit_price_index))
-            billed_amount = _to_decimal(_row_value(row, amount_index), default=Decimal('0')) or Decimal('0')
+            billed_amount = _to_decimal(_row_value(row, amount_index))
             actual_cbm = _calculate_actual_cbm(length, width, height, billed_quantity)
             expected_quantity = _calculate_storage_quantity(unit_billing_cbm, billed_total_cbm)
             expected_age = _calculate_storage_age_days(inbound_dt, bill_dt)
@@ -738,6 +834,8 @@ class KecReconciliationService:
             unit_price_diff = _decimal_diff(billed_unit_price, expected_unit_price)
             amount_diff = _decimal_diff(billed_amount, expected_amount)
             notes: list[str] = []
+            if billed_amount is None:
+                notes.append('账单仓储费金额缺失')
             if actual_cbm is None:
                 missing_dimension_count += 1
                 notes.append('长宽高或数量为空，无法计算实际体积')
@@ -745,16 +843,16 @@ class KecReconciliationService:
                 notes.append('数量与 Total CBM / Unit Billing CBM 反算不一致')
             if expected_age is None:
                 notes.append('入库时间或计费时间为空')
-            elif not _is_zero(age_diff):
+            elif billed_age is None or not _is_zero(age_diff):
                 notes.append('库龄与自然日口径不一致')
-            if expected_unit_price is not None and not _is_zero(unit_price_diff):
+            if expected_unit_price is not None and (billed_unit_price is None or not _is_zero(unit_price_diff)):
                 notes.append('仓储单价与库龄分档不一致')
             if expected_amount is not None and not _is_zero(amount_diff):
                 notes.append(f'金额与 {ACTUAL_VOLUME_BASIS_LABEL}×单价 不一致')
             status = '正常' if not notes else '异常'
             if status == '异常':
                 abnormal_count += 1
-            billed_total += billed_amount
+            billed_total += billed_amount or Decimal('0')
             expected_total += expected_amount or Decimal('0')
             volume_diff_total += volume_diff or Decimal('0')
             worksheet.append([
@@ -762,6 +860,9 @@ class KecReconciliationService:
                 _excel_decimal(expected_quantity), _excel_decimal(actual_cbm), _excel_decimal(billed_total_cbm), _excel_decimal(volume_diff),
                 expected_age, _excel_decimal(age_diff), _excel_decimal(expected_unit_price), _excel_decimal(unit_price_diff),
                 _excel_decimal(expected_amount), _excel_decimal(amount_diff), status, '; '.join(notes),
+                ('账期缺失' if bill_dt is None else '2026年9–12月固定档' if _fixed_storage_period(bill_dt)
+                 else '日均达到3000单' if avg_daily_orders >= 3000 else '日均不足3000单'),
+                _excel_decimal(avg_daily_orders),
             ])
         return {
             '仓储费_账单金额': billed_total,
@@ -773,24 +874,26 @@ class KecReconciliationService:
 
     def _write_outbound_sheet(self, worksheet, source_sheet, quote_rules: KecQuoteRules, outbound_base_fee: Decimal, outbound_orders_by_order: dict[str, MabangOrderInfo], outbound_orders_by_tracking: dict[str, MabangOrderInfo], included_outbound_orders: set[str] | None = None, *, avg_daily_orders: Decimal = Decimal('0')) -> dict[str, Any]:
         raw_headers = list(next(source_sheet.iter_rows(min_row=1, max_row=1, values_only=True)))
+        columns = _outbound_columns(raw_headers)
         worksheet.append(['账单行号', *raw_headers, '马帮命中方式', '马帮订单号', '马帮货运单号', '马帮订单状态', '马帮发货时间', '马帮商品种类', '马帮商品总数量', '订单号匹配', '货运单号匹配', '发货日期匹配', '数量匹配', '核对包材费', '包材费差额', '核对出库操作费', '出库操作费差额', '核对续件费', '续件费差额', '核对总金额', '总金额差额', '核对结果', '核对说明'])
         billed_total = Decimal('0')
         expected_total = Decimal('0')
         abnormal_count = 0
         missing_count = 0
         quantity_mismatch_count = 0
-        for row_number, row in enumerate(_iter_non_empty_rows(source_sheet, key_indexes=[5, 6]), start=2):
-            raw_order_number = _text(row[5] if len(row) > 5 else None)
+        pending_count = 0
+        for row_number, row in _iter_bill_rows(source_sheet):
+            raw_order_number = _text(_row_value(row, columns['order']))
             if included_outbound_orders is not None and raw_order_number not in included_outbound_orders:
                 continue
-            raw_tracking_number = _text(row[6] if len(row) > 6 else None)
-            raw_handover_dt = _parse_datetime(row[4] if len(row) > 4 else None)
-            raw_qty = _to_decimal(row[8] if len(row) > 8 else None, default=Decimal('0')) or Decimal('0')
-            bubble_wrap_code = _text(row[17] if len(row) > 17 else None)
-            raw_packaging_fee = _to_decimal(row[24] if len(row) > 24 else None, default=Decimal('0')) or Decimal('0')
-            raw_outbound_fee = _to_decimal(row[25] if len(row) > 25 else None, default=Decimal('0')) or Decimal('0')
-            raw_extra_fee = _to_decimal(row[26] if len(row) > 26 else None, default=Decimal('0')) or Decimal('0')
-            raw_total_amount = _to_decimal(row[28] if len(row) > 28 else None, default=Decimal('0')) or Decimal('0')
+            raw_tracking_number = _text(_row_value(row, columns['tracking']))
+            raw_handover_dt = _parse_datetime(_row_value(row, columns['handover']))
+            raw_qty = _to_decimal(_row_value(row, columns['quantity']))
+            bubble_wrap_code = _text(_row_value(row, columns['wrap']))
+            raw_packaging_fee = _to_decimal(_row_value(row, columns['pack']))
+            raw_outbound_fee = _to_decimal(_row_value(row, columns['base']))
+            raw_extra_fee = _to_decimal(_row_value(row, columns['extra']))
+            raw_total_amount = _to_decimal(_row_value(row, columns['total']))
             matched_order = outbound_orders_by_order.get(raw_order_number)
             hit_type = '订单号'
             if matched_order is None and raw_tracking_number:
@@ -813,6 +916,14 @@ class KecReconciliationService:
             extra_diff = _decimal_diff(raw_extra_fee, expected_extra_fee)
             total_diff = _decimal_diff(raw_total_amount, expected_total_amount)
             notes: list[str] = []
+            if raw_qty is None or raw_qty < 0 or raw_qty != raw_qty.to_integral_value():
+                notes.append('账单出库数量缺失或无效')
+            if raw_total_amount is None or raw_outbound_fee is None:
+                notes.append('账单出库操作费或总金额缺失')
+            if raw_packaging_fee is None and expected_packaging_fee:
+                notes.append('账单包材费缺失')
+            if raw_extra_fee is None and expected_extra_fee:
+                notes.append('账单续件费缺失')
             if matched_order is None:
                 missing_count += 1
                 notes.append('马帮未找到订单')
@@ -842,39 +953,66 @@ class KecReconciliationService:
             status = '正常' if matched_order is not None and not notes else ('待确认' if matched_order is not None and notes == ['未取到马帮商品总数量，续件费按账单数量核'] else '异常')
             if status == '异常':
                 abnormal_count += 1
-            billed_total += raw_total_amount
+            elif status == '待确认':
+                pending_count += 1
+            billed_total += raw_total_amount or Decimal('0')
             expected_total += expected_total_amount
             worksheet.append([row_number, *list(row[: len(raw_headers)]), '' if matched_order is None else hit_type, matched_order.platform_order_id if matched_order else '', matched_order.tracking_number if matched_order else '', mabang_status, mabang_shipping_time, mabang_item_kind_count, mabang_total_quantity, _yes_no(order_match), _yes_no(tracking_match), _yes_no(shipping_match), _yes_no(quantity_match) if mabang_total_quantity is not None else '', _excel_decimal(expected_packaging_fee), _excel_decimal(packaging_diff), _excel_decimal(outbound_base_fee), _excel_decimal(outbound_diff), _excel_decimal(expected_extra_fee), _excel_decimal(extra_diff), _excel_decimal(expected_total_amount), _excel_decimal(total_diff), status, '; '.join(notes)])
-        return {'出库+耗材_账单金额': billed_total, '出库+耗材_核对金额': expected_total, '出库+耗材_异常数': abnormal_count, '出库+耗材_未命中订单数': missing_count, '出库+耗材_数量不一致数': quantity_mismatch_count}
+        return {'出库+耗材_账单金额': billed_total, '出库+耗材_核对金额': expected_total, '出库+耗材_异常数': abnormal_count, '出库+耗材_待确认数': pending_count, '出库+耗材_未命中订单数': missing_count, '出库+耗材_数量不一致数': quantity_mismatch_count}
 
-    def _write_return_sheet(self, worksheet, source_sheet, quote_rules: KecQuoteRules, return_quantity_by_order: dict[str, Decimal | None], return_lookup_results: dict[str, MabangLookupResult], included_return_trackings: set[str] | None = None) -> dict[str, Any]:
+    def _write_return_sheet(self, worksheet, source_sheet, quote_rules: KecQuoteRules, return_quantity_by_order: dict[str, Decimal | None], return_lookup_results: dict[str | tuple[str, str], MabangLookupResult], included_return_trackings: set[str] | None = None, *, receipts: ReturnReceipts | None = None, bill_warehouse: str = '') -> dict[str, Any]:
         raw_headers = list(next(source_sheet.iter_rows(min_row=1, max_row=1, values_only=True)))
         tracking_index = _find_header_index(raw_headers, include_keywords=('ASN #',), default=5)
         order_index = _find_header_index(raw_headers, include_keywords=('PO Number',), default=6)
         is_return_index = _find_header_index(raw_headers, include_keywords=('Is Return',), default=7)
         sku_index = _find_header_index(raw_headers, include_keywords=('SKU Code',), default=8)
         amount_index = _find_header_index(raw_headers, include_keywords=('Amount',), default=20)
-        worksheet.append(['账单行号', *raw_headers, '订单+SKU匹配键', '马帮订单号', '马帮货运单号', '马帮订单状态', '马帮退款标识', '马帮发货时间', '退货命中', '退款命中', '订单退货总数量', '核对上架费', '金额差额', '售后判定', '核对结果', '核对说明'])
+        quantity_index = _find_header_index(raw_headers, include_keywords=('Actual QTY',), default=10)
+        warehouse_columns = return_warehouse_columns(raw_headers)
+        worksheet.append(['账单行号', *raw_headers, '订单+SKU匹配键', '马帮订单号', '马帮货运单号', '马帮订单状态', '马帮退款标识', '马帮发货时间', '退货命中', '退款命中', '马帮退货单号', '马帮退货状态', '马帮退款单号', '订单退货总数量', '核对上架费', '金额差额', '售后判定', '账单同组SKU件数', '入库上架数量', '数量差额（账单－上架）', '上架数量核对', '上架数量凭证', '核对结果', '核对说明'])
+
+        def bill_key(row):
+            warehouse = bill_warehouse if not warehouse_columns else ''
+            if len(warehouse_columns) == 1:
+                warehouse = kec_identifier(_row_value(row, warehouse_columns[0])).casefold()
+            return ReturnKey(kec_identifier(_row_value(row, tracking_index)), kec_identifier(_row_value(row, order_index)),
+                             kec_identifier(_row_value(row, sku_index)), warehouse)
+
+        # Include the full bill when detecting ambiguous receipts even for a sampled report.
+        billed_by_key: dict[ReturnKey, int | None] = {}
+        for _, row in _iter_bill_rows(source_sheet):
+            key = bill_key(row)
+            pieces = piece_count(_row_value(row, quantity_index))
+            previous = billed_by_key.get(key, 0)
+            billed_by_key[key] = None if previous is None or pieces is None else previous + pieces
+        receipt_matches = receipts.match(billed_by_key) if receipts is not None else {}
+        no_receipt = ReceiptMatch(note='未提供退件实际入库上架凭证')
+        first_row_by_key: dict[ReturnKey, int] = {}
+        receipt_pending_count = 0
+        receipt_difference_count = 0
         billed_total = Decimal('0')
         expected_total = Decimal('0')
         abnormal_count = 0
         manual_review_count = 0
         seen_order_numbers: set[str] = set()
-        for row_number, row in enumerate(_iter_non_empty_rows(source_sheet, key_indexes=[5, 7, 8]), start=2):
-            tracking_number = _text(_row_value(row, tracking_index))
-            order_number = _text(_row_value(row, order_index)) or tracking_number
+        for row_number, row in _iter_bill_rows(source_sheet):
+            key = bill_key(row)
+            tracking_number = key.asn
+            order_number = key.order or tracking_number
             lookup_identifier = tracking_number or order_number
             if included_return_trackings is not None and lookup_identifier not in included_return_trackings:
                 continue
-            sku_code = _text(_row_value(row, sku_index))
+            sku_code = key.sku
             order_sku_key = f'{order_number}+{sku_code}' if order_number or sku_code else ''
-            raw_amount = _to_decimal(_row_value(row, amount_index), default=Decimal('0')) or Decimal('0')
+            raw_amount = _to_decimal(_row_value(row, amount_index))
+            if raw_amount is not None and not raw_amount.is_finite():
+                raw_amount = None
             group_quantity = return_quantity_by_order.get(order_number)
             expected_amount = (None if group_quantity is None else
                                quote_rules.return_fee_for_quantity(group_quantity) if order_number not in seen_order_numbers else Decimal('0'))
             seen_order_numbers.add(order_number)
             amount_diff = _decimal_diff(raw_amount, expected_amount)
-            lookup = return_lookup_results.get(lookup_identifier) or return_lookup_results.get(order_number)
+            lookup = return_lookup_results.get((lookup_identifier, order_number)) or return_lookup_results.get(lookup_identifier) or return_lookup_results.get(order_number)
             order = lookup.order if lookup else None
             after_sale_judgement = '未查询'
             if lookup is not None:
@@ -891,11 +1029,31 @@ class KecReconciliationService:
                 else:
                     after_sale_judgement = '需后台确认'
             notes: list[str] = []
+            receipt = receipt_matches.get(key, no_receipt)
+            billed_pieces = billed_by_key[key]
+            quantity_diff = None
+            if receipt.quantity is not None and billed_pieces is not None:
+                quantity_diff = billed_pieces - receipt.quantity
+            if quantity_diff is None:
+                receipt_status = '待确认'
+                receipt_pending_count += 1
+                notes.append(receipt.note or '账单同组 SKU 数量缺失或无效')
+            elif quantity_diff:
+                receipt_status = '数量不符'
+                receipt_difference_count += 1
+                notes.append('账单件数与实际入库上架件数不符')
+            else:
+                receipt_status = '一致'
+            first_row = first_row_by_key.setdefault(key, row_number)
+            if first_row != row_number:
+                notes.append(f'同一 ASN/订单/SKU 的数量合计见账单行 {first_row}')
             is_return = _text(_row_value(row, is_return_index)).upper() == 'Y'
             if not is_return:
                 notes.append('账单未标记 Is Return=Y')
             if group_quantity is None:
                 notes.append('订单退件数量缺失或无效，无法核算处理费')
+            if raw_amount is None:
+                notes.append('账单金额缺失或无效')
             if lookup is None:
                 notes.append('未发起马帮查询')
             elif lookup.error_message:
@@ -905,18 +1063,31 @@ class KecReconciliationService:
             if not _is_zero(amount_diff):
                 notes.append('退件处理费与每单2元含3件、超出每件1元规则不一致')
             status = '正常'
-            if lookup is None or lookup.error_message or not is_return or not _is_zero(amount_diff):
+            if lookup is None or lookup.error_message or not is_return or not _is_zero(amount_diff) or receipt_status == '数量不符':
                 status = '异常'
-            elif group_quantity is None or after_sale_judgement in {'需后台确认', '马帮未找到订单'}:
+            elif raw_amount is None or group_quantity is None or after_sale_judgement in {'需后台确认', '马帮未找到订单'} or receipt_status == '待确认':
                 status = '待确认'
             if status == '待确认':
                 manual_review_count += 1
             if status == '异常':
                 abnormal_count += 1
-            billed_total += raw_amount
+            billed_total += raw_amount or Decimal('0')
             expected_total += expected_amount or Decimal('0')
-            worksheet.append([row_number, *list(row[: len(raw_headers)]), order_sku_key, order.platform_order_id if order else '', order.tracking_number if order else '', (order.show_order_status_text or order.platform_order_status or order.order_status) if order else '', order.refund_flag if order else '', order.shipping_time_text if order else '', _yes_no(lookup.has_return_hit) if lookup else '', _yes_no(lookup.has_refund_hit) if lookup else '', _excel_decimal(group_quantity), _excel_decimal(expected_amount), _excel_decimal(amount_diff), after_sale_judgement, status, '; '.join(notes)])
-        return {'退件上架费_账单金额': billed_total, '退件上架费_核对金额': expected_total, '退件上架费_异常数': abnormal_count, '退件上架费_待确认数': manual_review_count}
+            returns = getattr(lookup, 'return_records', ())
+            refunds = getattr(lookup, 'refund_records', ())
+            worksheet.append([row_number, *list(row[: len(raw_headers)]), order_sku_key, order.platform_order_id if order else '', order.tracking_number if order else '', (order.show_order_status_text or order.platform_order_status or order.order_status) if order else '', order.refund_flag if order else '', order.shipping_time_text if order else '',
+                              _yes_no(lookup.has_return_hit) if lookup and (lookup.has_return_hit or not lookup.error_message) else '',
+                              _yes_no(lookup.has_refund_hit) if lookup and (lookup.has_refund_hit or not lookup.error_message) else '',
+                              '、'.join(r.return_order_no for r in returns if r.return_order_no),
+                              '、'.join(dict.fromkeys(r.return_status for r in returns if r.return_status)),
+                              '、'.join(r.refund_order_no for r in refunds if r.refund_order_no),
+                              _excel_decimal(group_quantity), _excel_decimal(expected_amount), _excel_decimal(amount_diff), after_sale_judgement,
+                              billed_pieces if first_row == row_number else None,
+                              receipt.quantity if first_row == row_number else None,
+                              quantity_diff if first_row == row_number else None,
+                              receipt_status, receipt.source, status, '; '.join(notes)])
+        return {'退件上架费_账单金额': billed_total, '退件上架费_核对金额': expected_total, '退件上架费_异常数': abnormal_count, '退件上架费_待确认数': manual_review_count,
+                '退件上架数量_待确认行数': receipt_pending_count, '退件上架数量_差异行数': receipt_difference_count}
     def _write_misc_sheet(self, worksheet, source_sheet, quote_rules: KecQuoteRules) -> dict[str, Any]:
         raw_headers = list(next(source_sheet.iter_rows(min_row=1, max_row=1, values_only=True)))
         description_index = _find_header_index(raw_headers, include_keywords=('费用说明',), default=3)
@@ -931,17 +1102,21 @@ class KecReconciliationService:
         expected_total = Decimal('0')
         abnormal_count = 0
         unknown_rule_count = 0
-        for row_number, row in enumerate(_iter_non_empty_rows(source_sheet, key_indexes=[1, 3]), start=2):
+        for row_number, row in _iter_bill_rows(source_sheet):
             description = _text(row[description_index] if len(row) > description_index else None)
             quantity = _to_decimal(_row_value(row, quantity_index))
-            billed_amount = _to_decimal(row[amount_index] if len(row) > amount_index else None, default=Decimal('0')) or Decimal('0')
+            billed_amount = _to_decimal(_row_value(row, amount_index))
             rule_key, unit_rate = _match_misc_rate(description, quote_rules.misc_unit_rates)
             quantity_required = rule_key == '退仓费'
             missing_quantity = (quantity is None and quantity_required) or (quantity is not None and quantity < 0)
             effective_quantity = Decimal('1') if quantity is None else quantity
             expected_amount = None if unit_rate is None or missing_quantity else effective_quantity * unit_rate
             diff_amount = _decimal_diff(billed_amount, expected_amount)
-            if missing_quantity:
+            if billed_amount is None:
+                unknown_rule_count += 1
+                status = '待确认'
+                note = '账单金额缺失'
+            elif missing_quantity:
                 unknown_rule_count += 1
                 status = '待确认'
                 note = '退仓件数缺失或数量无效，无法核算' if quantity_required else '数量无效，无法核算'
@@ -956,30 +1131,36 @@ class KecReconciliationService:
                 abnormal_count += 1
                 status = '异常'
                 note = '杂费与报价单价不一致'
-            billed_total += billed_amount
+            billed_total += billed_amount or Decimal('0')
             expected_total += expected_amount or Decimal('0')
             worksheet.append([row_number, *list(row[: len(raw_headers)]), _excel_decimal(unit_rate), _excel_decimal(expected_amount), _excel_decimal(diff_amount), rule_key, status, note])
         return {'杂费_账单金额': billed_total, '杂费_核对金额': expected_total, '杂费_异常数': abnormal_count, '杂费_待确认数': unknown_rule_count}
 
     def _write_summary_sheet(self, worksheet, scan_result: KecScanResult, summary_stats: dict[str, Any], *, sample_outbound_order_count: int = 0, sample_return_tracking_count: int = 0) -> None:
-        worksheet.append(['项目', '账单金额', '核对金额', '差额', '异常/待确认', '备注'])
+        worksheet.append(['项目', '账单金额', '核对金额', '差额', '异常行数', '待确认行数', '备注'])
         rows = [
-            ('仓储费', '仓储费_账单金额', '仓储费_核对金额', '仓储费_异常数', f'{ACTUAL_VOLUME_BASIS_LABEL}：长 × 宽 × 高 × 数量 × 0.000001；库龄为自然日+1；9–12月一律及其他月份日均≥3000单：60天内免租，超60天1.5元/CBM/天；其余按旧库龄档'),
-            ('卸货费', '卸货费_账单金额', '卸货费_核对金额', '卸货费_异常数', '按方数向上取整 * 27 计算'),
-            ('出库+耗材', '出库+耗材_账单金额', '出库+耗材_核对金额', '出库+耗材_异常数', f'月均日单量 {scan_result.avg_daily_orders}；首票含3件，2001–3000单1.4/续0.5，3001–5000单1.3/续0.5，5000以上1.2/续0.5；前19件按该档，第20件起每件0.3，包材另计' + (f'；本次仅核对前 {sample_outbound_order_count} 个订单样本' if sample_outbound_order_count else '')),
-            ('退件上架费', '退件上架费_账单金额', '退件上架费_核对金额', '退件上架费_待确认数', '按订单汇总退件数量，每单2元含3件，超3件每件加1元，同订单只计一次；数量缺失行金额留空，小计只含可核算金额；未命中退货/退款需后台确认' + (f'；本次仅核对前 {sample_return_tracking_count} 个退件货运单样本' if sample_return_tracking_count else '')),
-            ('杂费', '杂费_账单金额', '杂费_核对金额', '杂费_待确认数', '仅按已覆盖报价规则核对，未覆盖费用保留待确认'),
+            ('仓储费', '仓储费_账单金额', '仓储费_核对金额', f'{ACTUAL_VOLUME_BASIS_LABEL}：长 × 宽 × 高 × 数量 × 0.000001；2026年9–12月适用60天免租，此后1.5元/CBM/天；其他月份按日均单量，达到3000单适用同档'),
+            ('卸货费', '卸货费_账单金额', '卸货费_核对金额', '按方数向上取整 × 27 计算'),
+            ('出库+耗材', '出库+耗材_账单金额', '出库+耗材_核对金额', f'月均日单量 {scan_result.avg_daily_orders}；首票含3件，2001–3000单1.4/续0.5，3001–5000单1.3/续0.5，5000以上1.2/续0.5；前19件按该档，第20件起每件0.3，包材另计' + (f'；本次仅核对前 {sample_outbound_order_count} 个订单样本' if sample_outbound_order_count else '')),
+            ('退件上架费', '退件上架费_账单金额', '退件上架费_核对金额', '按账单整单退件数核价。另按独立上架凭证比对实入件数，缺凭证或数量不符须复核。' + (f'本次仅核对前 {sample_return_tracking_count} 个退件货运单样本' if sample_return_tracking_count else '')),
+            ('杂费', '杂费_账单金额', '杂费_核对金额', '仅按已覆盖报价规则核对，未覆盖费用保留待确认'),
         ]
-        for label, billed_key, expected_key, count_key, note in rows:
+        for label, billed_key, expected_key, note in rows:
             billed_amount = _to_decimal(summary_stats.get(billed_key))
             expected_amount = _to_decimal(summary_stats.get(expected_key))
-            worksheet.append([label, _excel_decimal(billed_amount), _excel_decimal(expected_amount), _excel_decimal(_decimal_diff(billed_amount, expected_amount)), summary_stats.get(count_key, 0), note])
+            worksheet.append([label, _excel_decimal(billed_amount), _excel_decimal(expected_amount),
+                              _excel_decimal(_decimal_diff(billed_amount, expected_amount)),
+                              summary_stats.get(label + '_异常数', 0), summary_stats.get(label + '_待确认数', 0), note])
         worksheet.append([])
         worksheet.append(['Invoice 项目', 'Invoice 金额'])
         for label in ['仓储费', '卸货费', '出库+耗材', '退件上架费', '杂费', '赔付']:
             worksheet.append([label, _excel_decimal(scan_result.invoice_amounts.get(label))])
         worksheet.append([])
         worksheet.append(['辅助统计', '值'])
+        for key in ('本期账单', '报价来源', '跨月查重_上月账单', '跨月查重_本月行数',
+                    '跨月查重_疑似重复行数', '跨月查重_待确认行数', '退件上架数量_差异行数', '退件上架数量_待确认行数'):
+            worksheet.append([key.replace('_', ' / '), summary_stats.get(key)])
+        worksheet.append(['跨月查重范围', '本期完整卸货、出库和退件明细。疑似重复行保留原金额，见「跨月查重」。'])
         worksheet.append(['计费规则版本', CONTRACT_RULE_VERSION])
         worksheet.append(['报价优先级', '本次修订条款优先；旧报价仅用于未修订费率和包材'])
         worksheet.append(['退仓计费', '1.1元/件；按账单实际件数核对'])
@@ -999,23 +1180,28 @@ class KecReconciliationService:
         worksheet.append(['差额 = 账单 - 核对；体积差额为正表示账单计费体积大于实际体积，金额差额为正表示账单金额大于按实际体积核算的金额'])
 
 
-def _iter_non_empty_rows(worksheet, *, key_indexes: list[int], min_row: int = 2, empty_streak_limit: int = 200) -> Iterable[tuple[Any, ...]]:
-    empty_streak = 0
-    for row in worksheet.iter_rows(min_row=min_row, values_only=True):
-        if not row:
-            empty_streak += 1
-            if empty_streak >= empty_streak_limit:
-                break
-            continue
-        has_key = any(_text(row[index]) for index in key_indexes if index < len(row))
-        if not has_key and not any(_text(cell) for cell in row[: max(key_indexes) + 3]):
-            empty_streak += 1
-            if empty_streak >= empty_streak_limit:
-                break
-            continue
-        empty_streak = 0
-        if has_key:
-            yield row
+def _iter_bill_rows(worksheet, *, min_row: int = 2):
+    yield from iter_kec_detail_rows(worksheet.iter_rows(min_row=min_row, values_only=True), start=min_row)
+
+
+def _fixed_storage_period(bill_date):
+    return bill_date is not None and bill_date.year == 2026 and bill_date.month >= 9
+
+
+def _outbound_columns(headers):
+    fields = {
+        'handover': (4, ('Order Handovered Date', 'Order Handover Date', '交接日期', '出库日期')),
+        'order': (5, ('Order #', '订单号', 'Order Number')),
+        'tracking': (6, ('Tracking Number', '物流单号', '运单号', '货运单号')),
+        'quantity': (8, ('Order Handover QTY', '出库数量')),
+        'wrap': (17, ('Bubble Wrap', '气泡膜类型')),
+        'pack': (24, ('Packaging Fee', '包材费')),
+        'base': (25, ('出库操作费', '按票')),
+        'extra': (26, ('续件费',)),
+        'total': (28, ('Total Amount', '总金额')),
+    }
+    return {name: _find_alias_header_index(headers, names, default=fallback)
+            for name, (fallback, names) in fields.items()}
 
 
 def _find_header_index(headers: list[Any], *, include_keywords: tuple[str, ...], exclude_keywords: tuple[str, ...] = (), default: int | None = None) -> int | None:
@@ -1399,12 +1585,11 @@ def _row_value(row: tuple[Any, ...], index: int | None) -> Any:
 def _to_decimal(value: Any, *, default: Decimal | None = None) -> Decimal | None:
     if value is None or value == '':
         return default
-    if isinstance(value, Decimal):
-        return value
     if isinstance(value, bool):
         return default
     try:
-        return Decimal(str(value).strip())
+        parsed = Decimal(str(value).strip())
+        return parsed if parsed.is_finite() else default
     except (InvalidOperation, ValueError):
         pass
     # Supplier cells sometimes carry a unit or thousands separator, e.g. "27cm".

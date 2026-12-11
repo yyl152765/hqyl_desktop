@@ -74,6 +74,13 @@ class ConfirmedKecPriceTests(unittest.TestCase):
         self.assertEqual(self.rules.storage_price_for_age(31, bill_date=datetime(2026, 9, 1, 12)), D("0"))
         self.assertIsNone(self.rules.storage_price_for_age(None, bill_date=date(2026, 9, 1)))
 
+    def test_fixed_quarter_ends_in_december_2026(self):
+        for bill_day in (date(2027, 1, 1), date(2027, 9, 1), date(2027, 12, 31)):
+            with self.subTest(bill_day=bill_day):
+                self.assertEqual(self.rules.storage_price_for_age(61, bill_date=bill_day, avg_daily_orders=D('2999.99')), D('2'))
+                self.assertEqual(self.rules.storage_price_for_age(61, bill_date=bill_day, avg_daily_orders=D('3000')), D('1.5'))
+        self.assertEqual(self.rules.storage_price_for_age(61, bill_date=date(2026, 12, 31), avg_daily_orders=D('0')), D('1.5'))
+
     def test_outbound_tiers_do_not_round_daily_averages_into_a_lower_band(self):
         cases = (
             ("500", "1.8", "0.6"), ("500.01", "1.7", "0.6"),
@@ -283,8 +290,9 @@ class ConfirmedKecWorkbookTests(unittest.TestCase):
                         self.assertIsNone(value(result, row_number, "金额差额"))
                         self.assertEqual(value(result, row_number, "核对结果"), "待确认")
                     self.assertEqual(value(result, 4, "核对上架费"), 0)
-                    self.assertEqual(value(result, 4, "核对结果"), "正常")
-                    self.assertEqual(stats["退件上架费_待确认数"], 2)
+                    self.assertEqual(value(result, 4, "核对结果"), "待确认")
+                    self.assertIsNone(value(result, 4, "入库上架数量"))
+                    self.assertEqual(stats["退件上架费_待确认数"], 3)
 
     def test_a_non_return_flag_is_abnormal_even_when_lookup_and_amount_match(self):
         for return_flag in (None, "", "N"):

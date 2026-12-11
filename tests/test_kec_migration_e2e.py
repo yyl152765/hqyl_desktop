@@ -170,7 +170,11 @@ class LegacyCompatibilityTests(unittest.TestCase):
             self.assertEqual(result.summary[section + '_核对金额'], Decimal(amount))
         output = load_workbook(result.output_file, read_only=True, data_only=True)
         self.addCleanup(output.close)
-        self.assertEqual(len(output.sheetnames), 6)
+        self.assertEqual(set(output.sheetnames), {'仓储费核对', '卸货费核对', '出库耗材核对', '退件上架费核对',
+                                                 '杂费核对', '汇总', '跨月查重'})
+        self.assertEqual(values_by_header(output['退件上架费核对'])['上架数量核对'], '待确认')
+        self.assertIsNone(values_by_header(output['退件上架费核对'])['入库上架数量'])
+        self.assertEqual(values_by_header(output['跨月查重'])['查重结果'], '待确认')
         self.assertEqual(values_by_header(output['出库耗材核对'])['核对续件费'], 9.9)
         self.assertTrue(any(CONTRACT_RULE_VERSION in str(row) for row in output['汇总'].iter_rows(values_only=True)))
 

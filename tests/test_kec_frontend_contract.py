@@ -49,6 +49,8 @@ class KecBridgeMigrationTests(unittest.TestCase):
         job = KecReconciliationJob(
             username=self.account.username, password=self.account.password,
             input_file=Path("C:/Fixture/bill.xlsx"), quote_file=Path("C:/Fixture/quote.xlsx"),
+            previous_bill_file=Path("C:/Fixture/previous.xlsx"), return_receipt_file=Path("C:/Fixture/receipts.xlsx"),
+            warehouse_reference_file=Path("C:/Fixture/warehouse.xlsx"),
             output_dir=Path("C:/FixtureOutput"), base_url=custom_domain,
         )
         expected = KecReconciliationResult(
@@ -62,6 +64,8 @@ class KecBridgeMigrationTests(unittest.TestCase):
             response = self.bridge.start_kec_reconciliation({
                 "account_id": self.account.id, "input_file": str(job.input_file),
                 "quote_file": str(job.quote_file), "output_dir": str(job.output_dir),
+                "previous_bill_file": str(job.previous_bill_file), "return_receipt_file": str(job.return_receipt_file),
+                "warehouse_reference_file": str(job.warehouse_reference_file),
                 "base_url": custom_domain, "username": "forged-user", "password": "forged-password",
             })
             self.assertTrue(response["ok"])
@@ -69,10 +73,15 @@ class KecBridgeMigrationTests(unittest.TestCase):
             self.assertEqual(request["username"], self.account.username)
             self.assertEqual(request["password"], self.account.password)
             self.assertEqual(request["base_url"], custom_domain)
+            self.assertEqual(request["previous_bill_file"], str(job.previous_bill_file))
+            self.assertEqual(request["return_receipt_file"], str(job.return_receipt_file))
+            self.assertEqual(request["warehouse_reference_file"], str(job.warehouse_reference_file))
             context = self.bridge.tasks.start.call_args.kwargs["context"]
             self.assertEqual(context, {
                 "account_id": self.account.id, "input_file": str(job.input_file),
                 "quote_file": str(job.quote_file), "output_dir": str(job.output_dir),
+                "previous_bill_file": str(job.previous_bill_file), "return_receipt_file": str(job.return_receipt_file),
+                "warehouse_reference_file": str(job.warehouse_reference_file),
                 "base_url": custom_domain,
             })
             self.assertNotIn(self.account.password, json.dumps(context))
@@ -97,12 +106,27 @@ class KecBridgeMigrationTests(unittest.TestCase):
         validate.assert_not_called()
         self.bridge.tasks.start.assert_not_called()
 
+    def test_evidence_file_chooser_accepts_partial_evidence_workbooks(self) -> None:
+        dialog = Mock(return_value=["C:/Fixture/evidence.xlsx"])
+        webview = SimpleNamespace(windows=[SimpleNamespace(create_file_dialog=dialog)], OPEN_DIALOG=object())
+        with patch.dict("sys.modules", webview=webview), patch.object(self.bridge, "inspect_kec_reconciliation_source") as inspect:
+            for kind in ("previous", "receipt", "warehouse_reference"):
+                with self.subTest(kind=kind):
+                    response = self.bridge.choose_kec_reconciliation_file({"kind": kind})
+                    self.assertTrue(response["ok"])
+                    self.assertEqual(response["kind"], kind)
+                    self.assertEqual(response["name"], "evidence.xlsx")
+            inspect.assert_not_called()
+            dialog.return_value = []
+            self.assertTrue(self.bridge.choose_kec_reconciliation_file({"kind": "previous"})["cancelled"])
+
 
 class KecFrontendMigrationTests(unittest.TestCase):
     def test_visible_rules_explain_quote_precedence_and_piece_boundary(self) -> None:
         html = (FRONTEND / "pages/kec-reconciliation.html").read_text(encoding="utf-8")
         self.assertIn('id="kecBaseUrl"', html)
         self.assertIn(".xlsx / .xlsm", html)
+        self.assertIn("2026 年 9–12 月", html)
         self.assertIn("60 天内免租", html)
         self.assertIn("超过 60 天 1.5", html)
         self.assertIn("首票 1.4", html)
@@ -138,6 +162,7 @@ let page, account = { id: 'fixture-account' };
 const defaultDomain = 'https://default-fixture.private.mabangerp.com';
 const bridge = {
   async get_kec_reconciliation_info() { return { ok: true, default_base_url: defaultDomain }; },
+  async choose_kec_reconciliation_file({kind}) { return { ok: true, path: 'C:/Chosen/' + kind + '.xlsx' }; },
   async start_kec_reconciliation(payload) { calls.push(JSON.parse(JSON.stringify(payload))); return { ok: true }; },
 };
 const HQYL = {
@@ -155,10 +180,15 @@ vm.runInNewContext(fs.readFileSync(path.join(root, 'assets/pages/kec-reconciliat
   assert.equal(page.taskContextFilter({ account_id: account.id }), true);
   assert.equal(page.taskContextFilter({ account_id: 'another-account' }), false);
   page.onTaskRestored({ context: { input_file: 'C:/Restored/bill.xlsm', quote_file: 'C:/Restored/quote.xlsx',
+    previous_bill_file: 'C:/Restored/previous.xlsx', return_receipt_file: 'C:/Restored/receipts.xlsx',
+    warehouse_reference_file: 'C:/Restored/warehouse.xlsx',
     output_dir: 'C:/RestoredOutput', base_url: 'https://restored.private.mabangerp.com:9443',
     username: 'must-not-restore', password: 'must-not-restore' } });
   assert.equal(nodes.kecBillFile.value, 'C:/Restored/bill.xlsm');
   assert.equal(nodes.kecQuoteFile.value, 'C:/Restored/quote.xlsx');
+  assert.equal(nodes.kecPreviousBillFile.value, 'C:/Restored/previous.xlsx');
+  assert.equal(nodes.kecReturnReceiptFile.value, 'C:/Restored/receipts.xlsx');
+  assert.equal(nodes.kecWarehouseReferenceFile.value, 'C:/Restored/warehouse.xlsx');
   assert.equal(nodes.kecOutputDir.value, 'C:/RestoredOutput');
   assert.equal(nodes.kecBaseUrl.value, 'https://restored.private.mabangerp.com:9443');
   assert.match(nodes.kecQuoteHint.textContent, /新条款优先/);
@@ -180,21 +210,33 @@ vm.runInNewContext(fs.readFileSync(path.join(root, 'assets/pages/kec-reconciliat
   await submit();
   assert.deepEqual(calls[0], { account_id: account.id, input_file: 'C:/Restored/bill.xlsm',
     quote_file: 'C:/Restored/quote.xlsx', output_dir: 'C:/RestoredOutput',
+    previous_bill_file: 'C:/Restored/previous.xlsx', return_receipt_file: 'C:/Restored/receipts.xlsx',
+    warehouse_reference_file: 'C:/Restored/warehouse.xlsx',
     base_url: 'https://custom.private.mabangerp.com:9443' });
   assert.match(logs.at(-1), /新条款优先/);
   assert.equal('password' in calls[0], false);
   assert.equal('username' in calls[0], false);
 
   nodes.kecBillFile.value = 'C:/Chosen/bill.xlsx';
+  await nodes.kecChoosePreviousBtn.handlers.click();
+  await nodes.kecChooseReceiptBtn.handlers.click();
+  await nodes.kecChooseWarehouseBtn.handlers.click();
   nodes.kecQuoteFile.value = 'C:/Chosen/quote.xlsx';
   nodes.kecOutputDir.value = 'C:/ChosenOutput';
   page.onTaskRestored({ context: { input_file: 'C:/Other/bill.xlsx', quote_file: 'C:/Other/quote.xlsx',
+    previous_bill_file: 'C:/Other/previous.xlsx', return_receipt_file: 'C:/Other/receipt.xlsx',
+    warehouse_reference_file: 'C:/Other/warehouse.xlsx',
     output_dir: 'C:/OtherOutput', base_url: 'https://other.private.mabangerp.com' } });
   assert.equal(nodes.kecBillFile.value, 'C:/Chosen/bill.xlsx');
   assert.equal(nodes.kecQuoteFile.value, 'C:/Chosen/quote.xlsx');
+  assert.equal(nodes.kecPreviousBillFile.value, 'C:/Chosen/previous.xlsx');
+  assert.equal(nodes.kecReturnReceiptFile.value, 'C:/Chosen/receipt.xlsx');
+  assert.equal(nodes.kecWarehouseReferenceFile.value, 'C:/Chosen/warehouse_reference.xlsx');
   assert.equal(nodes.kecOutputDir.value, 'C:/ChosenOutput');
   assert.equal(nodes.kecBaseUrl.value, 'https://custom.private.mabangerp.com:9443/');
   page.setRunning(true);
+  for (const id of ['kecChoosePreviousBtn','kecChooseReceiptBtn','kecChooseWarehouseBtn','kecPreviousBillFile','kecReturnReceiptFile','kecWarehouseReferenceFile'])
+    assert.equal(nodes[id].disabled, true);
   assert.equal(nodes.kecBaseUrl.disabled, true);
   page.setRunning(false);
   assert.equal(nodes.kecBaseUrl.disabled, false);
@@ -207,7 +249,11 @@ vm.runInNewContext(fs.readFileSync(path.join(root, 'assets/pages/kec-reconciliat
 
   page.applyResult({ output_file: 'C:/ChosenOutput/bill_核对结果.xlsx', avg_daily_orders: 2500,
     outbound_base_fee: 1.4, storage_billed_amount: 3, storage_expected_amount: 1.5,
-    summary: { '仓储费_账单金额': 3, '仓储费_核对金额': 1.5 } });
+    summary: { '仓储费_账单金额': 3, '仓储费_核对金额': 1.5, '仓储费_异常数': 2, '仓储费_待确认数': 3,
+      '退件上架数量_差异行数': 1, '跨月查重_疑似重复行数': 2 } });
+  assert.equal(nodes.kecSummaryTableBody.children[0].children[4].textContent, '5');
+  assert.match(nodes.kecAuxSummary.textContent, /实际上架数量差异行数：1/);
+  assert.match(nodes.kecAuxSummary.textContent, /疑似跨月重复行数：2/);
   assert.equal(nodes.outputFile.textContent, 'bill_核对结果.xlsx');
   assert.equal(nodes.kecOpenFileBtn.disabled, false);
   await nodes.kecOpenFileBtn.handlers.click();

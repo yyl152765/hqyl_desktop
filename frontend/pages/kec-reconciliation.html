@@ -26,7 +26,7 @@
         <section class="layout-grid sku-inventory-layout">
           <form id="kecReconciliationForm" class="surface form-surface">
             <div class="section-head">
-              <div><h2>选择账单与报价表</h2><p>KEC 供应商账单逐项核对，输出多表结果 Excel。</p></div>
+              <div><h2>选择对账文件</h2><p>本月账单用于核价，上月账单用于查重，马帮及仓库明细用于核实业务数量。</p></div>
               <span class="section-badge">马帮</span>
             </div>
             <div class="flow-account-bar">
@@ -35,14 +35,29 @@
             </div>
             <div class="form-grid">
               <label class="collection-store-field">
-                <span>KEC 账单 Excel</span>
+                <span>本月 KEC 账单 Excel</span>
                 <div class="input-action" style="grid-template-columns: minmax(0, 1fr) 108px"><input id="kecBillFile" placeholder="粘贴账单 Excel 完整路径，或点击选择" spellcheck="false" aria-describedby="kecBillHint" /><button id="kecChooseBillBtn" class="secondary" type="button" style="white-space: nowrap; padding: 0 10px">选择账单</button></div>
                 <small id="kecBillHint" role="status" aria-live="polite">支持 .xlsx / .xlsm。需包含 Invoice、仓储费、卸货费、出库+耗材、退件上架费、杂费六类工作表。</small>
+              </label>
+              <label class="collection-store-field">
+                <span>上月 KEC 账单 Excel</span>
+                <div class="input-action" style="grid-template-columns: minmax(0, 1fr) 108px"><input id="kecPreviousBillFile" placeholder="选择紧邻上一个月的原始账单" spellcheck="false" aria-describedby="kecPreviousBillHint" /><button id="kecChoosePreviousBtn" class="secondary" type="button">选择上月账单</button></div>
+                <small id="kecPreviousBillHint">卸货费和退件费按 ASN 号查重，出库费按 Tracking Number 查重。留空将跳过跨月查重。</small>
               </label>
               <label class="collection-store-field">
                 <span>报价表 Excel（可选）</span>
                 <div class="input-action" style="grid-template-columns: minmax(0, 1fr) 108px"><input id="kecQuoteFile" placeholder="留空则使用内置报价规则" spellcheck="false" aria-describedby="kecQuoteHint" /><button id="kecChooseQuoteBtn" class="secondary" type="button" style="white-space: nowrap; padding: 0 10px">选择报价表</button></div>
                 <small id="kecQuoteHint">支持新旧报价表布局，仅用于原仓储费分档、日均不超过 2000 单的操作费和包材；本页新条款优先，各档首票统一含3件，留空使用内置报价。</small>
+              </label>
+              <label class="collection-store-field">
+                <span>退货实际入库上架明细（可选）</span>
+                <div class="input-action" style="grid-template-columns: minmax(0, 1fr) 108px"><input id="kecReturnReceiptFile" placeholder="马帮或仓库的上架明细 Excel" spellcheck="false" aria-describedby="kecReceiptHint" /><button id="kecChooseReceiptBtn" class="secondary" type="button">选择上架明细</button></div>
+                <small id="kecReceiptHint">选择同仓的实际入库记录，保留 ASN 或订单号、库存 SKU 和实际上架件数。分批入库请保留唯一上架流水号，也可提供每组一行的合计。缺上架凭证时标为待确认。</small>
+              </label>
+              <label class="collection-store-field">
+                <span>马帮仓库业务明细（可选）</span>
+                <div class="input-action" style="grid-template-columns: minmax(0, 1fr) 108px"><input id="kecWarehouseReferenceFile" placeholder="库存、收货或杂费业务明细 Excel" spellcheck="false" aria-describedby="kecWarehouseHint" /><button id="kecChooseWarehouseBtn" class="secondary" type="button">选择业务明细</button></div>
+                <small id="kecWarehouseHint">各表带上可与 KEC 账单对应的仓库代码或名称。仓储明细需要计费日期、ASN、SKU 和库存数量，卸货明细需要 ASN 和实际方数，杂费明细需要业务单号、费用说明和实际数量。账单有数量单位时一并提供。仅提供已有明细即可。</small>
               </label>
               <label class="output-field"><span>输出目录</span><div class="input-action"><input id="kecOutputDir" placeholder="使用设置中的输出目录，或选择其他目录" /><button id="kecChooseDirBtn" class="secondary" type="button">选择</button></div></label>
             </div>
@@ -53,7 +68,7 @@
             <div class="query-rule-note" aria-label="核算规则">
               <strong>核算规则</strong>
               <span id="kecBasisRule">仓租费核算基数：实际体积（长 × 宽 × 高 × 数量 × 0.000001）</span>
-              <span>库龄：入库日期 → 计费日期 自然日 + 1。9–12 月不看单量，均为 60 天内免租、超过 60 天 1.5 元/立方米/天；其他月份日均 ≥3000 单适用此规则，否则按原仓储费分档。</span>
+              <span>库龄按入库日至计费日的自然日数加 1。仅 2026 年 9–12 月直接使用 3000 单档，60 天内免租、超过 60 天 1.5 元/立方米/天。其他月份按实际日均单量分档，达到 3000 单用上述价格，低于 3000 单用原仓储费分档。</span>
               <span>操作费：日均超过 2000 至 3000 单，首票 1.4 元；超过 3000 至 5000 单，首票 1.3 元；超过 5000 单，首票 1.2 元，以上均含 3 件，续件 0.5 元。不超过 2000 单保留原首票价与续件 0.6 元。</span>
               <span>每单前 19 件按对应首票、续件规则计算；从第 20 件起，仅该部分每件 0.3 元，包材另计。</span>
               <span>退件处理费：2 元/单含 3 件，超过 3 件每件加 1 元。退仓：1.1 元/件。装卸：27 元/方，方数向上取整。</span>
@@ -89,6 +104,6 @@
     </div>
     <div id="toast" class="toast hidden"></div>
     <script src="../assets/common.js?v=20260917-kec-reconciliation"></script>
-    <script src="../assets/pages/kec-reconciliation.js?v=20261021-kec-contract"></script>
+    <script src="../assets/pages/kec-reconciliation.js?v=20261201-kec-reconciliation"></script>
   </body>
 </html>
