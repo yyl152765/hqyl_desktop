@@ -5,6 +5,7 @@ import json
 import shutil
 import subprocess
 import sys
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -31,6 +32,7 @@ from implement.shopee.ads_expense_date_range import (
     wait_for_selected_date_range,
 )
 from implement.shopee import ads_expense_date_range as expense_range_module
+from util.stop_control import StopRequestedError
 
 if _INSERTED_SUPERBROWSER_PATH:
     sys.path.remove(str(SUPERBROWSER_ROOT))
@@ -709,6 +711,124 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
                     _FakeWebdriverUtil(driver), "越南072", "//date", amount_xpath="//expense", site_code="vn",
                 )
         self.assertTrue(driver.released)
+
+
+class ExpenseRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = _FakeClock()
+        self.log = Mock()
+        self.released = []
+        self.selections = []
+
+    def collect(self, *responses, site="vn"):
+        driver = _StrictExpenseDriver(self.clock, complete_at=0, render_at=0)
+        driver.current_url = "https://seller.shopee.cn/portal/marketing/pas/index"
+        if site == "id":
+            driver.current_url = "https://seller.shopee.co.id/portal/marketing/pas/index"
+            driver.text = "Rp6.471.781"
+        driver._ziniao_stop_event = threading.Event()
+        original_script = driver.execute_script
+        self.tokens = []
+
+        def script(source, *args):
+            if source == expense_range_module._INSTALL_EXPENSE_OBSERVER_SCRIPT:
+                self.tokens.append(f"private-token-{len(self.tokens)}")
+                return {"installed": True, "token": self.tokens[-1]}
+            if source == expense_range_module._RELEASE_EXPENSE_OBSERVER_SCRIPT:
+                self.released.append(args[0])
+                return None
+            state = responses[len(self.tokens) - 1] if self.tokens else None
+            if source == expense_range_module._READ_EXPENSE_OBSERVER_SCRIPT:
+                token = self.tokens[-1]
+                record = _report_record(observer_token=token)
+                if state == "stop":
+                    driver._ziniao_stop_event.set()
+                if state == "pending":
+                    record["complete"] = False
+                if state == "stale":
+                    record["observer_token"] = self.tokens[0]
+                if state == "different":
+                    driver.text = "Rp1" if site == "id" else "₫1"
+                if state == "invalid":
+                    record["code"] = 123
+                return {"token": token, "records": [] if state in ("stop", "missing") else [record]}
+            if 'loading="true"' in source:
+                return state == "loading"
+            return original_script(source, *args)
+
+        def select(browser, store, xpath, start, end, **kwargs):
+            self.selections.append((start, end))
+            self.clock.sleep(2)
+
+        driver.execute_script = script
+        driver.visible_range = "02/09 - 08/09 (GMT+7)"
+        with (
+            patch.object(expense_range_module.time, "monotonic", self.clock.monotonic),
+            patch.object(expense_range_module.time, "sleep", self.clock.sleep),
+            patch.object(expense_range_module, "previous_7_days_without_today", return_value=("2026-09-02", "2026-09-08")),
+            patch.object(expense_range_module, "_ensure_product_ads_report"),
+            patch.object(expense_range_module, "read_selected_date_range", return_value=None),
+            patch.object(expense_range_module, "select_ads_expense_date_range", side_effect=select),
+        ):
+            return collect_previous_7_days_expense_snapshot(
+                _FakeWebdriverUtil(driver), "store", "//date", self.log, amount_xpath="//expense", site_code=site,
+            )
+
+    def test_retry_forces_a_new_request_and_requires_fresh_evidence(self):
+        result = self.collect("missing", "ok")
+        self.assertTrue(result["refresh_evidence"]["verified"])
+        self.assertEqual(self.released, self.tokens)
+        self.assertEqual(self.selections, [
+            ("2026-09-02", "2026-09-08"), ("2026-09-01", "2026-09-01"), ("2026-09-02", "2026-09-08"),
+        ])
+        self.assertIn("未观察到报表请求", str(self.log.warning.call_args))
+        self.assertNotIn("private-token", str(self.log.mock_calls))
+
+    def test_second_wait_shares_its_limit_with_both_selections(self):
+        with self.assertRaisesRegex(RuntimeError, "响应仍在等待"):
+            self.collect("loading", "pending")
+        self.assertEqual(len(self.released), 2)
+        self.assertEqual(self.clock.now, 2 + 60 + expense_range_module.EXPENSE_RETRY_SECONDS)
+
+    def test_old_response_cannot_satisfy_retry(self):
+        with self.assertRaisesRegex(RuntimeError, "报表请求与目标不符"):
+            self.collect("pending", "stale")
+        self.assertEqual(len(self.released), 2)
+
+    def test_conflicting_amount_is_not_retried(self):
+        with self.assertRaisesRegex(RuntimeError, "报表与页面金额不一致"):
+            self.collect("different")
+        self.assertEqual(len(self.released), 1)
+
+    def test_invalid_response_is_not_retried(self):
+        with self.assertRaisesRegex(RuntimeError, "报表响应未通过核验"):
+            self.collect("invalid")
+        self.assertEqual(len(self.released), 1)
+
+    def test_indonesia_recovers_after_one_retry_with_matching_rupiah_amount(self):
+        result = self.collect("pending", "ok", site="id")
+        self.assertEqual(result["amount"], Decimal("6471781"))
+        self.assertEqual(result["currency"], "IDR")
+        self.assertEqual(result["site_code"], "id")
+        self.assertEqual(len(self.released), 2)
+        self.assertEqual(self.released, self.tokens)
+        self.assertEqual(len(set(self.tokens)), 2)
+
+    def test_indonesia_no_third_attempt_or_stale_report(self):
+        with self.assertRaisesRegex(RuntimeError, "报表请求与目标不符"):
+            self.collect("missing", "stale", site="id")
+        self.assertEqual(len(self.released), 2)
+
+    def test_indonesia_amount_conflict_fails_closed(self):
+        with self.assertRaisesRegex(RuntimeError, "报表与页面金额不一致"):
+            self.collect("different", site="id")
+        self.assertEqual(len(self.released), 1)
+
+    def test_stop_interrupts_polling_and_releases_the_observer(self):
+        with self.assertRaises(StopRequestedError):
+            self.collect("stop")
+        self.assertEqual(len(self.released), 1)
+        self.assertLess(self.clock.now, 3)
 
 
 class _FixedReportDateTime(datetime):

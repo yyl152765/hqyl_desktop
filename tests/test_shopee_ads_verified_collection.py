@@ -76,6 +76,13 @@ class VerifiedCollectionTests(unittest.TestCase):
         self.assertNotIn("private browser details", text)
         self.assertEqual(json.loads(text)["collection_error_type"], "RuntimeError")
 
+    def test_stop_during_collection_does_not_write_a_failure_or_read_balance(self):
+        self.options["collector"].side_effect = collection.StopRequestedError()
+        with self.assertRaises(collection.StopRequestedError):
+            collection.prepare_verified_ads_budget(**self.options)
+        self.balance_reader.assert_not_called()
+        self.assertFalse(self.dtd.mock_calls)
+
     def test_changed_balance_is_rejected_and_never_forwarded_as_valid(self):
         self.balance_reader.return_value = (SimpleNamespace(text="₫790.329"), Decimal(790328), None)
         with patch.object(collection, "sync_verified_ads_budget", return_value={"ready": False}) as sync:

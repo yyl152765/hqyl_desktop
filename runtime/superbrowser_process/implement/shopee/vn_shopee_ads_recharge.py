@@ -6,7 +6,7 @@ import tempfile
 import threading
 import time
 from datetime import datetime
-from functools import lru_cache
+from functools import lru_cache, partial
 
 import yaml
 from selenium.common import WebDriverException
@@ -38,6 +38,10 @@ from util import dingtalk_doc_api as dtd
 from util.shopee_ads_money import parse_shopee_money, ShopeeMoneyParseError
 from util.stop_control import raise_if_stopped, sleep_or_stop
 from implement.shopee.ads_budget_guard import DEFAULT_BUDGET_DAYS
+from implement.shopee.ads_payment_attempt import (
+    PaymentAttempt, run_sheet_payment, submit_once, wait_for_ads_credit, wait_for_payment_result,
+    _text_has_payment_success, _text_has_payment_fail, _text_has_payment_processing,
+)
 from implement.shopee.ads_verified_collection import (
     AdsDataValidationError, mark_ads_pending_review,
     prepare_verified_ads_budget, sync_verified_ads_inputs, write_ads_result,
@@ -477,8 +481,7 @@ PAYONEER_CONFIRM_BUTTON_ID = "sendOtpsq"
 
 DATE_INPUT = '//div[contains(@class, "eds-date-picker__input")]/div[contains(@class, "eds-selector")][contains(@class, "eds-selector--normal")]'
 
-PAYMENT_SUCCESS_XPATH = "//*[contains(translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'payment successful') or contains(translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'completed') or contains(normalize-space(.), '支付成功') or contains(normalize-space(.), '成功')]"
-PAYMENT_OK_BUTTON_XPATH = "//button[normalize-space()='好' or normalize-space()='OK' or normalize-space()='Ok' or .//*[normalize-space()='好' or normalize-space()='OK' or normalize-space()='Ok']]"
+
 
 def _is_security_verify_enabled():
     return bool(security_verify_config.get("enabled", True))
@@ -840,48 +843,6 @@ def _find_visible_elements(driver, xpath):
         driver.implicitly_wait(old_wait)
 
 
-def _click_payment_ok_if_present(driver):
-    candidate_xpaths = [
-        PAYMENT_OK_BUTTON_XPATH,
-        "//button[contains(@class, 'shopee-button') and normalize-space()='OK']",
-        "//*[self::button or @role='button'][normalize-space()='OK' or .//*[normalize-space()='OK']]",
-    ]
-    for xpath in candidate_xpaths:
-        for button in _find_visible_elements(driver, xpath):
-            try:
-                driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", button)
-                driver.execute_script("arguments[0].click();", button)
-                return True
-            except WebDriverException:
-                try:
-                    button.click()
-                    return True
-                except WebDriverException:
-                    continue
-    return False
-
-
-def _wait_payment_popup_closed(driver, timeout=8):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        popup_text = _get_payment_popup_text(driver)
-        body_text = _get_visible_body_text(driver)
-        if not _text_has_payment_success(popup_text or body_text):
-            return True
-        if _click_payment_ok_if_present(driver):
-            time.sleep(0.8)
-            continue
-        time.sleep(0.5)
-    return False
-
-
-def _confirm_payment_success(driver, message="Payment Successful"):
-    with _TemporaryRemoteTimeout(3):
-        _click_payment_ok_if_present(driver)
-        _wait_payment_popup_closed(driver, timeout=4)
-    return True, message
-
-
 def _get_payment_popup_text(driver):
     status_elements = _find_visible_elements(driver, STATUS_XPATH)
     if status_elements:
@@ -1094,36 +1055,15 @@ def _short_page_context(driver, limit=800):
     return f"url={url}; text={text}"
 
 
-def _wait_for_ads_credit(webdriver_util, store_name, timeout=30):
-    close_alert(webdriver_util)
-    element, amount, text = _wait_for_amount_element_by_xpaths(
-        webdriver_util.driver,
-        ADS_CREDIT_FALLBACKS,
-        timeout=timeout,
-        allow_zero=True,
+def _wait_for_ads_credit(webdriver_util, store_name, timeout=30, *, retry_wallet_url=None):
+    read_amount = partial(
+        _wait_for_amount_element_by_xpaths, webdriver_util.driver, ADS_CREDIT_FALLBACKS, allow_zero=True,
     )
-    if element is None:
-        page_context = _short_page_context(webdriver_util.driver)
-        candidate_note = f"最后候选文本={text!r}。" if text else ""
-        return None, 0, f"{store_name}:未可靠识别 Ads Credit 广告余额，已停止充值。{candidate_note}{page_context}"
-
-    retry_count = 0
-    while amount <= 0 and retry_count < 10:
-        time.sleep(1)
-        refreshed_element, refreshed_amount, refreshed_text = _wait_for_amount_element_by_xpaths(
-            webdriver_util.driver,
-            ADS_CREDIT_FALLBACKS,
-            timeout=2,
-            allow_zero=True,
-        )
-        if refreshed_element is not None:
-            element = refreshed_element
-            amount = refreshed_amount
-            text = refreshed_text
-        retry_count += 1
-
-    log.info(f"{store_name}: Ads Credit 广告余额：{text}")
-    return element, amount, ""
+    return wait_for_ads_credit(
+        webdriver_util, store_name, timeout=timeout, retry_wallet_url=retry_wallet_url,
+        read_amount=read_amount, close_alert=close_alert,
+        check_stop=_check_stop, sleep_stop=_sleep_stop, log=log,
+    )
 
 
 def _safe_current_url(driver):
@@ -1171,112 +1111,13 @@ class _TemporaryRemoteTimeout:
                 _REMOTE_TIMEOUT_RESTORE_VALUE = None
 
 
-def _text_has_payment_success(text):
-    text = (text or "").lower()
-    return "payment successful" in text or "支付成功" in text or "completed" in text
-
-
-def _text_has_payment_fail(text):
-    text = (text or "").lower()
-    if _text_has_payment_success(text):
-        return False
-    fail_words = ["payment unsuccessful", "payment failed", "unsuccessful", "cancelled", "支付失败", "失败"]
-    return any(word in text for word in fail_words)
-
-
-def _text_has_payment_processing(text):
-    text = (text or "").lower()
-    processing_words = [
-        "payment processing",
-        "unable to get your payment confirmation",
-        "check back on the payment status",
-        "next 10 minutes",
-        "payment status",
-        "支付处理中",
-        "待确认",
-    ]
-    return any(word in text for word in processing_words)
-
-
 def _wait_for_payment_result(driver, timeout=180):
-    deadline = time.time() + timeout
-    last_url = ""
-    last_error = ""
-    last_text = ""
-    while time.time() < deadline:
-        try:
-            handles = list(driver.window_handles)
-        except Exception as e:
-            last_error = str(e)
-            if isinstance(e, (InvalidSessionIdException, NoSuchWindowException)) or any(
-                marker in last_error.lower()
-                for marker in ("invalid session id", "no such window", "disconnected")
-            ):
-                log.warning(f"支付后浏览器会话已失效，立即转入重新开店余额复查：{e}")
-                return "processing", f"支付已提交，浏览器会话已失效，等待重新开店余额复查：{e}"
-            log.warning(f"支付结果检测读取窗口失败，继续等待：{e}")
-            time.sleep(1)
-            continue
-
-        for handle in reversed(handles):
-            try:
-                driver.switch_to.window(handle)
-                current_url = _safe_current_url(driver)
-                last_url = current_url
-
-                popup_text = _get_payment_popup_text(driver)
-                body_text = _get_visible_body_text(driver)
-                result_text = popup_text or body_text
-                if result_text:
-                    last_text = result_text
-
-                success_elements = _find_visible_elements(driver, PAYMENT_SUCCESS_XPATH)
-                if success_elements:
-                    return _confirm_payment_success(
-                        driver,
-                        success_elements[0].text.strip() or "Payment Successful",
-                    )
-
-                if _text_has_payment_success(result_text):
-                    return _confirm_payment_success(driver, result_text or "Payment Successful")
-
-                if _text_has_payment_fail(result_text):
-                    return False, f"支付失败：{result_text}"
-
-                # Payment Processing is not treated as a final result. Keep waiting
-                # until the user configured payment wait time is exhausted.
-            except WebDriverException as exc:
-                last_error = str(exc)
-                if isinstance(exc, (InvalidSessionIdException, NoSuchWindowException)) or any(
-                    marker in last_error.lower()
-                    for marker in ("invalid session id", "no such window", "disconnected")
-                ):
-                    log.warning(f"支付后浏览器会话已失效，立即转入重新开店余额复查：{exc}")
-                    return "processing", f"支付已提交，浏览器会话已失效，等待重新开店余额复查：{exc}"
-                continue
-            except Exception as exc:
-                last_error = str(exc)
-                log.warning(f"读取支付结果时 WebDriver 异常：{exc}")
-                continue
-
-        time.sleep(2)
-
-    details = []
-    if last_url:
-        details.append(f"最后 URL: {last_url}")
-    if last_error:
-        details.append(f"最后错误: {last_error}")
-    if last_text:
-        short_text = re.sub(r"\s+", " ", last_text).strip()
-        if len(short_text) > 300:
-            short_text = short_text[:300] + "..."
-        details.append(f"最后页面文本: {short_text}")
-    suffix = "；" + "；".join(details) if details else ""
-    return False, f"未在 {timeout} 秒内出现支付成功弹窗，按支付失败处理{suffix}"
+    return wait_for_payment_result(
+        driver, timeout=timeout, read_popup=_get_payment_popup_text,
+        read_body=_get_visible_body_text, clock=time, log=log,
+    )
 
 
-import math
-"""充值操作"""
 def recharge_ads(webdriver_util:WebdriverUtil,store_name,recharge_amount):
     try:
         recharge_amount = int(parse_shopee_money(recharge_amount, SITE_CODE))
@@ -1284,6 +1125,9 @@ def recharge_ads(webdriver_util:WebdriverUtil,store_name,recharge_amount):
         return False, f"{store_name}: 充值金额格式无效，停止充值。"
     if recharge_amount <= 0:
         return False, f"{store_name}: 充值金额必须大于零。"
+    attempt = getattr(webdriver_util, "_ads_payment_attempt", None)
+    if isinstance(attempt, PaymentAttempt):
+        attempt.require_open()
     _check_stop(store_name, webdriver_util.driver)
     """点击top_up"""
     close_alert(webdriver_util)
@@ -1357,151 +1201,86 @@ def recharge_ads(webdriver_util:WebdriverUtil,store_name,recharge_amount):
         return False, card_msg
 
     _check_stop(store_name, webdriver_util.driver)
-    print('开始提交')
     submit_btn = webdriver_util.find_element(By.XPATH, CONFIRM_BTN)
-    _check_stop(store_name, webdriver_util.driver)
-    webdriver_util.move_to_click(submit_btn)
-    # time.sleep(60)
-    # security_ok, security_msg = _handle_security_verify(webdriver_util, store_name, recharge_amount, payment_total_content)
-    # if security_msg:
-    #     log.info(security_msg)
-    #     time.sleep(15)
-    # if not security_ok:
-    #     return False, security_msg
+    return submit_once(
+        webdriver_util, store_name, recharge_amount, submit_btn, check_stop=_check_stop, log=log,
+        read_result=partial(
+            _read_submitted_payment_result, webdriver_util, store_name, verify_amount2, payment_total_content, vat_content,
+        ),
+    )
+
+
+def _read_submitted_payment_result(webdriver_util, store_name, verify_amount2, payment_total_content, vat_content):
     payment_timeout = max(int(PAYMENT_RESULT_TIMEOUT_SECONDS or 60), 1)
     log.info(f"{store_name}: 等待支付结果，最长 {payment_timeout} 秒")
-    with _TemporaryRemoteTimeout(8):
-        payment_ok, payment_msg = _wait_for_payment_result(webdriver_util.driver, timeout=payment_timeout)
-        try:
-            py_list = webdriver_util.find_elements(By.XPATH,PAYMENT_OK_BUTTON_XPATH)
-        except Exception as exc:
-            log.warning(f"{store_name}: 支付结果后检查 OK 按钮异常：{exc}")
-            py_list = []
+    payment_ok, payment_msg = _wait_for_payment_result(webdriver_util.driver, timeout=payment_timeout)
     if payment_ok == "processing":
-        return "processing", f"支付处理中！【{store_name}】:充值金额：{verify_amount2}，支付总额：{payment_total_content}。请 10 分钟后到 Shopee 支付状态确认，不要立即重复支付。更新时间：{str(datetime.today().strftime('%Y-%m-%d'))}"
+        return "processing", f"支付处理中！【{store_name}】:充值金额：{verify_amount2}，支付总额：{payment_total_content}。{payment_msg}，请勿重复支付。更新时间：{datetime.today():%Y-%m-%d}"
     if not payment_ok:
-        if len(py_list) > 0:
-            return True, f"支付成功！【{store_name}】:充值金额：{verify_amount2}，支付总额：{payment_total_content}。更新时间：{str(datetime.today().strftime('%Y-%m-%d'))}"
         return False, f"支付失败！【{store_name}】:充值金额：{verify_amount2}，支付总额：{payment_total_content}。更新时间：{str(datetime.today().strftime('%Y-%m-%d'))}"
 
     return True, f"支付成功！【{store_name}】:脚本充值金额：{verify_amount2},VAT:{vat_content},支付总额：{payment_total_content}。更新时间：{str(datetime.today().strftime('%Y-%m-%d'))}"
 
 
-
-
-
-
 def vn_shopee_ads_recharge(driver, store_name: str, output_path: str = "", *,
-                           budget_days: int = DEFAULT_BUDGET_DAYS):
+                           budget_days: int = DEFAULT_BUDGET_DAYS, attempt=None):
+    if attempt is not None:
+        attempt.require_open()
     log.info(f"正在处理店铺: {store_name}")
     _check_stop(store_name, driver)
     webdriver_util = WebdriverUtil(driver)
-
     if not _ensure_login(webdriver_util, store_name):
-        _write_error(store_name, f"{store_name}: Shopee 登录异常")
-        return
+        message = f"{store_name}: Shopee 登录异常，未提交支付"
+        _write_error(store_name, message)
+        return {"status": "failed", "message": message}
     _check_stop(store_name, driver)
-    # 首页活动弹层会盖住页面并让运营人员误以为脚本停住，跳转前先清理。
     close_alert(webdriver_util)
     _check_stop(store_name, driver)
-    if '仓发' not in store_name:
-        # 跳转到 Shopee Ads
-        if ads_wallet_url:
-            webdriver_util.go_to(ads_wallet_url)
-            _sleep_stop(5, store_name, driver)
-        _check_stop(store_name, driver)
-        # 等待 Ads Credit 出现
-        ads_credit_element, ads_credit, ads_credit_error = _wait_for_ads_credit(webdriver_util, store_name, timeout=30)
-        if ads_credit_error:
-            mark_ads_pending_review(
-                store_name=store_name, site_code=SITE_CODE, dtd=dtd,
-                doc_config=doc_config, output_directory=output_directory, log=log, budget_days=budget_days,
-            )
-            _write_error(store_name, ads_credit_error)
-            return {"status": "failed", "message": ads_credit_error}
+    wallet_url = ("https://seller.shopee.cn/portal/marketing/pas/index"
+                  if "仓发" in store_name else ads_wallet_url or DEFAULT_ADS_WALLET_URL)
+    webdriver_util.go_to(wallet_url)
+    _sleep_stop(5, store_name, driver)
+    _check_stop(store_name, driver)
+    _, _, ads_credit_error = _wait_for_ads_credit(
+        webdriver_util, store_name, timeout=30, retry_wallet_url=wallet_url,
+    )
+    if attempt is not None:
+        attempt.require_open()
+    if ads_credit_error:
+        mark_ads_pending_review(
+            store_name=store_name, site_code=SITE_CODE, dtd=dtd,
+            doc_config=doc_config, output_directory=output_directory, log=log, budget_days=budget_days,
+        )
+        _write_error(store_name, ads_credit_error)
+        return {"status": "failed", "message": ads_credit_error, "needs_review": True}
 
-        _check_stop(store_name, driver)
-        try:
-            is_recharges, recharge_amount, access_token, union_id, config_doc_id, config_sheet, row_count = prepare_verified_ads_budget(
-                webdriver_util=webdriver_util, store_name=store_name, site_code=SITE_CODE,
-                date_input_xpath=DATE_INPUT, amount_xpath=SALES_XPATH,
-                read_balance=_wait_for_ads_credit, dtd=dtd, doc_config=doc_config,
-                output_directory=output_directory, log=log, budget_days=budget_days,
-            )
-        except (AdsDataValidationError, OSError) as exc:
-            message = str(exc) if isinstance(exc, AdsDataValidationError) else f"{store_name}: 采集证据无法保存，停止自动充值。"
-            _write_error(store_name, message)
-            return {"status": "failed", "message": message, "needs_review": True}
-        if is_recharges:
-            """开始执行充值操作"""
-            _check_stop(store_name, driver)
-            if is_recharge_amount_below_minimum(recharge_amount, SITE_CODE):
-                msg = format_minimum_recharge_skip_message(SITE_CODE, store_name, recharge_amount)
-                msg = write_ads_result(dtd=dtd, access_token=access_token, union_id=union_id, doc_id=config_doc_id, sheet_name=config_sheet, row=row_count, store_name=store_name, site_code=SITE_CODE, message=msg, log=log)
-                log.info(msg)
-                return {"status": "skipped", "message": msg}
-            is_recharge,msg = recharge_ads(webdriver_util, store_name, recharge_amount)
-            msg = write_ads_result(dtd=dtd, access_token=access_token, union_id=union_id, doc_id=config_doc_id, sheet_name=config_sheet, row=row_count, store_name=store_name, site_code=SITE_CODE, message=msg, log=log)
-            if is_recharge == "processing":
-                log.info(msg)
-                return {"status": "processing", "message": msg}
-            if is_recharge:
-                return {"status": "success", "message": msg}
-            _write_error(store_name, msg)
-            return {"status": "failed", "message": msg}
+    _check_stop(store_name, driver)
+    try:
+        is_recharges, recharge_amount, access_token, union_id, config_doc_id, config_sheet, row_count = prepare_verified_ads_budget(
+            webdriver_util=webdriver_util, store_name=store_name, site_code=SITE_CODE,
+            date_input_xpath=DATE_INPUT, amount_xpath=SALES_XPATH,
+            read_balance=_wait_for_ads_credit, dtd=dtd, doc_config=doc_config,
+            output_directory=output_directory, log=log, budget_days=budget_days,
+        )
+    except (AdsDataValidationError, OSError) as exc:
+        message = str(exc) if isinstance(exc, AdsDataValidationError) else f"{store_name}: 采集证据无法保存，停止自动充值。"
+        _write_error(store_name, message)
+        return {"status": "failed", "message": message, "needs_review": True}
+    if attempt is not None:
+        attempt.require_open()
+    if not is_recharges:
+        return {"status": "skipped", "message": f"{store_name}: 不需要充值"}
 
-        else:
-            message = f"{store_name}: 不需要充值"
-            _write_error(store_name, message)
-            return {"status": "skipped", "message": message}
-    else:
-        # 跳转到 Shopee Ads
-        if ads_wallet_url:
-            cangfa_ads_wallet_url = 'https://seller.shopee.cn/portal/marketing/pas/index'
-            webdriver_util.go_to(cangfa_ads_wallet_url)
-            _sleep_stop(5, store_name, driver)
-        _check_stop(store_name, driver)
-        # 等待 Ads Credit 出现
-        ads_credit_element, ads_credit, ads_credit_error = _wait_for_ads_credit(webdriver_util, store_name, timeout=30)
-        if ads_credit_error:
-            mark_ads_pending_review(
-                store_name=store_name, site_code=SITE_CODE, dtd=dtd,
-                doc_config=doc_config, output_directory=output_directory, log=log, budget_days=budget_days,
-            )
-            _write_error(store_name, ads_credit_error)
-            return {"status": "failed", "message": ads_credit_error}
+    _check_stop(store_name, driver)
+    write_result = partial(
+        write_ads_result, dtd=dtd, access_token=access_token, union_id=union_id,
+        doc_id=config_doc_id, sheet_name=config_sheet, row=row_count,
+        store_name=store_name, site_code=SITE_CODE, log=log,
+    )
+    if is_recharge_amount_below_minimum(recharge_amount, SITE_CODE):
+        msg = format_minimum_recharge_skip_message(SITE_CODE, store_name, recharge_amount)
+        return {"status": "skipped", "message": write_result(message=msg)}
 
-        _check_stop(store_name, driver)
-        try:
-            is_recharges, recharge_amount, access_token, union_id, config_doc_id, config_sheet, row_count = prepare_verified_ads_budget(
-                webdriver_util=webdriver_util, store_name=store_name, site_code=SITE_CODE,
-                date_input_xpath=DATE_INPUT, amount_xpath=SALES_XPATH,
-                read_balance=_wait_for_ads_credit, dtd=dtd, doc_config=doc_config,
-                output_directory=output_directory, log=log, budget_days=budget_days,
-            )
-        except (AdsDataValidationError, OSError) as exc:
-            message = str(exc) if isinstance(exc, AdsDataValidationError) else f"{store_name}: 采集证据无法保存，停止自动充值。"
-            _write_error(store_name, message)
-            return {"status": "failed", "message": message, "needs_review": True}
-        if is_recharges:
-            """开始执行充值操作"""
-            _check_stop(store_name, driver)
-            if is_recharge_amount_below_minimum(recharge_amount, SITE_CODE):
-                msg = format_minimum_recharge_skip_message(SITE_CODE, store_name, recharge_amount)
-                msg = write_ads_result(dtd=dtd, access_token=access_token, union_id=union_id, doc_id=config_doc_id, sheet_name=config_sheet, row=row_count, store_name=store_name, site_code=SITE_CODE, message=msg, log=log)
-                log.info(msg)
-                return {"status": "skipped", "message": msg}
-            is_recharge,msg = recharge_ads(webdriver_util, store_name, recharge_amount)
-            msg = write_ads_result(dtd=dtd, access_token=access_token, union_id=union_id, doc_id=config_doc_id, sheet_name=config_sheet, row=row_count, store_name=store_name, site_code=SITE_CODE, message=msg, log=log)
-            if is_recharge == "processing":
-                log.info(msg)
-                return {"status": "processing", "message": msg}
-            if is_recharge:
-                return {"status": "success", "message": msg}
-            _write_error(store_name, msg)
-            return {"status": "failed", "message": msg}
-
-        else:
-            message = f"{store_name}: 不需要充值"
-            _write_error(store_name, message)
-            return {"status": "skipped", "message": message}
+    return run_sheet_payment(
+        webdriver_util, store_name, recharge_amount, attempt=attempt, write_result=write_result, recharge=recharge_ads,
+    )

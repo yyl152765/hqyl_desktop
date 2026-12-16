@@ -11,6 +11,7 @@ from selenium.common.exceptions import StaleElementReferenceException, WebDriver
 from selenium.webdriver.common.by import By
 
 from util.shopee_ads_money import MONEY_PARSER_VERSION, SITE_CURRENCY, parse_shopee_money
+from util.stop_control import raise_if_stopped
 
 
 def expense_range_t8_to_t1(today: date | None = None) -> tuple[str, str]:
@@ -345,7 +346,7 @@ def wait_for_selected_date_range(
     driver: Any,
     start_date: str,
     end_date: str,
-    timeout: int = 12,
+    timeout: float = 12,
     poll_interval: float = 0.4,
 ) -> dict[str, Any]:
     target = (start_date, end_date)
@@ -356,6 +357,7 @@ def wait_for_selected_date_range(
     deadline = time.monotonic() + max(timeout, 0)
     last_snapshot: dict[str, Any] = {}
     while True:
+        raise_if_stopped(driver=driver)
         last_snapshot = _selected_date_range_snapshot(driver, reference_date=reference_date)
         popup_open = _date_picker_is_open(driver)
         if last_snapshot.get("range") == target and not popup_open:
@@ -859,7 +861,7 @@ def _page_context(driver: Any, max_body_chars: int = 300) -> str:
     return f"url={url}; title={title}; body={body}"
 
 
-def _find_date_input(driver: Any, date_input_xpaths: Any, timeout: int = 20) -> tuple[Any, str]:
+def _find_date_input(driver: Any, date_input_xpaths: Any, timeout: float = 20) -> tuple[Any, str]:
     if isinstance(date_input_xpaths, str):
         xpaths = [date_input_xpaths]
     else:
@@ -888,6 +890,7 @@ return null;
 """
 
     while True:
+        raise_if_stopped(driver=driver)
         for xpath in xpaths:
             try:
                 elements = driver.find_elements(By.XPATH, xpath)
@@ -914,7 +917,7 @@ return null;
     raise RuntimeError(f"未找到广告日期选择器：{_page_context(driver)}")
 
 
-def _wait_for_date_picker_ready(driver: Any, timeout: int = 8, log: Any = None) -> None:
+def _wait_for_date_picker_ready(driver: Any, timeout: float = 8, log: Any = None) -> None:
     """Wait for the date picker popover to open and render calendar cells after clicking the date input."""
     deadline = time.monotonic() + max(timeout, 1)
     js_check = """
@@ -932,6 +935,7 @@ for (const el of pickers) {
 return 0;
 """
     while True:
+        raise_if_stopped(driver=driver)
         try:
             cell_count = driver.execute_script(js_check)
         except Exception:
@@ -946,6 +950,18 @@ return 0;
             return
         time.sleep(0.3)
 
+
+def _remaining_wait(driver: Any, deadline: float | None, limit: int) -> float:
+    """Share a single retry budget across the existing date picker and report waits."""
+    raise_if_stopped(driver=driver)
+    if deadline is None:
+        return limit
+    remaining = deadline - time.monotonic()
+    if remaining < 1:
+        raise RuntimeError("七天广告消耗重试超时，已停止采集")
+    return min(limit, remaining)
+
+
 def select_ads_expense_date_range(
     webdriver_util: Any,
     store_name: str,
@@ -957,6 +973,8 @@ def select_ads_expense_date_range(
     amount_xpath: str | None = None,
     amount_wait_timeout: int = 60,
     require_non_zero: bool = True,
+    *,
+    deadline: float | None = None,
 ) -> tuple[str, str]:
     if log:
         log.info(f"{store_name}: 选择广告消耗金额日期范围 {start_date} ~ {end_date}")
@@ -1005,12 +1023,14 @@ def select_ads_expense_date_range(
                 date_input, input_method = _find_date_input(
                     webdriver_util.driver,
                     date_input_xpath,
+                    timeout=_remaining_wait(webdriver_util.driver, deadline, 20),
                 )
                 if log:
                     log.info(
                         f"{store_name}: 找到广告日期选择器，方式={input_method}，"
                         f"尝试={selection_attempt}/{max_selection_attempts}"
                     )
+                raise_if_stopped(driver=webdriver_util.driver)
                 webdriver_util.move_to_click(date_input)
             elif log:
                 log.info(
@@ -1020,7 +1040,10 @@ def select_ads_expense_date_range(
 
             # Poll-wait outside the page's JavaScript thread so the calendar can
             # actually render before the selection script runs.
-            _wait_for_date_picker_ready(webdriver_util.driver, log=log)
+            _wait_for_date_picker_ready(
+                webdriver_util.driver, timeout=_remaining_wait(webdriver_util.driver, deadline, 8), log=log,
+            )
+            _remaining_wait(webdriver_util.driver, deadline, 12)
             result = set_ads_expense_date_range(
                 webdriver_util.driver,
                 start_date,
@@ -1035,6 +1058,7 @@ def select_ads_expense_date_range(
                     webdriver_util.driver,
                     start_date,
                     end_date,
+                    timeout=_remaining_wait(webdriver_util.driver, deadline, 12),
                 )
                 if date_result.get("ok"):
                     break
@@ -1145,6 +1169,7 @@ _REPORT_TIMEZONE = timezone(timedelta(hours=7))
 _EXPENSE_REPORT_PATH = "/api/pas/v1/report/get_time_graph/"
 _EXPENSE_OBSERVER_KEY = "__hqylAdsExpenseCaptureV1"
 _STRICT_EXPENSE_TIMEOUT_SECONDS = 60
+EXPENSE_RETRY_SECONDS = 40
 _STRICT_EXPENSE_SITES = {"vn", "id"}
 
 # Observe only the report requested by Shopee's own UI. Do not issue requests,
@@ -1283,13 +1308,13 @@ def _report_epoch_bounds(start_date: str, end_date: str) -> tuple[int, int]:
     return int(start.timestamp()), int(end.timestamp()) - 1
 
 
-def _validated_report_record(
+def _latest_report_request(
     observer: Any,
     token: str,
     start_date: str,
     end_date: str,
 ) -> dict[str, Any] | None:
-    """Accept the latest matching request only after its verified response."""
+    """Identify the newest request for this exact product report and observer."""
     if not isinstance(observer, dict) or observer.get("token") != token:
         return None
     start_time, end_time = _report_epoch_bounds(start_date, end_date)
@@ -1308,9 +1333,16 @@ def _validated_report_record(
         and record.get("filter_campaign_type") == "new_cpc_homepage"
         and type(record.get("id")) is int
     ]
-    if not matching:
+    return max(matching, key=lambda item: item["id"], default=None)
+
+
+def _validated_report_record(
+    observer: Any, token: str, start_date: str, end_date: str,
+) -> dict[str, Any] | None:
+    """Accept the latest matching request only after its verified response."""
+    record = _latest_report_request(observer, token, start_date, end_date)
+    if record is None:
         return None
-    record = max(matching, key=lambda item: item["id"])
     if (
         record.get("complete") is not True
         or record.get("http_status") != 200
@@ -1362,15 +1394,48 @@ def _strict_selected_range_matches(driver: Any, start_date: str, end_date: str) 
     return offset is None or offset == 7
 
 
+class _ExpenseReportTimeout(RuntimeError):
+    """Only fixed reason strings may be included in diagnostics."""
+
+    def __init__(self, reason: str, *, retryable: bool = False):
+        super().__init__(f"未取得与目标日期和页面消耗一致的 Shopee 广告报表响应（{reason}）")
+        self.reason = reason
+        self.retryable = retryable
+
+
+def _report_timeout(
+    driver, observer, token, start_date, end_date, report, snapshot, loading,
+) -> _ExpenseReportTimeout:
+    if not _strict_selected_range_matches(driver, start_date, end_date):
+        return _ExpenseReportTimeout("日期或时区未通过核验")
+    if report is None:
+        if isinstance(observer, dict) and observer.get("token") == token and observer.get("records") == []:
+            return _ExpenseReportTimeout("未观察到报表请求", retryable=True)
+        request = _latest_report_request(observer, token, start_date, end_date)
+        if request is None:
+            return _ExpenseReportTimeout("报表请求与目标不符")
+        if request.get("complete") is False:
+            return _ExpenseReportTimeout("报表响应仍在等待", retryable=True)
+        return _ExpenseReportTimeout("报表响应未通过核验")
+    if snapshot is None:
+        return _ExpenseReportTimeout("未识别到唯一有效的页面消耗")
+    if snapshot["amount"] != report["amount"]:
+        return _ExpenseReportTimeout("报表与页面金额不一致")
+    if loading:
+        return _ExpenseReportTimeout("消耗指标仍在加载", retryable=True)
+    return _ExpenseReportTimeout("报表或页面金额尚未稳定")
+
+
 def _wait_for_verified_expense_snapshot(
     driver: Any, amount_xpath: str, site_code: str, token: str,
     start_date: str, end_date: str,
-    *, timeout: int = _STRICT_EXPENSE_TIMEOUT_SECONDS, poll_interval: float = 0.5,
+    *, timeout: float = _STRICT_EXPENSE_TIMEOUT_SECONDS, poll_interval: float = 0.5,
 ) -> dict[str, Any]:
     deadline = time.monotonic() + max(timeout, 0)
     stable_key = None
     stable_reads = 0
     while True:
+        raise_if_stopped(driver=driver)
         try:
             observer = driver.execute_script(_READ_EXPENSE_OBSERVER_SCRIPT, token)
         except (AttributeError, WebDriverException) as exc:
@@ -1381,7 +1446,9 @@ def _wait_for_verified_expense_snapshot(
         snapshot = None
         if report is not None and _strict_selected_range_matches(driver, start_date, end_date):
             snapshot = _read_strict_expense_amount(driver, amount_xpath, site_code)
-        if snapshot is not None and snapshot["amount"] == report["amount"] and not _expense_metrics_loading(driver):
+        matches = snapshot is not None and snapshot["amount"] == report["amount"]
+        loading = matches and _expense_metrics_loading(driver)
+        if matches and not loading:
             key = (report["id"], snapshot["amount"], snapshot["text"])
             stable_reads = stable_reads + 1 if key == stable_key else 1
             stable_key = key
@@ -1425,14 +1492,11 @@ def _wait_for_verified_expense_snapshot(
             stable_key = None
             stable_reads = 0
         if time.monotonic() >= deadline:
-            raise RuntimeError(
-                "未取得与目标日期和页面消耗一致的 Shopee 广告报表响应，已停止采集；"
-                f"目标={start_date}~{end_date} GMT+7"
-            )
+            raise _report_timeout(driver, observer, token, start_date, end_date, report, snapshot, loading)
         time.sleep(poll_interval)
 
 
-def _ensure_product_ads_report(webdriver_util: Any, *, timeout: int = 20) -> None:
+def _ensure_product_ads_report(webdriver_util: Any, *, timeout: float = 20) -> None:
     """Select the report required by the strict request/response validator.
 
     Shopee remembers Shop+ / Live Ads across visits to /pas/index. Date
@@ -1443,6 +1507,7 @@ def _ensure_product_ads_report(webdriver_util: Any, *, timeout: int = 20) -> Non
     deadline = time.monotonic() + max(timeout, 0)
     clicked = False
     while True:
+        raise_if_stopped(driver=driver)
         try:
             candidates = [element for element in driver.find_elements(
                 By.CSS_SELECTOR, '[data-testid="ads-tab-new_cpc_homepage"]'
@@ -1482,58 +1547,84 @@ def collect_previous_7_days_expense_snapshot(
         "vn": {"banhang.shopee.vn", "seller.shopee.vn", "seller.shopee.cn"},
         "id": {"seller.shopee.co.id", "seller.shopee.cn"},
     }
-    if urlparse(str(driver.current_url or "")).hostname not in allowed_hosts[site_code]:
-        raise RuntimeError("当前广告页面与所选站点不一致，已停止采集")
     today = datetime.now(_REPORT_TIMEZONE).date()
     start_date, end_date = previous_7_days_without_today(today)
-    installation = driver.execute_script(_INSTALL_EXPENSE_OBSERVER_SCRIPT)
-    if not isinstance(installation, dict) or installation.get("installed") is not True or not installation.get("token"):
-        raise RuntimeError("无法安装广告报表刷新观察器，已停止采集")
-    token = installation["token"]
-    try:
-        _ensure_product_ads_report(webdriver_util)
+
+    def prepare_selection(deadline: float | None) -> None:
+        _ensure_product_ads_report(webdriver_util, timeout=_remaining_wait(driver, deadline, 20))
         current_range = read_selected_date_range(driver, reference_date=date.fromisoformat(start_date))
-        if current_range == (start_date, end_date):
-            # An already selected report may be cached or still rendering. Make
-            # the UI request the target again; a cached result without a fresh
-            # matching response will fail closed in the verification below.
+        if deadline is not None or current_range == (start_date, end_date):
             alternate = (date.fromisoformat(start_date) - timedelta(days=1)).isoformat()
             select_ads_expense_date_range(
                 webdriver_util, store_name, date_input_xpath, alternate, alternate,
-                log=log, wait_seconds=0,
+                log=log if deadline is None else None, wait_seconds=0, deadline=deadline,
             )
-        select_ads_expense_date_range(
-            webdriver_util, store_name, date_input_xpath, start_date, end_date,
-            log=log, wait_seconds=0,
-        )
-        snapshot = _wait_for_verified_expense_snapshot(
-            driver, amount_xpath, site_code, token, start_date, end_date,
-        )
-        result = {
-            **snapshot,
-            "ready": True,
-            "start_date": start_date,
-            "end_date": end_date,
-            "timezone": "GMT+7",
-            "collected_at": datetime.now(_REPORT_TIMEZONE).isoformat(),
-            "site_code": site_code,
-            "currency": SITE_CURRENCY[site_code],
-            "parser_version": MONEY_PARSER_VERSION,
-            "store_name": store_name,
-        }
-        if log:
-            log.info(
-                f"{store_name}: 已核对七天广告报表及页面金额 "
-                f"{start_date}~{end_date} GMT+7，{result['currency']} {result['amount']}"
-            )
-        return result
-    finally:
+
+    deadline = None
+    previous_token = None
+    attempts = 2
+    for attempt in range(1, attempts + 1):
+        raise_if_stopped(driver=driver)
+        if urlparse(str(driver.current_url or "")).hostname not in allowed_hosts[site_code]:
+            raise RuntimeError("当前广告页面与所选站点不一致，已停止采集")
+        # Observe only the target selection. A tab change or the
+        # alternate date must never supply evidence for a fresh attempt.
+        prepare_selection(deadline)
+        _remaining_wait(driver, deadline, _STRICT_EXPENSE_TIMEOUT_SECONDS)
+        installation = driver.execute_script(_INSTALL_EXPENSE_OBSERVER_SCRIPT)
+        if not isinstance(installation, dict) or installation.get("installed") is not True or not installation.get("token"):
+            raise RuntimeError("无法安装广告报表刷新观察器，已停止采集")
+        token = installation["token"]
         try:
-            driver.execute_script(_RELEASE_EXPENSE_OBSERVER_SCRIPT, token)
-        except (AttributeError, WebDriverException):
-            # Page navigation destroys its observer. Do not hide the original
-            # failed collection with a secondary cleanup error.
-            pass
+            if token == previous_token:
+                raise RuntimeError("广告报表观察器未更新，已停止采集")
+            select_ads_expense_date_range(
+                webdriver_util, store_name, date_input_xpath, start_date, end_date,
+                log=log if deadline is None else None, wait_seconds=0, deadline=deadline,
+            )
+            snapshot = _wait_for_verified_expense_snapshot(
+                driver, amount_xpath, site_code, token, start_date, end_date,
+                timeout=_remaining_wait(driver, deadline, _STRICT_EXPENSE_TIMEOUT_SECONDS),
+            )
+            if deadline is not None and time.monotonic() > deadline:
+                raise RuntimeError("七天广告消耗重试超时，已停止采集")
+            break
+        except _ExpenseReportTimeout as exc:
+            raise_if_stopped(driver=driver)
+            retry = attempt < attempts and exc.retryable
+            if log:
+                action = "重新选择日期并核验一次" if retry else "停止采集"
+                log.warning(f"[{site_code.upper()}] 七天广告报表核验第 {attempt} 次超时，{exc.reason}，{action}")
+            if not retry:
+                raise
+            previous_token = token
+            deadline = time.monotonic() + EXPENSE_RETRY_SECONDS
+        finally:
+            try:
+                driver.execute_script(_RELEASE_EXPENSE_OBSERVER_SCRIPT, token)
+            except (AttributeError, WebDriverException):
+                # Navigation destroys the observer. Never hide the primary failure.
+                pass
+
+    raise_if_stopped(driver=driver)
+    result = {
+        **snapshot,
+        "ready": True,
+        "start_date": start_date,
+        "end_date": end_date,
+        "timezone": "GMT+7",
+        "collected_at": datetime.now(_REPORT_TIMEZONE).isoformat(),
+        "site_code": site_code,
+        "currency": SITE_CURRENCY[site_code],
+        "parser_version": MONEY_PARSER_VERSION,
+        "store_name": store_name,
+    }
+    if log:
+        log.info(
+            f"{store_name}: 已核对七天广告报表及页面金额 "
+            f"{start_date}~{end_date} GMT+7，{result['currency']} {result['amount']}"
+        )
+    return result
 
 
 def select_month_to_yesterday_expense_range(

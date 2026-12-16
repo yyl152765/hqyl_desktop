@@ -464,6 +464,8 @@ def install_recharge_quota_guard(
             )
 
             raise_if_stopped(stop_event, driver=driver, module=recharge_module, message=stop_message)
+            if site_code in {"vn", "id"} and balance_before is None:
+                return False, "待核验：无法取得付款前余额，未提交支付，请核对钱包。"
             reservation = reserve_quota(site_code, amount_dec, enable_quota_limit=enable_quota_limit)
             guard_context.put(
                 store_name,
@@ -690,6 +692,10 @@ def verify_recharge_status_with_balance_check(
     )
 
     success_tolerance = get_balance_success_tolerance(site_code)
+    if site_code in {"vn", "id"}:
+        # A fixed currency allowance can equal or exceed a small top-up.
+        # Require a meaningful credit even for the smallest amounts.
+        success_tolerance = min(success_tolerance, amount_dec * Decimal("0.10"))
     try:
         confirmed = False
         check_error = None

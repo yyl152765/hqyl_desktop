@@ -15,6 +15,7 @@ from uuid import uuid4
 from implement.shopee.ads_budget_guard import DEFAULT_BUDGET_DAYS, safe_write_ads_result, sync_verified_ads_budget
 from util.hqyl_runtime import resolve_output_directory
 from util.shopee_ads_money import parse_shopee_money
+from util.stop_control import StopRequestedError, raise_if_stopped
 
 
 class AdsDataValidationError(RuntimeError):
@@ -22,11 +23,13 @@ class AdsDataValidationError(RuntimeError):
 
 
 def write_ads_result(*, dtd, access_token, union_id, doc_id, sheet_name,
-                     row, store_name, site_code, message, log=None) -> str:
+                     row, store_name, site_code, message, log=None,
+                     expected_message=None, checkout_amount=None) -> str:
     """A log-write problem must never cause a completed payment to be retried."""
     result = safe_write_ads_result(
         dtd=dtd, access_token=access_token, union_id=union_id, doc_id=doc_id,
         sheet_name=sheet_name, row=row, store_name=store_name, site_code=site_code,
+        expected_message=expected_message, checkout_amount=checkout_amount,
         values=[[datetime.now(timezone(timedelta(hours=7))).date().isoformat(), message]],
     )
     if result.get("written"):
@@ -135,7 +138,7 @@ def prepare_verified_ads_budget(
     dtd, doc_config: dict, output_directory: str, log=None,
     collector=None, budget_days: int = DEFAULT_BUDGET_DAYS,
 ) -> tuple:
-    """Collect once, persist evidence, then reconcile the sheet before payment.
+    """Reconcile the sheet once, after all verified collection attempts.
 
     A collection failure still reaches the sheet guard with an invalid snapshot
     so the uniquely matched row is marked pending instead of retaining a stale
@@ -151,11 +154,14 @@ def prepare_verified_ads_budget(
     collection_failure = None
     collection_error_type = None
     phase = "ExpenseCollectionFailed"
+    driver = getattr(webdriver_util, "driver", None)
+    raise_if_stopped(driver=driver)
     try:
         snapshot = collector(
             webdriver_util, store_name, date_input_xpath, log,
             amount_xpath=amount_xpath, site_code=site_code,
         )
+        raise_if_stopped(driver=driver)
         phase = "BalanceUnavailable"
         element, reported_balance, error = read_balance(webdriver_util, store_name, timeout=30)
         if error or element is None:
@@ -168,6 +174,8 @@ def prepare_verified_ads_budget(
         snapshot = dict(snapshot)
         snapshot["balance_captured_at"] = datetime.now(timezone.utc).isoformat()
         snapshot["store_name"] = store_name
+    except StopRequestedError:
+        raise
     except Exception as exc:
         # Exception text from browser/document SDKs can contain session data.
         collection_failure = phase
@@ -176,6 +184,7 @@ def prepare_verified_ads_budget(
         balance = None
         balance_text = None
 
+    raise_if_stopped(driver=driver)
     return sync_verified_ads_inputs(
         store_name=store_name, site_code=site_code, snapshot=snapshot,
         balance=balance, balance_text=balance_text, dtd=dtd,

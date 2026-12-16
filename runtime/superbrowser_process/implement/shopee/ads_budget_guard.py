@@ -32,6 +32,14 @@ class AdsBudgetValidationError(ValueError):
     """A safe, actionable explanation for withholding automatic payment."""
 
 
+def payment_on_hold(message, today: bool) -> bool:
+    """Never clear an open payment by starting another budget collection."""
+    text = str(message or "").strip()
+    # Older clients wrote a failure with a checkout total after clicking Pay.
+    legacy_submitted = today and text.startswith("支付失败") and "支付总额" in text
+    return legacy_submitted or text.startswith(("支付待核验", "支付处理中", "支付已提交"))
+
+
 def parse_budget_days(value: object) -> int:
     """Accept only positive integers the desktop form can represent exactly."""
     if isinstance(value, str):
@@ -201,6 +209,7 @@ def sync_verified_ads_budget(
     site = str(site_code).strip().lower()
     matched_name = None
     row_number = None
+    expected_status = None
 
     def read(cell_range, select="values"):
         return dtd.safe_read_range(*credentials, cell_range, select=select)
@@ -213,8 +222,16 @@ def sync_verified_ads_budget(
             raise AdsBudgetValidationError("店铺行或站点在写入期间发生变化")
 
     def write(cell_range, values, number_format="@"):
-        assert_identity(current_row())
+        nonlocal expected_status
+        current = current_row()
+        assert_identity(current)
+        # A second client may have submitted while this one was collecting.
+        # Even the error path must preserve a newer checkout or manual decision.
+        if current[17] != expected_status:
+            raise AdsBudgetValidationError("采集期间执行状态已变化，保留当前记录，未提交支付")
         dtd.safe_update_range(*credentials, cell_range, values, number_format=number_format)
+        if cell_range == f"R{row_number}:R{row_number}":
+            expected_status = values[0][0]
 
     def pending(reason):
         if row_number is not None:
@@ -249,6 +266,11 @@ def sync_verified_ads_budget(
         alias = selected_sheet_alias.get()
         if alias is not None and _name(initial[0]) != alias:
             raise AdsBudgetValidationError("勾选店铺的充值行已变化")
+        today = str(initial[16]).strip().lstrip("'") == _now().astimezone(SITE_TIMEZONE).date().isoformat()
+        if payment_on_hold(initial[17], today) or (today and "支付成功" in str(initial[17])):
+            # Do not set row_number: the error path must not overwrite Q/R.
+            raise AdsBudgetValidationError("该店已有支付记录，请先核对充值流水，禁止重复支付")
+        expected_status = initial[17]
         matched_name = _name(initial[0])
         row_number = candidate_row
         result["row"] = row_number
@@ -355,7 +377,7 @@ def sync_verified_ads_budget(
 
 def safe_write_ads_result(
     *, dtd, access_token, union_id, doc_id, sheet_name, row,
-    store_name, site_code, values,
+    store_name, site_code, values, expected_message=None, checkout_amount=None,
 ) -> dict:
     """Write payment Q:R once after resolving the current unique shop row.
 
@@ -414,9 +436,19 @@ def safe_write_ads_result(
         tokens = _name_tokens(store_name)
         current, canonical_name = resolve(tokens)
         result.update(row=current, relocated=current != row)
-        identity = _row(read(f"A{current}:C{current}"), "结果写回店铺身份")
-        if _name(identity[0]) != canonical_name or str(identity[2]).strip().lower() != site:
+        state = _row(read(f"A{current}:R{current}"), "结果写回店铺身份及支付状态")
+        if _name(state[0]) != canonical_name or str(state[2]).strip().lower() != site:
             raise AdsBudgetValidationError("结果写回前店铺行已移动，未执行写入")
+        if expected_message is not None:
+            if state[17] != expected_message:
+                raise AdsBudgetValidationError("该店支付标记已发生变化，保留当前记录，请人工核验")
+        elif not str(state[17]).startswith("已核验："):
+            raise AdsBudgetValidationError("预算核验后执行状态已变化，未覆盖现有记录")
+        if checkout_amount is not None and (
+            state[15] != "需充值" or _sheet_number(state[14], "表格充值金额") != checkout_amount
+            or str(state[16]).strip().lstrip("'") != expected_date
+        ):
+            raise AdsBudgetValidationError("提交支付前店铺的金额、日期或状态已变化，停止支付")
         result["write_attempted"] = True
         dtd.safe_update_range(*credentials, f"Q{current}:R{current}", [list(values[0])], number_format="@")
         observed, observed_name = resolve(tokens)

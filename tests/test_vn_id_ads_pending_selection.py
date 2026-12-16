@@ -2,15 +2,18 @@
 
 import ast
 import copy
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import logging
 from pathlib import Path
 import re
+import sys
 import unittest
 from unittest.mock import Mock
 
 
 SUPERBROWSER_ROOT = Path(__file__).resolve().parents[1] / "runtime" / "superbrowser_process"
+sys.path.insert(0, str(SUPERBROWSER_ROOT))
+from implement.shopee.ads_budget_guard import payment_on_hold
 TODAY = "2026-09-11"
 PCFG = {"dingtalk": {"doc_config": {
     "app_key": "fake", "app_secret": "fake", "app_userid": "fake",
@@ -19,6 +22,10 @@ PCFG = {"dingtalk": {"doc_config": {
 
 
 class _Clock:
+    @staticmethod
+    def now(tz):
+        return datetime(2026, 9, 11, 12, tzinfo=tz)
+
     @staticmethod
     def today():
         return datetime(2026, 9, 11, 12)
@@ -50,6 +57,7 @@ def _load_selector(site, sheet):
     if len(functions) != len(names):
         raise AssertionError("Selection helper functions missing")
     scope = {
+        "SITE_TIMEZONE": timezone(timedelta(hours=7)), "payment_on_hold": payment_on_hold,
         "logging": logging, "datetime": _Clock,
         "get_access_token": lambda *_args: "fake-token",
         "get_union_id": lambda *_args: "fake-union",
@@ -86,6 +94,18 @@ class PendingSelectionTests(unittest.TestCase):
                     self.assertEqual("待核验", plan[0]["need_recharge"])
                     self.assertNotIn("ready", plan[0])
                     self.assertNotIn("is_recharge", plan[0])
+
+    def test_never_replays_an_unresolved_checkout(self):
+        for site in ("vn", "id"):
+            for status in ("需充值", "待核验", ""):
+                for message in ("支付待核验：尚未确认到账", "支付处理中！", "支付已提交，等待复查"):
+                    for day in (TODAY, "2026-09-10", ""):
+                        with self.subTest(site=site, status=status, message=message, day=day):
+                            self.assertEqual([], self.select(site, [_row(status, day, message)]))
+            with self.subTest(site=site):
+                old = _row("需充值", message="支付失败！【示例店】充值金额：1000000，支付总额：1080000。")
+                self.assertEqual([], self.select(site, [old]))
+                self.assertEqual([], self.select(site, [_row("", message="余额复查确认支付成功！")]))
 
     def test_today_pending_with_any_existing_success_evidence_is_skipped(self):
         for site in ("vn", "id"):

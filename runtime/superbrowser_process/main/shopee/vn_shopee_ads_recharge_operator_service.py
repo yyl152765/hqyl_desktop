@@ -28,9 +28,15 @@ _bootstrap_local_site_packages()
 import yaml
 
 from implement.shopee import vn_shopee_ads_recharge as recharge_module
-from implement.shopee.ads_budget_guard import DEFAULT_BUDGET_DAYS, parse_budget_days
+from implement.shopee.ads_budget_guard import DEFAULT_BUDGET_DAYS, SITE_TIMEZONE, parse_budget_days, payment_on_hold
+from implement.shopee.ads_expense_date_range import EXPENSE_RETRY_SECONDS
 from main.super_browser_desktop import LoadSuperBrowser
 from main.shopee import ads_recharge_guard
+from main.shopee.ads_payment_review import (
+    StoreTaskTimeout,
+    run_payment_attempt,
+    summarize_run_outcome as _summarize_run_outcome,
+)
 from main.shopee.ads_store_execution_lock import (
     bind_ads_store_lock_context,
     register_ads_store_lock_worker,
@@ -46,12 +52,11 @@ from main.shopee.ads_recharge_success_log import (
 )
 from util import yingdao_util
 from util.shopee_ads_store_selection import (
-    matching_sheet_row,
     run_with_sheet_alias,
     select_sheet_targets,
     verify_selected_stores,
 )
-from util.dingtalk_doc_api import get_access_token, get_sheet_row_count, get_union_id, safe_read_range, safe_update_range
+from util.dingtalk_doc_api import get_access_token, get_sheet_row_count, get_union_id, safe_read_range
 from util.dingtalk_message_util import send_file_dingtalk, send_text_msg
 from util.log import setup_logger
 from util.stop_control import StopRequestedError, is_stop_requested, raise_if_stopped, sleep_or_stop
@@ -194,31 +199,6 @@ _BROWSER_SESSION_ERROR_MARKERS = (
 def _is_browser_session_error(value) -> bool:
     message = str(value or "").lower()
     return any(marker in message for marker in _BROWSER_SESSION_ERROR_MARKERS)
-
-
-def _summarize_run_outcome(records: list[dict], target_count: int) -> tuple[bool, str, str]:
-    counts = {"success": 0, "processing": 0, "skipped": 0, "failed": 0}
-    for record in records:
-        status = str(record.get("status") or "").strip().lower()
-        if is_success_status(status):
-            counts["success"] += 1
-        elif status == "processing":
-            counts["processing"] += 1
-        elif status in {"skipped", "skipped_limit", "skipped_stopped"} or status.startswith("skipped"):
-            counts["skipped"] += 1
-        else:
-            counts["failed"] += 1
-
-    missing_count = max(int(target_count or 0) - len(records), 0)
-    counts["failed"] += missing_count
-    success = counts["failed"] == 0
-    run_status = "success" if success else "failed"
-    message = (
-        f"执行完成：共 {int(target_count or len(records))} 家，"
-        f"成功 {counts['success']}，处理中 {counts['processing']}，"
-        f"跳过 {counts['skipped']}，失败 {counts['failed']}"
-    )
-    return success, run_status, message
 
 
 class _LogCallbackHandler(logging.Handler):
@@ -614,12 +594,12 @@ def _is_today_yyyy_mm_dd(date_input) -> bool:
     if not isinstance(date_input, str):
         return False
     clean_date_str = date_input.strip().replace("'", "")
-    return bool(clean_date_str) and clean_date_str == datetime.today().strftime("%Y-%m-%d")
+    return bool(clean_date_str) and clean_date_str == datetime.now(SITE_TIMEZONE).date().isoformat()
 
 
 def _is_success_message(message: str) -> bool:
     text = str(message or "").strip().lower()
-    return any(keyword.lower() in text for keyword in ("支付成功", "余额复查确认支付成功", "payment successful", "completed", "successful"))
+    return "支付成功" in text or text in {"completed", "successful"} or "payment successful" in text
 
 
 def _get_recharge_plan_shop(
@@ -660,17 +640,16 @@ def _get_recharge_plan_shop(
             continue
         if sheet_shop_names is not None:
             sheet_shop_names.append(shop_name)
-        if _is_today_yyyy_mm_dd(update_time):
-            if need_recharge == "需充值":
-                if _is_success_message(update_message):
-                    log.info(f"店铺 [{shop_name}] 今天已充值成功，跳过")
-                    continue
-                log.info(f"店铺 [{shop_name}] 今天充值未成功，重新处理。上次消息: {update_message}")
-            elif need_recharge == "待核验":
-                if _is_success_message(update_message):
-                    log.info(f"店铺 [{shop_name}] 今天已有充值成功记录，保留待核验并跳过")
-                    continue
-                log.info(f"店铺 [{shop_name}] 今天待核验，重新采集并核验预算。上次消息: {update_message}")
+        today = _is_today_yyyy_mm_dd(update_time)
+        if payment_on_hold(update_message, today):
+            log.warning(f"店铺 [{shop_name}] 上笔支付待核验，不重复提交，请核对充值流水")
+            continue
+        if today:
+            if _is_success_message(update_message):
+                log.info(f"店铺 [{shop_name}] 今天已有充值成功记录，跳过")
+                continue
+            if need_recharge in ("需充值", "待核验"):
+                log.info(f"店铺 [{shop_name}] 重新采集并核验预算")
             elif need_recharge:
                 log.info(f"店铺 [{shop_name}] 今天已确认不需要充值，跳过")
                 continue
@@ -685,64 +664,6 @@ def _get_recharge_plan_shop(
         })
     log.info(f"Recharge plan stores: {len(recharge_plan)}")
     return recharge_plan
-
-
-def _write_sheet_corrected_success(
-    log: logging.Logger,
-    pcfg: dict,
-    store_name: str,
-    recharge_amount,
-    balance_before,
-    balance_after,
-    *,
-    sheet_alias: str | None = None,
-) -> bool:
-    doc_config = pcfg.get("dingtalk", {}).get("doc_config", {}) or {}
-    app_key = doc_config.get("app_key", "")
-    app_secret = doc_config.get("app_secret", "")
-    user_id = doc_config.get("app_userid", "")
-    config_doc_id = doc_config.get("config_doc_id", "")
-    config_sheet = doc_config.get("config_sheet", "Sheet1")
-    if not all([app_key, app_secret, user_id, config_doc_id, config_sheet]):
-        log.warning(f"{store_name}: DingTalk doc config incomplete, skip corrected success writeback")
-        return False
-
-    try:
-        access_token = get_access_token(app_key, app_secret)
-        union_id = get_union_id(access_token, user_id)
-        total_rows = get_sheet_row_count(access_token, union_id, config_doc_id, config_sheet)
-        shop_data = safe_read_range(access_token, union_id, config_doc_id, config_sheet, f"A2:A{total_rows}")
-        if sheet_alias is not None:
-            row_count = matching_sheet_row(shop_data, store_name, sheet_alias, SITE_CODE)
-        else:
-            row_count = -1
-            for i, row in enumerate(shop_data):
-                shop_name = _get_cell(row, 0)
-                if shop_name and shop_name in store_name:
-                    row_count = i + 2
-                    break
-        if row_count < 0:
-            log.warning(f"{store_name}: DingTalk row not found, skip corrected success writeback")
-            return False
-
-        update_message = (
-            f"余额复查确认支付成功！充值金额：{recharge_amount}，"
-            f"充值前余额：{balance_before}，复查余额：{balance_after}。"
-        )
-        safe_update_range(
-            access_token,
-            union_id,
-            config_doc_id,
-            config_sheet,
-            f"Q{row_count}:R{row_count}",
-            [["'" + datetime.today().strftime("%Y-%m-%d"), update_message]],
-            number_format="@",
-        )
-        log.info(f"{store_name}: corrected success written back to DingTalk row {row_count}")
-        return True
-    except Exception as exc:
-        log.warning(f"{store_name}: corrected success writeback failed: {exc}")
-        return False
 
 
 def _filter_super_browser_shop(
@@ -807,13 +728,6 @@ def _filter_custom_recharge_stores(log: logging.Logger, browser_list: list, cust
 
     log.info(f"Matched custom stores: {len(store_list)}")
     return store_list
-
-
-def _find_sheet_recharge_amount(store_name: str, recharge_amount_map: dict[str, str]) -> str:
-    for shop_name, amount in recharge_amount_map.items():
-        if shop_name and shop_name in store_name and str(amount or "").strip():
-            return str(amount).strip()
-    return ""
 
 
 def _sync_shop_data_to_database(log: logging.Logger, browser_list: list, pcfg: dict) -> None:
@@ -888,10 +802,6 @@ def _safe_super_browser_exit(log: logging.Logger, super_browser, timeout: int = 
         log.info("Ziniao client exited")
 
 
-class StoreTaskTimeout(TimeoutError):
-    pass
-
-
 def _run_with_timeout(
     action: Callable[[], object],
     timeout_seconds: int,
@@ -955,7 +865,7 @@ def _build_record_text(records: list[dict], start_time_mark: datetime, username:
     return "\n".join(lines)
 
 
-def _run_custom_ads_recharge(driver, store_name: str, recharge_amount: str | float | int) -> dict:
+def _run_custom_ads_recharge(driver, store_name: str, recharge_amount: str | float | int, *, attempt) -> dict:
     log = recharge_module.log
     stop_message = f"{store_name}: 已收到停止运行请求，未提交支付"
     raise_if_stopped(driver=driver, module=recharge_module, message=stop_message)
@@ -982,6 +892,7 @@ def _run_custom_ads_recharge(driver, store_name: str, recharge_amount: str | flo
         pass
 
     raise_if_stopped(driver=driver, module=recharge_module, message=stop_message)
+    webdriver_util._ads_payment_attempt = attempt
     is_recharge, message = recharge_module.recharge_ads(webdriver_util, store_name, recharge_amount)
     if is_recharge == "processing":
         log.info(message)
@@ -990,7 +901,6 @@ def _run_custom_ads_recharge(driver, store_name: str, recharge_amount: str | flo
         log.info(message)
         return {"status": "success", "message": message, "recharge_amount": recharge_amount}
 
-    recharge_module._write_error(store_name, message)
     return {"status": "failed", "message": message, "recharge_amount": recharge_amount}
 
 
@@ -1040,7 +950,6 @@ def run_ads_recharge(
     custom_recharge_items = parse_custom_recharge_items(pcfg.get("operator", {}).get("custom_recharge_items", []))
     selected_stores = getattr(effective_settings, "selected_stores", None)
     selected_sheet_aliases: dict[str, str] = {}
-    sheet_recharge_amount_map: dict[str, str] = {}
     custom_amounts_by_store = {item["store_name"]: item["amount"] for item in custom_recharge_items}
     payment_wait_seconds = normalize_payment_wait_seconds(
         pcfg.get("operator", {}).get("payment_wait_seconds", DEFAULT_PAYMENT_WAIT_SECONDS)
@@ -1051,6 +960,9 @@ def run_ads_recharge(
     pcfg["thread_num"] = max_concurrent_stores
     enable_quota_limit = bool(pcfg.get("operator", {}).get("enable_quota_limit", True))
     store_task_timeout_seconds = max(int(payment_wait_seconds) + 180, 240)
+    if recharge_mode == "sheet":
+        # Allow a bounded pre-payment wallet reload and a fresh report request.
+        store_task_timeout_seconds += 40 + EXPENSE_RETRY_SECONDS
     if recharge_mode == "custom":
         store_names = [str(item.get("store_name") or "").strip() for item in custom_recharge_items if str(item.get("store_name") or "").strip()]
     if is_stop_requested(stop_event):
@@ -1091,8 +1003,6 @@ def run_ads_recharge(
     def tracked_vn_shopee_ads_recharge(driver, store_name: str, output_path: str = ""):
         nonlocal over_limit_notified
         start_at = datetime.now()
-        guard_info = {}
-        result = {}
         if quota_stop_event.is_set():
             duration_seconds = round((datetime.now() - start_at).total_seconds(), 1)
             record = {
@@ -1137,114 +1047,41 @@ def run_ads_recharge(
             except Exception as log_exc:
                 log.warning(f"{store_name}: 写入店铺执行日志失败: {log_exc}")
             return {"status": "skipped_stopped", "message": record["message"]}
-        try:
+        attempt = recharge_module.PaymentAttempt(timeout=store_task_timeout_seconds)
+        sheet_alias = selected_sheet_aliases.get(store_name.strip())
+
+        def execute_store():
             if recharge_mode == "custom":
                 if selected_stores is None:
-                    store_recharge_amount = _find_custom_recharge_amount(store_name, custom_recharge_items)
+                    amount = _find_custom_recharge_amount(store_name, custom_recharge_items)
                 else:
-                    store_recharge_amount = custom_amounts_by_store.get(store_name.strip())
-                if not store_recharge_amount:
+                    amount = custom_amounts_by_store.get(store_name.strip())
+                if not amount:
                     raise RuntimeError(f"未找到自定义充值金额：{store_name}")
-                try:
-                    result = _run_with_timeout(
-                        lambda: _run_custom_ads_recharge(driver, store_name, store_recharge_amount),
-                        store_task_timeout_seconds,
-                        f"{store_name}: 单店铺任务超过 {store_task_timeout_seconds} 秒未结束，按失败处理并触发余额复查",
-                        log,
-                        lambda: ads_recharge_guard.force_close_current_store(driver, store_name, log),
-                    ) or {}
-                except StoreTaskTimeout as timeout_exc:
-                    result = {"status": "failed", "message": str(timeout_exc), "task_timeout": True}
-            else:
-                try:
-                    result = _run_with_timeout(
-                        lambda: run_with_sheet_alias(
-                            selected_sheet_aliases[store_name.strip()] if selected_stores is not None else None,
-                            lambda: recharge_module.vn_shopee_ads_recharge(
-                                driver, store_name, output_path, budget_days=budget_days,
-                            ),
-                        ),
-                        store_task_timeout_seconds,
-                        f"{store_name}: 单店铺任务超过 {store_task_timeout_seconds} 秒未结束，按失败处理并触发余额复查",
-                        log,
-                        lambda: ads_recharge_guard.force_close_current_store(driver, store_name, log),
-                    ) or {}
-                except StoreTaskTimeout as timeout_exc:
-                    result = {"status": "failed", "message": str(timeout_exc), "task_timeout": True}
-
-            guard_info = guard_context.pop(store_name) if guard_context else {}
-            reservation = guard_info.get("reservation")
-            status = str(result.get("status") or "completed")
-            message = str(result.get("message") or "任务执行完成")
-            if status == "failed" and _is_browser_session_error(message):
-                browser_session_failure_event.set()
-                if reservation:
-                    try:
-                        ads_recharge_guard.release_quota(reservation)
-                    except Exception as release_exc:
-                        log.error(f"{store_name}: 释放充值额度异常: {release_exc}")
-                    reservation = None
-                attempt_index = int(getattr(driver, "_ziniao_attempt_index", 1) or 1)
-                max_reopen_attempts = int(getattr(driver, "_ziniao_max_reopen_attempts", 1) or 1)
-                if attempt_index < max_reopen_attempts and not is_stop_requested(stop_event):
-                    log.warning(
-                        f"{store_name}: WebDriver 窗口会话已断开，关闭店铺后重开重试 "
-                        f"({attempt_index}/{max_reopen_attempts}): {message}"
-                    )
-                    return {
-                        "status": "reopen_store",
-                        "message": "WebDriver 窗口会话已断开，准备重开店铺重试",
-                    }
-                message = (
-                    f"{message}; 已重开店铺尝试 {max_reopen_attempts} 次，"
-                    "WebDriver 窗口会话仍未恢复"
-                )
-            recharge_amount = result.get("recharge_amount") or guard_info.get("recharge_amount") or 0
-            if not recharge_amount and recharge_mode != "custom":
-                if selected_stores is None:
-                    recharge_amount = _find_sheet_recharge_amount(store_name, sheet_recharge_amount_map) or 0
-                else:
-                    recharge_amount = sheet_recharge_amount_map.get(store_name.strip()) or 0
-            balance_before = result.get("balance_before")
-            if balance_before is None:
-                balance_before = guard_info.get("balance_before")
-            balance_after = result.get("balance_after")
-
-            if status == "processing":
-                log.info(f"{store_name}: 支付处理中，不做失败复查，避免重复支付")
-
-            verification = ads_recharge_guard.verify_recharge_status_with_balance_check(
-                status=status,
-                message=message,
-                recharge_amount=recharge_amount,
-                balance_before=balance_before,
-                balance_after=balance_after,
-                site_code=SITE_CODE,
-                store_name=store_name,
-                recharge_module=recharge_module,
-                driver=driver,
-                default_ads_wallet_url=DEFAULT_ADS_WALLET_URL,
-                log=log,
-                run_with_timeout=_run_with_timeout,
+                return _run_custom_ads_recharge(driver, store_name, amount, attempt=attempt)
+            if selected_stores is not None and not sheet_alias:
+                raise RuntimeError(f"所选店铺未关联唯一充值行：{store_name}")
+            return run_with_sheet_alias(
+                sheet_alias,
+                lambda: recharge_module.vn_shopee_ads_recharge(
+                    driver, store_name, output_path, budget_days=budget_days, attempt=attempt,
+                ),
             )
-            status = verification["status"]
-            message = verification["message"]
-            balance_after = verification["balance_after"]
-            retry_balance_check = bool(verification["retry_balance_check"])
-            corrected_to_success = bool(verification["corrected_to_success"])
-            if corrected_to_success:
-                if selected_stores is None or recharge_mode == "sheet":
-                    _write_sheet_corrected_success(
-                        log, pcfg, store_name, recharge_amount, balance_before, balance_after,
-                        sheet_alias=selected_sheet_aliases.get(store_name.strip()),
-                    )
 
-            if reservation:
-                if status in ("success", "corrected_success", "completed", "processing"):
-                    ads_recharge_guard.confirm_quota(reservation)
-                else:
-                    ads_recharge_guard.release_quota(reservation)
-
+        try:
+            result, guard_info = run_payment_attempt(
+                execute_store, attempt=attempt, timeout_seconds=store_task_timeout_seconds,
+                driver=driver, store_name=store_name, log=log, sheet_alias=sheet_alias,
+                guard=ads_recharge_guard, guard_context=guard_context, recharge_module=recharge_module,
+                default_ads_wallet_url=DEFAULT_ADS_WALLET_URL, run_with_timeout=_run_with_timeout,
+            )
+            status, message = result["status"], result["message"]
+            if not attempt.submitted and status == "failed" and _is_browser_session_error(message):
+                # Use the same pre-submit reopen policy for returned and raised errors.
+                raise RuntimeError(message)
+            recharge_amount = guard_info.get("recharge_amount") or 0
+            balance_before = guard_info.get("balance_before")
+            balance_after = result["balance_after"]
             duration_seconds = round((datetime.now() - start_at).total_seconds(), 1)
             record = {
                 "store_name": store_name,
@@ -1254,8 +1091,8 @@ def run_ads_recharge(
                 "recharge_amount": str(recharge_amount or 0),
                 "balance_before": str(balance_before) if balance_before is not None else None,
                 "balance_after": str(balance_after) if balance_after is not None else None,
-                "retry_balance_check": retry_balance_check,
-                "corrected_to_success": corrected_to_success,
+                "retry_balance_check": result["retry_balance_check"],
+                "corrected_to_success": result["corrected_to_success"],
                 "quota_reserved": bool(guard_info.get("quota_reserved")),
                 "started_at": start_at,
                 "ended_at": datetime.now(),
@@ -1290,8 +1127,6 @@ def run_ads_recharge(
                             success_log_sheet_names.add(success_sheet_name)
                 except Exception as success_log_exc:
                     log.warning(f"{store_name}: 成功充值登记失败: {success_log_exc}")
-            result["status"] = status
-            result["message"] = message
             return result
         except ads_recharge_guard.QuotaExceeded as exc:
             quota_stop_event.set()
@@ -1369,7 +1204,7 @@ def run_ads_recharge(
                     ads_recharge_guard.release_quota(reservation)
                 except Exception as release_exc:
                     log.error(f"{store_name}: 释放充值额度异常: {release_exc}")
-            if _is_browser_session_error(exc):
+            if not attempt.submitted and not attempt.expired and _is_browser_session_error(exc):
                 browser_session_failure_event.set()
                 attempt_index = int(getattr(driver, "_ziniao_attempt_index", 1) or 1)
                 max_reopen_attempts = int(getattr(driver, "_ziniao_max_reopen_attempts", 1) or 1)
@@ -1445,18 +1280,13 @@ def run_ads_recharge(
                 else:
                     sheet_shop_names: list[str] = []
                     recharge_plan = _get_recharge_plan_shop(log, pcfg, sheet_shop_names=sheet_shop_names)
-                    target_store_list, selected_sheet_aliases, sheet_recharge_amount_map = select_sheet_targets(
+                    target_store_list, selected_sheet_aliases, _ = select_sheet_targets(
                         log, browser_list, selected_browsers, recharge_plan, sheet_shop_names, SITE_CODE,
                     )
             elif recharge_mode == "custom":
                 target_store_list = _filter_custom_recharge_stores(log, browser_list, custom_recharge_items)
             else:
                 recharge_plan = _get_recharge_plan_shop(log, pcfg)
-                sheet_recharge_amount_map = {
-                    str(item.get("shop_name") or "").strip(): str(item.get("recharge_amount") or "").strip()
-                    for item in recharge_plan
-                    if str(item.get("shop_name") or "").strip()
-                }
                 target_store_list = _filter_super_browser_shop(log, browser_list, recharge_plan, store_names)
             raise_if_stopped(stop_event, message="已收到停止运行请求，已停止后续充值")
             if not target_store_list:

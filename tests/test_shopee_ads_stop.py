@@ -471,7 +471,10 @@ class OperatorServiceStopAndSafetyTests(unittest.TestCase):
 
                 stack.enter_context(patch.object(op_service, "LoadSuperBrowser", _FakeBrowserLoader))
 
-                def stop_before_payment(_driver, _store_name, _amount):
+                def stop_before_payment(_driver, _store_name, _amount, *, attempt=None):
+                    if site_code in {"id", "vn"}:
+                        self.assertIsInstance(attempt, impl_module.PaymentAttempt)
+                        self.assertFalse(attempt.submitted)
                     stop_event.set()
                     raise StopRequestedError(f"{_store_name}: 已收到停止运行请求，未提交支付")
 
@@ -536,6 +539,10 @@ class OperatorServiceStopAndSafetyTests(unittest.TestCase):
             stack.enter_context(patch.object(ads_recharge_guard, "confirm_quota", side_effect=lambda res: confirmed_quotas.append(res)))
 
             def fake_verify(**kwargs):
+                self.assertTrue(stop_event.is_set())
+                self.assertEqual(kwargs["balance_before"], Decimal("50000"))
+                self.assertEqual(kwargs["recharge_amount"], reservation.amount)
+                self.assertEqual(kwargs["site_code"], "id")
                 verified_stores.append(kwargs["store_name"])
                 return {
                     "status": "success",
@@ -568,7 +575,10 @@ class OperatorServiceStopAndSafetyTests(unittest.TestCase):
             stack.enter_context(patch.object(id_op, "LoadSuperBrowser", _FakeBrowserLoader))
 
             def fake_recharge_ads(_wdu, store_name, _amount):
-                # User clicks stop AFTER store 1 already clicked payment submit.
+                # Only the first store crosses the real submit boundary before stopping.
+                self.assertIsInstance(_wdu._ads_payment_attempt, id_impl.PaymentAttempt)
+                _wdu._ads_payment_attempt.before_click(store_name, _wdu.driver, _amount)
+                self.assertTrue(_wdu._ads_payment_attempt.submitted)
                 stop_event.set()
                 return True, f"支付成功！【{store_name}】"
 

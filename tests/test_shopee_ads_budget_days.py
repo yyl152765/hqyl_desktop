@@ -68,6 +68,30 @@ def sync(sheet, **options):
 
 
 class BudgetDaysTests(unittest.TestCase):
+    def test_competing_payment_during_collection_is_not_overwritten_by_error_handler(self):
+        for site in ("vn", "id"):
+            with self.subTest(site=site):
+                sheet = BudgetSheet(site)
+                original = sheet.safe_update_range
+
+                def concurrent_write(*args, number_format):
+                    original(*args, number_format=number_format)
+                    if args[-2] == "P3:P3":
+                        sheet.cells["R"] = "支付待核验：另一笔付款"
+
+                with patch.object(sheet, "safe_update_range", side_effect=concurrent_write):
+                    result = sync(sheet)
+                self.assertFalse(result["ready"])
+                self.assertEqual(sheet.cells["R"], "支付待核验：另一笔付款")
+                self.assertEqual(sheet.cells["D"], "")
+
+    def test_previous_day_success_still_allows_new_budget(self):
+        for site in ("vn", "id"):
+            with self.subTest(site=site):
+                sheet = BudgetSheet(site)
+                sheet.cells.update(Q="2000-01-01", R="余额复查确认支付成功！")
+                self.assertTrue(sync(sheet)["ready"])
+
     def test_days_drive_formula_local_budget_and_payment_decision(self):
         # Daily spend is 100475. At 14 days, 1406650 rounds to different site budgets.
         for site, days, digits, budget, recharge in (
