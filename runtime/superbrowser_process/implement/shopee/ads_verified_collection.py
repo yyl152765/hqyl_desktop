@@ -6,12 +6,13 @@ The caller supplies the configured document client and balance reader.
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
 
-from implement.shopee.ads_budget_guard import safe_write_ads_result, sync_verified_ads_budget
+from implement.shopee.ads_budget_guard import DEFAULT_BUDGET_DAYS, safe_write_ads_result, sync_verified_ads_budget
 from util.hqyl_runtime import resolve_output_directory
 from util.shopee_ads_money import parse_shopee_money
 
@@ -37,13 +38,14 @@ def write_ads_result(*, dtd, access_token, union_id, doc_id, sheet_name,
 
 
 def mark_ads_pending_review(*, store_name, site_code, dtd, doc_config,
-                            output_directory, log=None) -> None:
+                            output_directory, log=None, budget_days=DEFAULT_BUDGET_DAYS) -> None:
     """Best-effort invalidation when the wallet cannot be read at all."""
     try:
         sync_verified_ads_inputs(
             store_name=store_name, site_code=site_code, snapshot={}, balance=None,
             balance_text=None, dtd=dtd, doc_config=doc_config,
             output_directory=output_directory, collection_failure="WalletUnavailable",
+            budget_days=budget_days,
         )
     except (AdsDataValidationError, OSError) as exc:
         if log:
@@ -53,9 +55,10 @@ def mark_ads_pending_review(*, store_name, site_code, dtd, doc_config,
 def _evidence_path(output_directory: str, site_code: str) -> Path:
     if site_code not in ("id", "vn"):
         raise AdsDataValidationError("不支持的广告采集站点")
-    # Use the shared runtime markers; HQYL_CHROMEDRIVER_PATH is also a local
-    # driver setting and does not, by itself, identify a managed attempt.
-    root = resolve_output_directory(output_directory)
+    # A machine-wide ChromeDriver path alone does not mark a desktop task
+    # as managed. Keep every other executor marker and leave os.environ intact.
+    environment = {key: value for key, value in os.environ.items() if key.upper() != "HQYL_CHROMEDRIVER_PATH"}
+    root = resolve_output_directory(output_directory, environment=environment)
     folder = root / "ads_evidence"
     folder.mkdir(parents=True, exist_ok=True)
     return folder / f"{site_code}_{uuid4().hex}.json"
@@ -74,11 +77,12 @@ def _write_evidence(path: Path, value: dict) -> None:
 
 def sync_verified_ads_inputs(*, store_name, site_code, snapshot, balance,
                              balance_text, dtd, doc_config, output_directory,
-                             log=None, collection_failure=None, collection_error_type=None) -> tuple:
+                             log=None, collection_failure=None, collection_error_type=None,
+                             budget_days=DEFAULT_BUDGET_DAYS) -> tuple:
     """The only document synchronization entry for automatic ID/VN budgets."""
     evidence_path = _evidence_path(output_directory, site_code)
     audit = {
-        "store_name": store_name, "site_code": site_code,
+        "store_name": store_name, "site_code": site_code, "budget_days": budget_days,
         "snapshot": snapshot, "balance": balance, "balance_text": balance_text,
         "collection_failure": collection_failure,
         "collection_error_type": collection_error_type,
@@ -92,6 +96,7 @@ def sync_verified_ads_inputs(*, store_name, site_code, snapshot, balance,
             doc_id=doc_config["config_doc_id"], sheet_name=doc_config["config_sheet"],
             site_code=site_code, store_name=store_name, expense_snapshot=snapshot,
             balance=balance, balance_text=balance_text, collection_failure=collection_failure,
+            budget_days=budget_days,
         )
     except Exception as exc:
         audit["sync_failure"] = type(exc).__name__
@@ -109,6 +114,7 @@ def sync_verified_ads_inputs(*, store_name, site_code, snapshot, balance,
             doc_id=doc_config["config_doc_id"], sheet_name=doc_config["config_sheet"],
             site_code=site_code, store_name=store_name, expense_snapshot={},
             balance=None, balance_text=None, collection_failure="EvidenceUnavailable",
+            budget_days=budget_days,
         )
         raise AdsDataValidationError(f"{store_name}: 采集证据无法保存，停止自动充值。") from None
     if collection_failure or not result.get("ready"):
@@ -116,7 +122,7 @@ def sync_verified_ads_inputs(*, store_name, site_code, snapshot, balance,
         message = "；".join(str(reason) for reason in reasons)
         raise AdsDataValidationError(f"{store_name}: 待核验，停止自动充值：{message}")
     if log:
-        log.info(f"{store_name}: 七天消耗和预算校验通过，证据={evidence_path.name}")
+        log.info(f"{store_name}: 七天消耗和{budget_days}天预算校验通过，证据={evidence_path.name}")
     return (
         result["is_recharge"], result.get("recharge_amount"), token, union_id,
         doc_config["config_doc_id"], doc_config["config_sheet"], result["row"],
@@ -127,7 +133,7 @@ def prepare_verified_ads_budget(
     *, webdriver_util, store_name: str, site_code: str,
     date_input_xpath, amount_xpath: str, read_balance,
     dtd, doc_config: dict, output_directory: str, log=None,
-    collector=None,
+    collector=None, budget_days: int = DEFAULT_BUDGET_DAYS,
 ) -> tuple:
     """Collect once, persist evidence, then reconcile the sheet before payment.
 
@@ -175,4 +181,5 @@ def prepare_verified_ads_budget(
         balance=balance, balance_text=balance_text, dtd=dtd,
         doc_config=doc_config, output_directory=output_directory,
         log=log, collection_failure=collection_failure, collection_error_type=collection_error_type,
+        budget_days=budget_days,
     )

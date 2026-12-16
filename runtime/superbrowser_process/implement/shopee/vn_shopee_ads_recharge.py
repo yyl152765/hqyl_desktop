@@ -37,6 +37,7 @@ from util.yingdao_util import append_txt, create_directory, create_txt, read_txt
 from util import dingtalk_doc_api as dtd
 from util.shopee_ads_money import parse_shopee_money, ShopeeMoneyParseError
 from util.stop_control import raise_if_stopped, sleep_or_stop
+from implement.shopee.ads_budget_guard import DEFAULT_BUDGET_DAYS
 from implement.shopee.ads_verified_collection import (
     AdsDataValidationError, mark_ads_pending_review,
     prepare_verified_ads_budget, sync_verified_ads_inputs, write_ads_result,
@@ -210,14 +211,15 @@ def _ensure_login(webdriver_util, store_name):
 
     return shopee_check_and_login_version1(webdriver_util, timeout=5)
 
-def ansy_dingtalk_doc(ads_credit, sales, shop_name, *, expense_snapshot=None, balance_text=None):
+def ansy_dingtalk_doc(ads_credit, sales, shop_name, *, expense_snapshot=None, balance_text=None,
+                     budget_days=DEFAULT_BUDGET_DAYS):
     """Compatibility entry: an unverified amount can no longer authorize payment."""
     if not expense_snapshot or expense_snapshot.get("amount") != sales:
         raise AdsDataValidationError("缺少经过校验的七天广告采集快照")
     return sync_verified_ads_inputs(
         store_name=shop_name, site_code=SITE_CODE, snapshot=expense_snapshot,
         balance=ads_credit, balance_text=balance_text, dtd=dtd,
-        doc_config=doc_config, output_directory=output_directory, log=log,
+        doc_config=doc_config, output_directory=output_directory, log=log, budget_days=budget_days,
     )
 
 
@@ -1389,7 +1391,8 @@ def recharge_ads(webdriver_util:WebdriverUtil,store_name,recharge_amount):
 
 
 
-def vn_shopee_ads_recharge(driver, store_name: str, output_path: str = ""):
+def vn_shopee_ads_recharge(driver, store_name: str, output_path: str = "", *,
+                           budget_days: int = DEFAULT_BUDGET_DAYS):
     log.info(f"正在处理店铺: {store_name}")
     _check_stop(store_name, driver)
     webdriver_util = WebdriverUtil(driver)
@@ -1412,7 +1415,7 @@ def vn_shopee_ads_recharge(driver, store_name: str, output_path: str = ""):
         if ads_credit_error:
             mark_ads_pending_review(
                 store_name=store_name, site_code=SITE_CODE, dtd=dtd,
-                doc_config=doc_config, output_directory=output_directory, log=log,
+                doc_config=doc_config, output_directory=output_directory, log=log, budget_days=budget_days,
             )
             _write_error(store_name, ads_credit_error)
             return {"status": "failed", "message": ads_credit_error}
@@ -1423,7 +1426,7 @@ def vn_shopee_ads_recharge(driver, store_name: str, output_path: str = ""):
                 webdriver_util=webdriver_util, store_name=store_name, site_code=SITE_CODE,
                 date_input_xpath=DATE_INPUT, amount_xpath=SALES_XPATH,
                 read_balance=_wait_for_ads_credit, dtd=dtd, doc_config=doc_config,
-                output_directory=output_directory, log=log,
+                output_directory=output_directory, log=log, budget_days=budget_days,
             )
         except (AdsDataValidationError, OSError) as exc:
             message = str(exc) if isinstance(exc, AdsDataValidationError) else f"{store_name}: 采集证据无法保存，停止自动充值。"
@@ -1463,7 +1466,7 @@ def vn_shopee_ads_recharge(driver, store_name: str, output_path: str = ""):
         if ads_credit_error:
             mark_ads_pending_review(
                 store_name=store_name, site_code=SITE_CODE, dtd=dtd,
-                doc_config=doc_config, output_directory=output_directory, log=log,
+                doc_config=doc_config, output_directory=output_directory, log=log, budget_days=budget_days,
             )
             _write_error(store_name, ads_credit_error)
             return {"status": "failed", "message": ads_credit_error}
@@ -1474,7 +1477,7 @@ def vn_shopee_ads_recharge(driver, store_name: str, output_path: str = ""):
                 webdriver_util=webdriver_util, store_name=store_name, site_code=SITE_CODE,
                 date_input_xpath=DATE_INPUT, amount_xpath=SALES_XPATH,
                 read_balance=_wait_for_ads_credit, dtd=dtd, doc_config=doc_config,
-                output_directory=output_directory, log=log,
+                output_directory=output_directory, log=log, budget_days=budget_days,
             )
         except (AdsDataValidationError, OSError) as exc:
             message = str(exc) if isinstance(exc, AdsDataValidationError) else f"{store_name}: 采集证据无法保存，停止自动充值。"

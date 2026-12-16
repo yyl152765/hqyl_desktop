@@ -127,6 +127,7 @@ from backend.services.echotik_collector import (
     validate_echotik_payload,
 )
 from backend.services.shopee_ads_recharge import (
+    get_budget_days_by_site,
     get_site_options_list,
     resolve_runtime_paths,
     run_shopee_ads_recharge,
@@ -201,7 +202,7 @@ from backend.update_service import (
 )
 
 
-APP_VERSION = "1.0.43"
+APP_VERSION = "1.0.44"
 APP_NAME = "寰球云联自动化平台"
 
 
@@ -1904,6 +1905,7 @@ class AppBridge:
         return {
             "ok": True,
             "sites": sites,
+            "budget_days_by_site": get_budget_days_by_site(),
             "client_path": paths.get("client_path", ""),
             "webdriver_path": paths.get("webdriver_path", ""),
         }

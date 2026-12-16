@@ -28,6 +28,7 @@ _bootstrap_local_site_packages()
 import yaml
 
 from implement.shopee import vn_shopee_ads_recharge as recharge_module
+from implement.shopee.ads_budget_guard import DEFAULT_BUDGET_DAYS, parse_budget_days
 from main.super_browser_desktop import LoadSuperBrowser
 from main.shopee import ads_recharge_guard
 from main.shopee.ads_store_execution_lock import (
@@ -120,6 +121,7 @@ DEFAULT_PROCESS_CONFIG = {
         "store_names": [],
         "sync_database": True,
         "recharge_mode": "sheet",
+        "budget_days": DEFAULT_BUDGET_DAYS,
         "custom_recharge_amount": "",
         "custom_recharge_items": [],
         "max_concurrent_stores": DEFAULT_MAX_CONCURRENT_STORES,
@@ -160,6 +162,7 @@ class AdsRechargeSettings:
     send_notifications: bool = False
     enable_quota_limit: bool = True
     selected_stores: list[dict] | None = None
+    budget_days: int = DEFAULT_BUDGET_DAYS
 
 
 @dataclass
@@ -478,6 +481,7 @@ def build_settings_from_config(pcfg: dict, cfg: dict | None = None) -> AdsRechar
         webdriver_path=str(browser_cfg.get("webdriver_path", "") or ""),
         sync_database=bool(pcfg.get("operator", {}).get("sync_database", True)),
         recharge_mode=str(pcfg.get("operator", {}).get("recharge_mode", "sheet") or "sheet"),
+        budget_days=parse_budget_days(pcfg.get("operator", {}).get("budget_days", DEFAULT_BUDGET_DAYS)),
         custom_recharge_amount=str(pcfg.get("operator", {}).get("custom_recharge_amount", "") or ""),
         custom_recharge_items=parse_custom_recharge_items(pcfg.get("operator", {}).get("custom_recharge_items", [])),
         max_concurrent_stores=normalize_max_concurrent_stores(
@@ -496,7 +500,7 @@ def _merge_settings_into_config(config: dict, settings: AdsRechargeSettings) -> 
     merged = dict(config or {})
     merged.setdefault("ziniao", {}).setdefault("user_info", {})
     merged.setdefault("ziniao", {}).setdefault("browser", {})
-    merged.setdefault("operator", {})
+    merged["operator"] = dict(merged.get("operator", {}))
 
     doc_credentials = getattr(settings, "dingtalk_doc_credentials", {})
     if isinstance(doc_credentials, dict):
@@ -514,6 +518,8 @@ def _merge_settings_into_config(config: dict, settings: AdsRechargeSettings) -> 
     merged["operator"]["store_names"] = list(settings.store_names)
     merged["operator"]["sync_database"] = bool(settings.sync_database)
     merged["operator"]["recharge_mode"] = settings.recharge_mode
+    if settings.recharge_mode == "sheet":
+        merged["operator"]["budget_days"] = parse_budget_days(settings.budget_days)
     merged["operator"]["custom_recharge_amount"] = str(settings.custom_recharge_amount or "").strip()
     merged["operator"]["custom_recharge_items"] = list(settings.custom_recharge_items)
     max_concurrent_stores = normalize_max_concurrent_stores(settings.max_concurrent_stores)
@@ -1029,6 +1035,7 @@ def run_ads_recharge(
     recipient_names = [name.strip() for name in str(doc_config.get("recipient_names", "")).split(",") if name.strip()]
     store_names = parse_store_names(pcfg.get("operator", {}).get("store_names", []))
     recharge_mode = str(pcfg.get("operator", {}).get("recharge_mode", "sheet") or "sheet")
+    budget_days = pcfg["operator"].get("budget_days", DEFAULT_BUDGET_DAYS)
     custom_recharge_amount = str(pcfg.get("operator", {}).get("custom_recharge_amount", "") or "").strip()
     custom_recharge_items = parse_custom_recharge_items(pcfg.get("operator", {}).get("custom_recharge_items", []))
     selected_stores = getattr(effective_settings, "selected_stores", None)
@@ -1153,7 +1160,9 @@ def run_ads_recharge(
                     result = _run_with_timeout(
                         lambda: run_with_sheet_alias(
                             selected_sheet_aliases[store_name.strip()] if selected_stores is not None else None,
-                            lambda: recharge_module.vn_shopee_ads_recharge(driver, store_name, output_path),
+                            lambda: recharge_module.vn_shopee_ads_recharge(
+                                driver, store_name, output_path, budget_days=budget_days,
+                            ),
                         ),
                         store_task_timeout_seconds,
                         f"{store_name}: 单店铺任务超过 {store_task_timeout_seconds} 秒未结束，按失败处理并触发余额复查",

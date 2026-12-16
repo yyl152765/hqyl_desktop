@@ -18,6 +18,7 @@ from util.shopee_ads_store_selection import selected_sheet_alias
 
 
 SITE_TIMEZONE = timezone(timedelta(hours=7))
+DEFAULT_BUDGET_DAYS = 10
 MAX_SNAPSHOT_AGE = timedelta(minutes=10)
 MAX_CLOCK_SKEW = timedelta(seconds=30)
 READBACK_ATTEMPTS = 5
@@ -29,6 +30,17 @@ _NUMBER = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
 
 class AdsBudgetValidationError(ValueError):
     """A safe, actionable explanation for withholding automatic payment."""
+
+
+def parse_budget_days(value: object) -> int:
+    """Accept only positive integers the desktop form can represent exactly."""
+    if isinstance(value, str):
+        digits = value.strip().lstrip("0")
+        if digits.isascii() and digits.isdecimal() and len(digits) <= 16:
+            value = int(digits)
+    if type(value) is not int or not 1 <= value <= 2**53 - 1:
+        raise AdsBudgetValidationError("预算天数必须是正整数")
+    return value
 
 
 def _now() -> datetime:
@@ -97,7 +109,7 @@ def _timestamp(value, field: str) -> datetime:
     return result
 
 
-def _snapshot(snapshot, balance, balance_text, site: str, expected_store_name: str) -> dict:
+def _snapshot(snapshot, balance, balance_text, site: str, expected_store_name: str, *, budget_days: int) -> dict:
     if not isinstance(snapshot, Mapping) or not snapshot:
         raise AdsBudgetValidationError("缺少经过校验的消耗快照")
     currency, rounding = _SITES[site]
@@ -137,7 +149,9 @@ def _snapshot(snapshot, balance, balance_text, site: str, expected_store_name: s
     if actual_balance != _money(raw_balance, site, "广告余额原文"):
         raise AdsBudgetValidationError("余额原文与余额金额不一致")
     daily = amount / Decimal(7)
-    budget = (daily * 10).quantize(Decimal(1).scaleb(-rounding), rounding=ROUND_HALF_UP)
+    budget = (daily * budget_days).quantize(Decimal(1).scaleb(-rounding), rounding=ROUND_HALF_UP)
+    if budget > 2**53 - 1:
+        raise AdsBudgetValidationError("广告预算超过表格可精确表示的整数范围")
     signed_recharge = (budget - actual_balance).quantize(Decimal("1E4"), rounding=ROUND_HALF_UP)
     return {
         "amount": amount,
@@ -169,6 +183,7 @@ def _recharge_formula_matches(value, row_number: int) -> bool:
 def sync_verified_ads_budget(
     *, dtd, access_token, union_id, doc_id, sheet_name, site_code,
     store_name, expense_snapshot, balance, balance_text=None, collection_failure=None,
+    budget_days: int = DEFAULT_BUDGET_DAYS,
 ) -> dict:
     """Write verified inputs and release only a fully reconciled automatic plan.
 
@@ -212,6 +227,8 @@ def sync_verified_ads_budget(
     try:
         if site not in _SITES:
             raise AdsBudgetValidationError("只支持越南和印尼广告预算")
+        budget_days = parse_budget_days(budget_days)
+        result["audit"]["budget_days"] = budget_days
         tokens = _name_tokens(store_name)
         total_rows = dtd.get_sheet_row_count(*credentials)
         if isinstance(total_rows, bool) or not isinstance(total_rows, int) or total_rows < 2:
@@ -251,9 +268,10 @@ def sync_verified_ads_budget(
                 "EvidenceUnavailable": "采集证据无法保存，禁止自动充值",
             }.get(collection_failure, "广告数据采集失败，未取得有效快照")
             raise AdsBudgetValidationError(reason)
-        plan = _snapshot(expense_snapshot, balance, balance_text, site, matched_name)
+        plan = _snapshot(expense_snapshot, balance, balance_text, site, matched_name, budget_days=budget_days)
         daily_formula = f"=D{row_number}/7"
-        budget_formula = f"=ROUND(E{row_number}*10,{plan['rounding']})"
+        budget_formula = f"=ROUND(E{row_number}*{budget_days},{plan['rounding']})"
+        budget_label = f"{budget_days}天预算"
         result.update(local_budget=int(plan["budget"]), expected_recharge=int(plan["recharge"]))
         result["audit"].update({
             "store_name": matched_name, "site_code": site, "currency": plan["currency"],
@@ -282,8 +300,8 @@ def sync_verified_ads_budget(
             assert_identity(checked)
             checked_formulas = current_row("formulas")
             if _formula(checked_formulas[4]) != daily_formula or _formula(checked_formulas[5]) != budget_formula:
-                raise AdsBudgetValidationError("七天日均或十天预算公式读回不一致")
-            for column, expected, label in ((3, plan["amount"], "七天消耗"), (5, plan["budget"], "十天预算"), (13, plan["balance"], "广告余额")):
+                raise AdsBudgetValidationError(f"七天日均或{budget_label}公式读回不一致")
+            for column, expected, label in ((3, plan["amount"], "七天消耗"), (5, plan["budget"], budget_label), (13, plan["balance"], "广告余额")):
                 if _sheet_number(checked[column], label) != expected:
                     raise AdsBudgetValidationError(f"{label}写入读回或重新计算未完成")
             if abs(_sheet_number(checked[4], "日均消耗") - plan["daily"]) > max(Decimal("0.000001"), abs(plan["daily"]) * Decimal("1E-12")):
@@ -313,15 +331,15 @@ def sync_verified_ads_budget(
             raise AdsBudgetValidationError("O列存在人工充值金额或缺少公式，需显式人工审核后才可付款")
         # Revalidate age after all remote sheet operations and re-read after
         # changing P: a partial write or concurrent manual edit cannot pay.
-        _snapshot(expense_snapshot, balance, balance_text, site, matched_name)
+        _snapshot(expense_snapshot, balance, balance_text, site, matched_name, budget_days=budget_days)
         status = "需充值" if plan["recharge"] > 0 else "无需充值"
-        summary = f"已核验：{plan['start_date']}至{plan['end_date']} GMT+7；七天消耗{plan['amount']} {plan['currency']}；十天预算{int(plan['budget'])}"
+        summary = f"已核验：{plan['start_date']}至{plan['end_date']} GMT+7；七天消耗{plan['amount']} {plan['currency']}；{budget_label}{int(plan['budget'])}"
         write(f"R{row_number}:R{row_number}", [[summary]])
         write(f"P{row_number}:P{row_number}", [[status]])
         final = reconcile()
         if final[15] != status:
             raise AdsBudgetValidationError("充值放行状态写入读回不一致")
-        _snapshot(expense_snapshot, balance, balance_text, site, matched_name)
+        _snapshot(expense_snapshot, balance, balance_text, site, matched_name, budget_days=budget_days)
         result.update(ready=True, needs_review=False, status=status, is_recharge=plan["recharge"] > 0, recharge_amount=int(plan["recharge"]))
     except AdsBudgetValidationError as exc:
         result["reasons"].append(str(exc))

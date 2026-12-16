@@ -11,9 +11,30 @@
   let catalogRevision = 0;
   let activeAccountId = "";
   const selectedAmounts = new Map();
+  const budgetDaysBySite = new Map();
 
   const usesCatalog = () => $("shopeeAdsStoreSource").value === "catalog";
   const customAmount = () => $("shopeeAdsMode").value === "custom";
+  const usesBudgetDays = () => $("shopeeAdsMode").value === "sheet" && budgetDaysBySite.has($("shopeeAdsSite").value);
+
+  function updateBudgetField() {
+    const visible = usesBudgetDays();
+    $("shopeeAdsBudgetField").hidden = !visible;
+    $("shopeeAdsStoreSourceField").classList.toggle("store-field", !visible);
+    const input = $("shopeeAdsBudgetDays");
+    input.disabled = taskRunning || !visible;
+    if (visible) input.value = budgetDaysBySite.get($("shopeeAdsSite").value);
+  }
+
+  function validateBudgetDays() {
+    if (!usesBudgetDays()) return true;
+    const input = $("shopeeAdsBudgetDays");
+    const days = Number(input.value);
+    if (/^\d+$/.test(input.value) && Number.isSafeInteger(days) && days > 0) return true;
+    HQYL.showToast("预算天数请输入正整数");
+    input.focus();
+    return false;
+  }
 
   function updateStopButton() {
     const button = $("shopeeAdsStopBtn");
@@ -189,6 +210,7 @@
       username: account ? account.username : "",
       password: "",
       recharge_mode: $("shopeeAdsMode").value,
+      ...(usesBudgetDays() ? { budget_days: Number($("shopeeAdsBudgetDays").value) } : {}),
       ...catalogInput,
       max_concurrent_stores: $("shopeeAdsConcurrent").value,
       payment_wait_seconds: $("shopeeAdsPaymentWait").value,
@@ -200,7 +222,7 @@
   }
 
   async function runRecharge() {
-    if ($("shopeeAdsRunBtn").disabled) return;
+    if ($("shopeeAdsRunBtn").disabled || !validateBudgetDays()) return;
     const account = HQYL.activeAccount("ziniao");
     if (!account) {
       HQYL.openAccountDialog("ziniao", runRecharge);
@@ -231,6 +253,7 @@
   }
 
   async function saveConfig() {
+    if (!validateBudgetDays()) return;
     try {
       const result = await HQYL.api().save_shopee_ads_config(payload(HQYL.activeAccount("ziniao")));
       if (!result.ok) throw new Error(result.error || "配置保存失败");
@@ -245,6 +268,10 @@
       const result = await HQYL.api().get_shopee_ads_info();
       if (!result.ok) throw new Error(result.error || "运行路径加载失败");
       renderSites(result.sites || []);
+      for (const site of ["vn", "id"]) {
+        if (!budgetDaysBySite.has(site)) budgetDaysBySite.set(site, result.budget_days_by_site?.[site] ?? 10);
+      }
+      updateBudgetField();
       $("shopeeAdsClientPath").value = result.client_path || "";
       $("shopeeAdsDriverPath").value = result.webdriver_path || "";
       if (showMessage) HQYL.showToast("路径已刷新");
@@ -273,10 +300,17 @@
       $("shopeeAdsForm").addEventListener("submit", (event) => { event.preventDefault(); runRecharge(); });
       $("shopeeAdsStopBtn").addEventListener("click", stopRecharge);
       $("shopeeAdsMode").addEventListener("change", () => {
+        updateBudgetField();
         updateStoreInputHint();
         renderPicker();
       });
-      $("shopeeAdsSite").addEventListener("change", resetPicker);
+      $("shopeeAdsSite").addEventListener("change", () => {
+        updateBudgetField();
+        resetPicker();
+      });
+      $("shopeeAdsBudgetDays").addEventListener("input", (event) => {
+        budgetDaysBySite.set($("shopeeAdsSite").value, event.target.value);
+      });
       $("shopeeAdsStoreSource").addEventListener("change", updateStoreSource);
       $("shopeeAdsListStoresBtn").addEventListener("click", loadStores);
       $("shopeeAdsStoreSearch").addEventListener("input", renderPicker);
@@ -309,6 +343,7 @@
     },
     setRunning(running) {
       taskRunning = Boolean(running);
+      $("shopeeAdsBudgetDays").disabled = taskRunning || !usesBudgetDays();
       ["shopeeAdsSite", "shopeeAdsMode", "shopeeAdsStoreSource", "shopeeAdsStores", "shopeeAdsSaveBtn", "shopeeAdsRefreshBtn", "chooseClientPathBtn", "chooseDriverPathBtn", "shopeeAdsPaymentCardType", "shopeeAdsSmsMode"].forEach((id) => { $(id).disabled = running; });
       $("shopeeAdsStoreList").querySelectorAll("input").forEach((input) => {
         input.disabled = running || input.hidden;

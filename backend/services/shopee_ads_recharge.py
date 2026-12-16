@@ -39,6 +39,7 @@ SITE_OPTIONS: tuple[ShopeeAdsSite, ...] = (
 )
 
 SITE_BY_CODE: dict[str, ShopeeAdsSite] = {s.code: s for s in SITE_OPTIONS}
+BUDGET_DAY_SITES = ("id", "vn")
 
 _STORE_COUNTRY_MARKERS = {
     "id": r"印尼|印度尼西亚|indonesia|(?<![a-z])id(?![a-z])",
@@ -132,6 +133,7 @@ class ShopeeAdsRechargeQuery:
     client_path: str = ""
     webdriver_path: str = ""
     selected_stores: tuple[dict[str, str], ...] = ()
+    budget_days: int | None = None
 
 
 @dataclass(frozen=True)
@@ -285,11 +287,18 @@ def _parse_store_selection(
     return tuple(selected), custom_items
 
 
+def _sheet_budget_days(options: dict[str, Any]) -> int:
+    _ensure_superbrowser_path()
+    from implement.shopee.ads_budget_guard import DEFAULT_BUDGET_DAYS, parse_budget_days
+
+    return parse_budget_days(options.get("budget_days", DEFAULT_BUDGET_DAYS))
+
+
 def validate_shopee_ads_payload(payload: dict[str, Any]) -> ShopeeAdsRechargeQuery:
     """校验前端传来的充值参数，返回不可变 Query 对象。"""
     site_code = str(payload.get("site_code") or "").strip()
     if not site_code or site_code not in SITE_BY_CODE:
-        raise ValueError(f"请选择充值站点")
+        raise ValueError("请选择充值站点")
 
     company = str(payload.get("company") or "").strip()
     username = str(payload.get("username") or "").strip()
@@ -302,6 +311,10 @@ def validate_shopee_ads_payload(payload: dict[str, Any]) -> ShopeeAdsRechargeQue
     recharge_mode = str(payload.get("recharge_mode") or "sheet").strip()
     if recharge_mode not in ("sheet", "custom"):
         recharge_mode = "sheet"
+
+    budget_days = None
+    if site_code in BUDGET_DAY_SITES and recharge_mode == "sheet":
+        budget_days = _sheet_budget_days(payload)
 
     raw_stores = payload.get("store_names")
     raw_custom = payload.get("custom_recharge_items")
@@ -362,6 +375,7 @@ def validate_shopee_ads_payload(payload: dict[str, Any]) -> ShopeeAdsRechargeQue
         client_path=client_path,
         webdriver_path=webdriver_path,
         selected_stores=selected_stores,
+        budget_days=budget_days,
     )
 
 
@@ -411,7 +425,7 @@ def run_shopee_ads_recharge(
         _emit(progress, "已收到停止运行请求，任务已停止（尚未开始充值）")
         return _stopped_result()
 
-    _emit(progress, f"正在构建运行配置...")
+    _emit(progress, "正在构建运行配置...")
 
     dingtalk_doc_credentials = desktop_dingtalk_doc_credentials()
     validate_sheet_dingtalk_credentials(job.recharge_mode, dingtalk_doc_credentials)
@@ -436,6 +450,10 @@ def run_shopee_ads_recharge(
     )
     setattr(settings, "payment_card_type", job.payment_card_type)
     setattr(settings, "sms_verification_required", job.sms_verification_required)
+    if job.site_code in BUDGET_DAY_SITES and job.recharge_mode == "sheet":
+        if job.budget_days is not None:
+            settings.budget_days = job.budget_days
+        _emit(progress, f"按近 7 天日均消耗计算 {settings.budget_days} 天广告预算")
     if job.selected_stores:
         setattr(settings, "selected_stores", [dict(store) for store in job.selected_stores])
     setattr(settings, "dingtalk_doc_credentials", dingtalk_doc_credentials)
@@ -501,6 +519,18 @@ def get_site_options_list() -> list[dict[str, str]]:
     return [{"code": s.code, "name": s.name, "label": s.label} for s in SITE_OPTIONS]
 
 
+def get_budget_days_by_site() -> dict[str, int]:
+    days = {}
+    for site in BUDGET_DAY_SITES:
+        try:
+            pcfg, _, _ = get_site_module(site).load_runtime_configs()
+            days[site] = _sheet_budget_days(pcfg.get("operator", {}))
+        except (ImportError, OSError, TypeError, ValueError, AttributeError):
+            # A broken preference for one site must not disable the other sites.
+            continue
+    return days
+
+
 def resolve_runtime_paths(site_code: str) -> dict[str, str]:
     """解析紫鸟客户端和驱动路径。"""
     try:
@@ -562,5 +592,7 @@ def save_site_config(site_code: str, payload: dict[str, Any]) -> str:
     )
     setattr(settings, "payment_card_type", normalize_payment_card_type(payload.get("payment_card_type")))
     setattr(settings, "sms_verification_required", bool(payload.get("sms_verification_required", False)))
+    if site_code in BUDGET_DAY_SITES and recharge_mode == "sheet":
+        settings.budget_days = _sheet_budget_days(payload)
 
     return module.save_settings_to_config(settings)

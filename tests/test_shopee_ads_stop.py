@@ -622,6 +622,70 @@ class ShopeeAdsFrontendStopBrowserTests(unittest.TestCase):
         self.page = self.context.new_page()
         self.page.set_default_timeout(5000)
 
+    def test_budget_days_are_independent_for_vietnam_and_indonesia_sheet_mode(self):
+        self.page.goto(self.base_url + "shopee-ads.html?preview=1&account=ziniao")
+        self.page.evaluate("""() => {
+            const api = window.pywebview.api;
+            const info = api.get_shopee_ads_info;
+            api.get_shopee_ads_info = async () => ({ ...await info(), budget_days_by_site: {vn: 18, id: 20} });
+            window.saves = [];
+            api.save_shopee_ads_config = async (payload) => { window.saves.push(payload); return {ok: true}; };
+            const start = api.start_shopee_ads_recharge;
+            api.start_shopee_ads_recharge = async (payload) => {
+                window.runPayload = payload;
+                await new Promise(resolve => { window.finishStart = resolve; });
+                return start(payload);
+            };
+        }""")
+        days = self.page.get_by_label("预算天数", exact=True)
+        site = self.page.locator("#shopeeAdsSite")
+        save = self.page.locator("#shopeeAdsSaveBtn")
+        site.select_option("id")
+        expect(days).to_have_value("10")
+        days.fill("14")
+        site.select_option("vn")
+        expect(days).to_have_value("10")
+        days.fill("7")
+        self.page.click("#shopeeAdsRefreshBtn")
+        expect(days).to_have_value("7")
+        save.click()
+        self.assertEqual(self.page.evaluate("window.saves[0].budget_days"), 7)
+        self.page.select_option("#shopeeAdsMode", "custom")
+        expect(days).to_be_hidden()
+        expect(days).to_be_disabled()
+        save.click()
+        self.page.select_option("#shopeeAdsMode", "sheet")
+        expect(days).to_have_value("7")
+        site.select_option("th")
+        expect(days).to_be_hidden()
+        save.click()
+        self.assertEqual(self.page.evaluate("window.saves.map(p => 'budget_days' in p)"), [True, False, False])
+        site.select_option("id")
+        expect(days).to_have_value("14")
+        self.page.fill("#shopeeAdsStores", "示例仓发印尼001")
+        self.page.click("#shopeeAdsRunBtn")
+        self.assertEqual(self.page.evaluate("window.runPayload.budget_days"), 14)
+        expect(days).to_be_disabled()
+        self.page.evaluate("window.finishStart()")
+        expect(self.page.locator("#taskBadge")).to_have_text("已完成")
+        expect(days).to_be_enabled()
+
+    def test_invalid_budget_days_block_save_and_start(self):
+        self.page.goto(self.base_url + "shopee-ads.html?preview=1&account=ziniao")
+        self.page.evaluate("""() => {
+            window.calls = 0;
+            window.pywebview.api.save_shopee_ads_config = window.pywebview.api.start_shopee_ads_recharge =
+                async () => { window.calls++; return {ok: false}; };
+        }""")
+        self.page.select_option("#shopeeAdsSite", "vn")
+        self.page.fill("#shopeeAdsStores", "示例仓发越南001")
+        for value in ("", "0", "-1", "1.5", "1e2", "9007199254740992"):
+            with self.subTest(value=value):
+                self.page.fill("#shopeeAdsBudgetDays", value)
+                self.page.click("#shopeeAdsSaveBtn")
+                self.page.click("#shopeeAdsRunBtn")
+                self.assertEqual(self.page.evaluate("window.calls"), 0)
+
     def test_stop_button_lifecycle_in_shopee_ads_page(self):
         self.page.goto(self.base_url + "shopee-ads.html?preview=1&account=ziniao")
         run_btn = self.page.locator("#shopeeAdsRunBtn")

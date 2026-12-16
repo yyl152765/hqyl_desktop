@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "runtime" / "superbrowser_process"))
 from implement.shopee import ads_verified_collection as collection
 from implement.shopee import id_shopee_ads_recharge as id_site
 from implement.shopee import vn_shopee_ads_recharge as vn_site
+from util.hqyl_runtime import HqylRuntimeError
 
 
 class VerifiedCollectionTests(unittest.TestCase):
@@ -43,11 +44,12 @@ class VerifiedCollectionTests(unittest.TestCase):
     def test_one_validated_snapshot_and_later_balance_are_forwarded_without_reparse(self):
         guard_result = {"ready": True, "is_recharge": True, "recharge_amount": 8450000, "row": 56}
         with patch.object(collection, "sync_verified_ads_budget", return_value=guard_result) as sync:
-            result = collection.prepare_verified_ads_budget(**self.options)
+            result = collection.prepare_verified_ads_budget(**self.options, budget_days=14)
         self.assertEqual(result[:2], (True, 8450000))
         self.options["collector"].assert_called_once()
         self.balance_reader.assert_called_once()
         forwarded = sync.call_args.kwargs
+        self.assertEqual(forwarded["budget_days"], 14)
         self.assertEqual(forwarded["expense_snapshot"]["amount"], Decimal(6471781))
         self.assertIn("balance_captured_at", forwarded["expense_snapshot"])
         self.assertEqual(forwarded["balance"], Decimal(790329))
@@ -57,6 +59,7 @@ class VerifiedCollectionTests(unittest.TestCase):
         for secret in ("private-key", "private-token", "private-secret"):
             self.assertNotIn(secret, text)
         self.assertTrue(json.loads(text)["budget_check"]["ready"])
+        self.assertEqual(json.loads(text)["budget_days"], 14)
 
     def test_collection_failure_still_invalidates_sheet_without_zero_substitution(self):
         self.options["collector"].side_effect = RuntimeError("private browser details")
@@ -95,6 +98,17 @@ class VerifiedCollectionTests(unittest.TestCase):
             with self.assertRaises(collection.AdsDataValidationError):
                 collection.prepare_verified_ads_budget(**self.options)
         self.assertEqual(sync.call_args.kwargs["collection_failure"], "BalanceUnavailable")
+
+    def test_machine_driver_path_alone_allows_local_budget_evidence(self):
+        with patch.dict(os.environ, {"HQYL_CHROMEDRIVER_PATH": "local-driver"}):
+            path = collection._evidence_path(self.temp.name, "id")
+            self.assertEqual(path.parent, Path(self.temp.name).resolve() / "ads_evidence")
+            self.assertEqual(os.environ["HQYL_CHROMEDRIVER_PATH"], "local-driver")
+
+    def test_driver_path_and_managed_marker_still_require_managed_output(self):
+        with patch.dict(os.environ, {"HQYL_CHROMEDRIVER_PATH": "driver", "HQYL_ATTEMPT_ID": "test"}):
+            with self.assertRaisesRegex(HqylRuntimeError, "HQYL_OUTPUT_DIR"):
+                collection._evidence_path(self.temp.name, "vn")
 
     def test_hqyl_output_cannot_be_redirected_to_local_default(self):
         managed = Path(self.temp.name) / "managed"
@@ -150,11 +164,12 @@ class SiteIntegrationTests(unittest.TestCase):
                     patch.object(site, "close_alert"),
                     patch.object(site.time, "sleep"),
                     patch.object(site, "_wait_for_ads_credit", return_value=(object(), 100, None)),
-                    patch.object(site, "prepare_verified_ads_budget", side_effect=collection.AdsDataValidationError("待核验")),
+                    patch.object(site, "prepare_verified_ads_budget", side_effect=collection.AdsDataValidationError("待核验")) as prepare,
                     patch.object(site, "_write_error"),
                     patch.object(site, "recharge_ads") as pay,
                 ):
-                    result = getattr(site, f"{site.SITE_CODE}_shopee_ads_recharge")(object(), name)
+                    result = getattr(site, f"{site.SITE_CODE}_shopee_ads_recharge")(object(), name, budget_days=7)
+                self.assertEqual(prepare.call_args.kwargs["budget_days"], 7)
                 self.assertEqual(result["status"], "failed")
                 self.assertTrue(result["needs_review"])
                 pay.assert_not_called()
