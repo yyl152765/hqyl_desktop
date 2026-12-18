@@ -256,8 +256,10 @@ def modern_download_product_sales_report_csv(
 ) -> MabangExportFile:
     session = _session(client)
     filters = modern_filters_from_legacy_form(form_data, report_type=report_type, platform_or_shop=platform_or_shop)
-    rows, total, snapshot = _fetch_report_rows(session, filters, context="新版商品销量报表导出")
     income_only = fields is not None and tuple(fields) == ("salesSkuNewId", "sale", "develop", "income")
+    rows, total, snapshot = _fetch_report_rows(
+        session, filters, context="新版商品销量报表导出", sort_by_quantity=not income_only,
+    )
     if rows and not income_only:
         from backend.core.mabang_sales_metadata import enrich_ncm
 
@@ -300,7 +302,7 @@ def modern_query_sales_report_summary(
 ) -> dict[str, Any]:
     session = _session(client)
     filters = modern_filters_from_legacy_form(form_data, report_type=report_type, platform_or_shop=platform_or_shop)
-    rows, total, snapshot = _fetch_report_rows(session, filters, context="新版商品销量报表汇总")
+    rows, total, snapshot = _fetch_report_rows(session, filters, context="新版商品销量报表汇总", sort_by_quantity=False)
     income_total = Decimal("0")
     for index, row in enumerate(rows, start=1):
         income_total += _decimal_value(_field_value(row, "收入-订单金额"), context=f"新版商品销量报表汇总 row={index} 收入-订单金额")
@@ -421,8 +423,10 @@ def modern_filters_from_legacy_form(
         "moneySuffix": currency,
         "page": 1,
         "rowsPerPage": PAGE_SIZE,
-        "orderByField": "quantity",
-        "orderByValue": "desc",
+        # MAS reshuffles equal quantities between requests. Page product
+        # details by SKU, then restore sales order after validating all pages.
+        "orderByField": "stockSku",
+        "orderByValue": "asc",
         "shopLabelIds": _list_values(values, "shopLabelIds"),
         "stockWarehouseId": _positive_int_list(_list_values(values, "stockWarehouseId"), "仓库ID"),
         "developId": _list_values(values, "developid") or _list_values(values, "developId"),
@@ -667,17 +671,24 @@ def _verify_warehouse_amounts(parent: dict[str, Any] | None, rows: list[dict[str
             raise MabangApiError(f"{context}仓库汇总与商品明细不一致: {header}")
 
 
-def _fetch_report_rows(session: ModernSalesReportSession, filters: dict[str, Any], *, context: str):
-    if filters["reportType"] != "warehouseReports":
+def _fetch_report_rows(
+    session: ModernSalesReportSession, filters: dict[str, Any], *, context: str, sort_by_quantity: bool = True,
+):
+    if filters["reportType"] == "warehouseReports":
+        rows, total, snapshot = _fetch_warehouse_rows(session, filters, context=context)
+    else:
         for attempt in range(2):
             try:
-                return _fetch_pages(session, _report_path_for_filters(filters), filters, context=context)
+                rows, total, snapshot = _fetch_pages(session, _report_path_for_filters(filters), filters, context=context)
+                break
             except ModernSalesSnapshotChanged:
                 if attempt:
                     raise
                 LOGGER.warning("%s源数据在分页期间更新，丢弃本次明细并从第一页重读一次", context)
                 time.sleep(1)
-    return _fetch_warehouse_rows(session, filters, context=context)
+    if sort_by_quantity:
+        rows.sort(key=lambda row: (-_measure(row, "销售数量", context), row["stockSku"], row["stockid"]))
+    return rows, total, snapshot
 
 
 def _parent_signature(rows, context):
@@ -727,7 +738,8 @@ def _fetch_warehouse_rows(session: ModernSalesReportSession, filters: dict[str, 
     selected = list(dict.fromkeys(filters.get("stockWarehouseId", [])))
     if any(identity not in visible for identity in selected):
         raise MabangApiError(f"{context}仓库不存在或当前账号不可见")
-    parent_filters = dict(filters, type="warehousev2", stockWarehouseId=[])
+    # Only child rows represent products. Keep the native warehouse order for totals.
+    parent_filters = dict(filters, type="warehousev2", stockWarehouseId=[], orderByField="quantity", orderByValue="desc")
     if not selected or filters.get("shopLabelIds"):
         initial_parents, _, snapshot = _fetch_pages(session, WAREHOUSE_REPORT_PATH, parent_filters, context=context + "仓库目录")
         parent_checks = [(parent_filters, _parent_signature(initial_parents, context))]
@@ -779,7 +791,6 @@ def _fetch_warehouse_rows(session: ModernSalesReportSession, filters: dict[str, 
         row["grossRate"] = row["gross"] / denominator if denominator else Decimal(0)
         row["returnRate"] = row["refundFeeRMB"] / row["incomeTotal"] if row["incomeTotal"] else Decimal(0)
     _warehouse_product_attributes(session, rows, filters, context)
-    rows.sort(key=lambda row: (-row["quantity"], row["stockSku"], row["stockid"]))
     return rows, len(rows), snapshot or ()
 
 

@@ -61,6 +61,8 @@ class FakeOrderHttpClient:
                 url,
                 {
                     "success": True,
+                    "pageCount": 2,
+                    "page": 1,
                     "rowsPerPage": 500,
                     "orderDataList": [
                         {
@@ -99,6 +101,7 @@ class FakeOrderHttpClient:
                         <tr>
                           <td><a class="SkuNumber">SKU-1</a></td>
                           <td><span data-field="productName" title="测试商品A">ignored</span></td>
+                          <td data-field="quantity">1</td>
                           <td data-field="sellPrice"><p>12.3000</p></td>
                         </tr>
                         """,

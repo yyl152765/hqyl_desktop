@@ -308,6 +308,11 @@ def parse_money(value: object, *, context: str) -> Decimal:
     return amount
 
 
+def _salesperson_label(value: object) -> str:
+    name = clean_person_label(value)
+    return UNASSIGNED_SALESPERSON if name in {"", "-", "--", "无销售员"} else name
+
+
 def parse_income_detail_rows(content: bytes, *, context: str) -> list[IncomeDetailRow]:
     reader = csv.DictReader(StringIO(decode_csv_content(content)))
     if reader.fieldnames is None:
@@ -330,9 +335,7 @@ def parse_income_detail_rows(content: bytes, *, context: str) -> list[IncomeDeta
         developer = clean_person_label(row.get("开发员"))
         if not developer or developer in {"-", "--", "无开发员"}:
             developer = UNASSIGNED_DEVELOPER
-        salesperson = clean_person_label(row.get("销售员"))
-        if not salesperson or salesperson in {"-", "--", "无销售员"}:
-            salesperson = UNASSIGNED_SALESPERSON
+        salesperson = _salesperson_label(row.get("销售员"))
         amount = parse_money(row.get("收入-订单金额"), context=f"{context} SKU={sku}")
         rows.append(IncomeDetailRow(developer=developer, salesperson=salesperson, amount=amount))
     return rows
@@ -351,10 +354,29 @@ def download_developer_income_rows(
     start_date: date,
     end_date: date,
 ) -> list[tuple[str, Decimal]]:
+    form = build_report_form_data(developer.id, start_date, end_date)
+    if not client.uses_modern_sales_report():
+        from backend.core.mabang_sales_report_classic import decimal_cell, field_text, iter_report_pages
+
+        # Both worksheets consume the same source, so matching totals cannot
+        # detect a truncated CSV. Read the validated table as in all-people mode.
+        context = "指定开发员收入明细"
+        result = []
+        for _, rows in iter_report_pages(
+            client, url=REPORT_URL, params=REPORT_PARAMS, form_data=form,
+            referer=f"{BASE_URL}{REPORT_PAGE_PATH}", context=context,
+            page_size=INCOME_PAGE_SIZE, max_pages=MAX_INCOME_PAGES,
+        ):
+            for row in rows:
+                salesperson = _salesperson_label(field_text(row, "sale", context))
+                amount = decimal_cell(field_text(row, "income", context), "指定开发员收入-订单金额")
+                result.append((salesperson, amount))
+        return result
+
     export_file = client.download_product_sales_report_csv(
         url=REPORT_URL,
         params=REPORT_PARAMS,
-        form_data=build_report_form_data(developer.id, start_date, end_date),
+        form_data=form,
         report_type="countryReports",
         platform_or_shop="country",
         referer=f"{BASE_URL}{REPORT_PAGE_PATH}",

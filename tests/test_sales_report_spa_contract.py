@@ -76,6 +76,29 @@ def test_same_product_with_changed_amount_on_second_page_is_rejected():
         sales._fetch_pages(session, sales.COUNTRY_REPORT_PATH, {"currency": "RMB"}, context="test")
 
 
+def test_group_export_pages_by_sku_and_only_then_sorts_by_numeric_quantity():
+    session = Mock()
+    quantities = [("A", "2"), ("B", "2"), ("C", "10"), ("D", "2"), ("E", "0")]
+    products = [product(stockid=i, stockSku=sku, quantity=qty) for i, (sku, qty) in enumerate(quantities, 1)]
+    session.post.side_effect = [dict(page(products[i:i + 2]), total=5) for i in range(0, 5, 2)]
+    form = {"shopLabelIds[]": "123", "timeStart": "2026-11-01 00:00:00", "timeEnd": "2026-11-02 23:59:59"}
+    with (
+        patch.object(sales, "PAGE_SIZE", 2),
+        patch.object(sales, "_session", return_value=session),
+        patch.object(metadata, "enrich_ncm"),
+    ):
+        result = sales.modern_download_product_sales_report_csv(Mock(), form_data=form, report_type="countryReports")
+    assert [call.args[1]["page"] for call in session.post.call_args_list] == [1, 2, 3]
+    for call in session.post.call_args_list:
+        path, body = call.args
+        assert path == sales.COUNTRY_REPORT_PATH and body["shopLabelIds"] == ["123"]
+        assert (body["orderByField"], body["orderByValue"], body["rowsPerPage"]) == ("stockSku", "asc", 2)
+    rows = list(csv.DictReader(io.StringIO(result.content.decode("utf-8-sig"))))
+    assert result.metadata["total"] == 5
+    assert [row["SKU"] for row in rows] == ["C", "A", "B", "D", "E"]
+    assert sum(Decimal(row["销售数量"]) for row in rows) == 16
+
+
 @pytest.mark.parametrize("status", [403, 502])
 def test_failed_probe_never_selects_classic_or_caches_false(status):
     with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(status, text="secret"))) as http:
@@ -130,17 +153,22 @@ def test_warehouse_uses_child_identity_and_merges_only_additive_fields():
     session.filter_options.return_value = sales.ModernFilterOptions((), (sales.ModernOption("100", "A"), sales.ModernOption("101", "B")), (), ())
     def post(path, body, **kwargs):
         if path == sales.WAREHOUSE_CHILD_PATH:
+            assert (body["orderByField"], body["orderByValue"]) == ("stockSku", "asc")
             source = left if body["stockIds"] == "100" else right
             return dict(page([source]), reportDate=None, updateTime=None, timezone=None)
         if path == sales.WAREHOUSE_REPORT_PATH:
+            assert (body["orderByField"], body["orderByValue"]) == ("quantity", "desc")
             assert body["stockWarehouseId"] == []
             return page([left, right])
         if path == sales.COUNTRY_REPORT_PATH:
             return page([product(itemId="00001", stockQuantity=40)])
         raise AssertionError(path)
     session.post.side_effect = post
-    rows, total, snapshot = sales._fetch_warehouse_rows(session, {"reportType": "warehouseReports", "currency": "RMB",
-        "stockWarehouseId": [100, 101], "shopLabelIds": ["1", "2"]}, context="test")
+    filters = sales.modern_filters_from_legacy_form({
+        "timeStart": "2026-11-01 00:00:00", "timeEnd": "2026-11-30 23:59:59",
+        "stockWarehouseId": [100, 101], "shopLabelIds": ["1", "2"],
+    }, report_type="warehouseReports")
+    rows, total, snapshot = sales._fetch_report_rows(session, filters, context="test")
     row = rows[0]
     assert total == 1 and row["quantity"] == 5 and row["saleMoney"] == 50
     assert row["stockQuantity"] == 40 and row["weight"] == "100" and row["defaultCost"] == "3"
@@ -268,9 +296,12 @@ def test_historical_zero_id_does_not_drop_contributions_or_borrow_master_ncm():
 
 def test_income_projection_does_not_depend_on_product_master_or_41_column_metadata():
     rows = [{"stockid": 1, "stockSku": "S", "sale": None, "develop": "开发", "saleMoney": "1.2345"}]
-    with patch.object(sales, "_session"), patch.object(sales, "_fetch_report_rows", return_value=(rows, 1, ("2026-11-28",))), patch.object(metadata, "enrich_ncm") as enrich:
+    session = Mock()
+    session.post.return_value = dict(page(rows), moneySuffix="USD")
+    with patch.object(sales, "_session", return_value=session), patch.object(metadata, "enrich_ncm") as enrich:
         result = sales.modern_download_product_sales_report_csv(Mock(), fields=income.SUMMARY_EXPORT_FIELDS,
             form_data={"timeStart": "2026-11-01 00:00:00", "timeEnd": "2026-11-30 23:59:59", "moneyType": "US"}, report_type="countryReports")
+    assert session.post.call_args.args[1]["orderByField"] == "stockSku"
     assert not enrich.called
     assert income.parse_income_rows(result.content, context="test") == [(income.UNASSIGNED_SALESPERSON, Decimal("1.2345"))]
 

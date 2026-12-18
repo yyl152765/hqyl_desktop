@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from openpyxl import load_workbook
 
+from backend.core.mabang_client import MabangApiError
 from backend.services.sku_inventory_query import (
     OUTPUT_COLUMNS,
     DeveloperOption,
@@ -21,6 +22,10 @@ from backend.services.sku_inventory_query import (
     validate_query_payload,
     warehouse_unshipped_count,
 )
+
+
+def stock(stock_id: str) -> dict:
+    return {"stockId": stock_id, "stockSku": "SKU-" + stock_id, "stockWarehouseData": []}
 
 
 class SkuInventoryQueryTests(unittest.TestCase):
@@ -116,7 +121,7 @@ class SkuInventoryQueryTests(unittest.TestCase):
         )
         response = {
             "success": True,
-            "stockData": [{"stockId": "1"}, {"stockId": "2"}],
+            "stockData": [stock("1"), stock("2")],
             "pageHtml": '<span class="semibold">1/1</span>页',
         }
         fake_client = unittest.mock.MagicMock()
@@ -140,7 +145,7 @@ class SkuInventoryQueryTests(unittest.TestCase):
         self.assertEqual([developer.id for developer in developers], ["101"])
         self.assertEqual(post.call_count, 1)
 
-    def test_query_stops_when_mabang_repeats_last_full_page(self) -> None:
+    def test_unverified_replay_cannot_prove_the_last_full_page(self) -> None:
         job = SkuInventoryQuery(
             username="user",
             password="secret",
@@ -151,9 +156,9 @@ class SkuInventoryQueryTests(unittest.TestCase):
             rows_per_page=2,
         )
         responses = [
-            {"success": True, "stockData": [{"stockId": "1"}, {"stockId": "2"}]},
-            {"success": True, "stockData": [{"stockId": "3"}, {"stockId": "4"}]},
-            {"success": True, "stockData": [{"stockId": "3"}, {"stockId": "4"}]},
+            {"success": True, "stockData": [stock("1"), stock("2")]},
+            {"success": True, "stockData": [stock("3"), stock("4")]},
+            {"success": True, "stockData": [stock("3"), stock("4")]},
         ]
         fake_client = unittest.mock.MagicMock()
         fake_client.__enter__.return_value = fake_client
@@ -170,11 +175,55 @@ class SkuInventoryQueryTests(unittest.TestCase):
             ),
             patch("backend.services.sku_inventory_query.post_form_json", side_effect=responses) as post,
         ):
-            records, developers = query_inventory_records(job)
-
-        self.assertEqual(records, [])
-        self.assertEqual([developer.id for developer in developers], ["101"])
+            with self.assertRaisesRegex(MabangApiError, "重复"):
+                query_inventory_records(job)
         self.assertEqual(post.call_count, 3)
+
+    def test_invalid_inventory_quantity_cannot_be_counted_as_zero(self) -> None:
+        for value in ("无效", "NaN", "Inf"):
+            with self.subTest(value=value), self.assertRaises(MabangApiError):
+                warehouse_unshipped_count({"unshipped": value})
+
+    def _inventory_pages(self, *responses):
+        job = SkuInventoryQuery("u", "p", ("101",), "2026-08-01", "2026-08-17", Path.cwd())
+        html = '<label><input type="checkbox" name="developerIdIN[]" value="101">测试开发</label>'
+        with (
+            patch("backend.services.sku_inventory_query.MabangClient"),
+            patch("backend.services.sku_inventory_query.open_stock_page", return_value=("https://example.test", html)),
+            patch("backend.services.sku_inventory_query.post_form_json", side_effect=responses) as post,
+        ):
+            records, _ = query_inventory_records(job)
+        self.assertEqual(post.call_count, len(responses))
+        return records
+
+    def test_stock_short_pages_follow_declared_total_and_support_verified_empty(self) -> None:
+        def item(key):
+            return dict(stock(key), stockWarehouseData=[{"warehouseId": "W", "availableInventory": 3}])
+
+        rows = self._inventory_pages(
+            {"success": True, "stockData": [item("A")], "pageHtml": "共3条 1/3页"},
+            {"success": True, "stockData": [item("B")]},
+            {"success": True, "stockData": [item("C")], "pageHtml": "共3条 3/3页"},
+        )
+        self.assertEqual([row["sku"] for row in rows], ["SKU-A", "SKU-B", "SKU-C"])
+        self.assertEqual(self._inventory_pages({"success": True, "stockData": []}), [])
+        self.assertEqual(self._inventory_pages({"success": True, "pageHtml": False, "message": "<h4>暂无内容！</h4>"}), [])
+
+    def test_stock_rejects_incomplete_or_repeated_paginated_queries(self) -> None:
+        first = {"success": True, "stockData": [stock("A"), stock("B")], "pageHtml": "共4条 1/2页"}
+        last = {"success": True, "stockData": [stock("C"), stock("D")], "pageHtml": "共4条 2/2页"}
+        for reply in [
+            {"success": True}, {"success": True, "pageHtml": False, "message": "<h4>暂无内容！</h4>"},
+            dict(last, stockData=[]), dict(last, stockData=[stock("C")]), dict(last, stockData=first["stockData"]),
+            dict(last, stockData=[stock("B"), stock("C")]), dict(last, pageHtml="2/3页"),
+            dict(last, pageHtml="共5条 2/2页"), dict(last, pageHtml="1/2页"), dict(last, pageHtml="坏分页"),
+        ]:
+            with self.subTest(reply=reply), self.assertRaises(MabangApiError):
+                self._inventory_pages(first, reply)
+        for payload in [{}, {"stockData": None}, {"stockData": [None]}, {"stockData": [{}]},
+                        {"stockData": [{"stockSku": "A"}]}, {"stockData": [dict(stock("A"), stockWarehouseData=[None])]}]:
+            with self.subTest(payload=payload), self.assertRaises(MabangApiError):
+                self._inventory_pages(dict(payload, success=True))
 
     def test_flatten_outputs_sku_warehouse_rows_with_positive_available_inventory(self) -> None:
         stock_row = {

@@ -17,7 +17,7 @@ from backend.services.sku_inventory_query import (
     DeveloperOption, MabangApiError, MabangClient, ProgressCallback,
     SkuInventoryQuery, SkuInventoryResult, build_stock_query_payload, first_value,
     normalize_created_at, open_stock_page, parse_developer_options,
-    parse_pagination_state, post_form_json, safe_text, stock_row_identity,
+    StockPagination, is_empty_stock_response, post_form_json, safe_text, stock_page_rows,
 )
 
 LIVENESS_NAMES = {"1": "爆款", "2": "旺款"}
@@ -124,26 +124,8 @@ def _stock_response_message(data: dict[str, Any], job: SkuInventoryQuery) -> str
     return message[:240] or "马帮未返回具体原因"
 
 
-def _is_empty_stock_response(data: dict[str, Any], page: int) -> bool:
-    # Verified against stock.getStockList: an empty first page omits stockData
-    # and hasData, returns pageHtml=false and the "暂无内容！" HTML template.
-    # The template also appears WITH populated stockData, so it alone is not
-    # evidence of an empty result. Never accept this shape mid-pagination.
-    message = data.get("message")
-    return (
-        page == 1
-        and data.get("success") is True
-        and "stockData" not in data
-        and "hasData" not in data
-        and data.get("pageHtml") is False
-        and isinstance(message, str)
-        and BeautifulSoup(message, "html.parser").get_text(" ", strip=True) == "暂无内容！"
-    )
-
-
 def iter_hot_stock_rows(client, job, developer, liveness_type, referer, progress):
-    seen: set[str] = set()
-    expected_total_pages: int | None = None
+    pagination = StockPagination()
     for page in range(1, MAX_PAGE_COUNT + 1):
         context = f"{developer.name}（ID {developer.id}） · {LIVENESS_NAMES[liveness_type]} · 第 {page} 页"
         if progress:
@@ -151,11 +133,11 @@ def iter_hot_stock_rows(client, job, developer, liveness_type, referer, progress
         data = post_form_json(client, STOCK_LIST_API_URL, build_stock_query_payload(
             job, developer_id=developer.id, page=page, liveness_type=liveness_type,
         ), referer)
-        if not data.get("success"):
+        if data.get("success") not in (True, "1", "true"):
             raise MabangApiError(f"{context}：查询失败；{_stock_response_message(data, job)}")
         rows = data.get("stockData")
         if not isinstance(rows, list):
-            if _is_empty_stock_response(data, page):
+            if is_empty_stock_response(data, page):
                 if progress:
                     progress(f"{context}：暂无匹配 SKU，继续查询")
                 return
@@ -163,24 +145,9 @@ def iter_hot_stock_rows(client, job, developer, liveness_type, referer, progress
             raise MabangApiError(
                 f"{context}：返回字段异常（stockData={field_type}）；{_stock_response_message(data, job)}"
             )
-        current_page, total_pages = parse_pagination_state(data)
-        if current_page is not None and current_page != page:
-            raise MabangApiError("马帮分页返回了错误页码，已停止导出，避免遗漏 SKU")
-        if total_pages is not None:
-            if expected_total_pages is not None and total_pages != expected_total_pages:
-                raise MabangApiError(f"{context}：马帮总页数发生变化，请重新查询，避免遗漏 SKU")
-            expected_total_pages = total_pages
-        if not rows and expected_total_pages is not None and (page > 1 or expected_total_pages > 1):
-            raise MabangApiError(f"{context}：库存 SKU 分页提前返回空数据，请重新查询")
-        new_count = 0
+        rows = stock_page_rows(data, page)
+        finished = pagination.accept(data, rows, page, job.rows_per_page, context)
         for stock in rows:
-            if not isinstance(stock, dict):
-                raise MabangApiError("库存 SKU 返回记录格式异常")
-            identity = stock_row_identity(stock)
-            if identity in seen:
-                continue
-            seen.add(identity)
-            new_count += 1
             # Verify the two server-side filters instead of silently labeling
             # unrelated rows as belonging to the requested developer/type.
             if safe_text(stock.get("developerId")) != developer.id:
@@ -188,12 +155,7 @@ def iter_hot_stock_rows(client, job, developer, liveness_type, referer, progress
             if safe_text(stock.get("livenessType")) != liveness_type:
                 raise MabangApiError("库存 SKU 的爆款／旺款筛选结果不一致，请重新查询")
             yield stock
-        if rows and not new_count:
-            raise MabangApiError("马帮返回重复分页，已停止导出，避免把不完整结果当作全部 SKU")
-        if expected_total_pages is not None:
-            if page >= expected_total_pages:
-                return
-        elif len(rows) < job.rows_per_page:
+        if finished:
             return
     raise MabangApiError(f"库存 SKU 查询超过 {MAX_PAGE_COUNT} 页，请减少所选开发员")
 

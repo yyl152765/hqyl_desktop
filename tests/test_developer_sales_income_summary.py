@@ -5,7 +5,7 @@ import unittest
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from openpyxl import load_workbook
 
@@ -19,6 +19,7 @@ from backend.services.developer_sales_income_summary import (
     UNASSIGNED_SALESPERSON,
     build_report_form_data,
     build_summary_workbook,
+    download_developer_income_rows,
     parse_developer_names,
     parse_income_rows,
     parse_order_income_rows,
@@ -28,9 +29,62 @@ from backend.services.developer_sales_income_summary import (
     summarize_all_people,
     validate_developer_sales_income_payload,
 )
+from tests.sales_report_fixtures import ClassicClient, page_payload, sales_csv, sales_row
 
 
 class DeveloperSalesIncomeSummaryTests(unittest.TestCase):
+    def test_named_classic_income_uses_complete_pages_instead_of_unverified_csv(self) -> None:
+        source = [sales_row("A", income="10", 销售员="销售甲"), sales_row("B", income="20", 销售员="销售甲>1")]
+        for csv_rows in ([], source[:1], [source[0], source[0]]):
+            client = ClassicClient(source, csv_content=sales_csv(csv_rows))
+            with self.subTest(csv_rows=len(csv_rows)), patch.object(dev_module, "INCOME_PAGE_SIZE", 1):
+                rows = download_developer_income_rows(
+                    client, PersonOption("0", "未分配开发员"), date(2026, 7, 1), date(2026, 7, 2),
+                )
+                self.assertEqual(rows, [("销售甲", Decimal("10")), ("销售甲>1", Decimal("20"))])
+                self.assertEqual(client.export_calls, 0)
+                self.assertEqual([call["page"] for call in client.calls], ["1", "2"])
+                for call in client.calls:
+                    self.assertEqual(call["developid[]"], "0")
+                    self.assertEqual(call["timeKey"], "payTime")
+                    self.assertEqual(call["moneyType"], "US")
+
+    def test_named_classic_income_preserves_historical_zero_id_and_negative_income(self) -> None:
+        payload = page_payload([sales_row("S", income="10"), sales_row("S", income="-0.1250", 销售员="--")])
+        payload["tableContent"] = payload["tableContent"].replace('data-stock-id="S"', 'data-stock-id="12"', 1)
+        payload["tableContent"] = payload["tableContent"].replace('data-stock-id="S"', 'data-stock-id="0"')
+        client = ClassicClient([])
+        client._post_sales_report = Mock(return_value=payload)
+        rows = download_developer_income_rows(client, PersonOption("7", "开发甲"), date(2026, 7, 1), date(2026, 7, 2))
+        self.assertEqual(rows, [("销售甲", Decimal("10")), (UNASSIGNED_SALESPERSON, Decimal("-0.1250"))])
+
+    def test_named_classic_income_validates_empty_duplicate_short_and_missing_fields(self) -> None:
+        target = PersonOption("7", "开发甲")
+        dates = (date(2026, 7, 1), date(2026, 7, 2))
+        client = ClassicClient([])
+        self.assertEqual(download_developer_income_rows(client, target, *dates), [])
+        missing_sale = page_payload([sales_row()])
+        missing_sale["tableContent"] = missing_sale["tableContent"].replace('data-field="sale"', 'data-field="other"')
+        for payload in (
+            page_payload([sales_row(), sales_row()]),
+            page_payload([sales_row()], total=2),
+            missing_sale,
+            page_payload([sales_row(income="")]),
+            page_payload([sales_row()], echo={"developid": ["8"]}),
+        ):
+            client._post_sales_report = Mock(return_value=payload)
+            with self.assertRaises(MabangApiError):
+                download_developer_income_rows(client, target, *dates)
+
+    def test_named_modern_income_keeps_the_validated_income_export(self) -> None:
+        client = Mock()
+        client.uses_modern_sales_report.return_value = True
+        client.download_product_sales_report_csv.return_value.content = "SKU,开发员,销售员,收入-订单金额\nA,开发甲,-,15\n".encode()
+        rows = download_developer_income_rows(client, PersonOption("7", "开发甲"), date(2026, 7, 1), date(2026, 7, 2))
+        self.assertEqual(rows, [(UNASSIGNED_SALESPERSON, Decimal("15"))])
+        self.assertEqual(client.download_product_sales_report_csv.call_args.kwargs["fields"], dev_module.SUMMARY_EXPORT_FIELDS)
+        client._post_sales_report.assert_not_called()
+
     def test_person_options_preserve_duplicate_suffix_and_independent_ids(self) -> None:
         html = """
         <label><input type="checkbox" name="developid[]" value="1117090">黄茵茵-开发&gt;1</label>

@@ -6,7 +6,6 @@ import random
 import re
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -18,6 +17,10 @@ import pandas as pd
 from bs4 import BeautifulSoup
 
 from backend.core.mabang_client import MabangApiError, MabangClient
+from backend.core.mabang_income_pages import (
+    fetch_checked_income_pages,
+    parse_income_pagination as parse_income_pagination,
+)
 
 
 ProgressCallback = Callable[[str], None]
@@ -1406,6 +1409,7 @@ class IncomeExpenseCsvExporter:
         written_rows = 0
         chunk_count = 0
         empty_chunk_attempts = 0
+        seen_chunks: dict[bytes, int] = {}
 
         while page_no < MAX_EXPORT_CHUNKS:
             params: list[tuple[str, str]] = [
@@ -1482,13 +1486,15 @@ class IncomeExpenseCsvExporter:
                 self.sleep(delay)
                 continue
             empty_chunk_attempts = 0
-            if (
-                previous_group_fingerprints is not None
-                and current_group_fingerprints is not None
-            ):
+            check_groups = previous_group_fingerprints is not None and current_group_fingerprints is not None
+            if not frame.empty and (has_next or page_no or check_groups):
+                # An order can span chunks. Compare complete multisets of
+                # detail rows, including multiplicity, never order IDs alone.
+                fingerprints = []
                 for row in frame.itertuples(index=False, name=None):
                     fingerprint = self._row_fingerprint(row)
-                    if fingerprint in previous_group_fingerprints:
+                    fingerprints.append(fingerprint)
+                    if check_groups and fingerprint in previous_group_fingerprints:
                         order_number = _safe_text(row[0]) or "未知订单"
                         message = (
                             f"{display_name} 检测到跨业务组重复明细，"
@@ -1496,7 +1502,15 @@ class IncomeExpenseCsvExporter:
                         )
                         _emit(self.progress, message)
                         raise IncomeExpenseExportError(message)
-                    current_group_fingerprints.add(fingerprint)
+                chunk_key = hashlib.sha256(b"".join(sorted(fingerprints))).digest()
+                if chunk_key in seen_chunks:
+                    raise IncomeExpenseIncompleteExportError(
+                        f"{display_name} 第 {page_no + 1} 个分片与第 {seen_chunks[chunk_key]} 个分片"
+                        "返回完全重复的明细，无法确认导出完整性"
+                    )
+                seen_chunks[chunk_key] = page_no + 1
+                if check_groups:
+                    current_group_fingerprints.update(fingerprints)
             frame.to_csv(output, index=False, header=not wrote_header)
             wrote_header = True
             written_rows += len(frame)
@@ -1549,38 +1563,13 @@ def fetch_target_rows(
     concurrency: int = DEFAULT_CONCURRENCY,
     progress: ProgressCallback | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    first = _request_income_page(client, target, start_date, end_date, 1, page_size)
-    first_rows = _export_rows(first)
-    page_count, expected_count = parse_income_pagination(str(first.get("pageHtml") or ""))
-    page_count = max(1, page_count)
-    if page_count > MAX_PAGES:
-        raise RuntimeError(f"分页数超过保护上限: {page_count}")
-    _emit(progress, f"{target.name}: 共 {expected_count if expected_count is not None else '?'} 条，{page_count} 页")
+    def fetch(page: int) -> dict[str, Any]:
+        return _request_income_page(client, target, start_date, end_date, page, page_size)
 
-    page_rows: dict[int, list[dict[str, Any]]] = {1: first_rows}
-    if page_count > 1:
-        with ThreadPoolExecutor(max_workers=max(1, min(int(concurrency), 8))) as executor:
-            futures = {
-                executor.submit(
-                    _request_income_page,
-                    client,
-                    target,
-                    start_date,
-                    end_date,
-                    page,
-                    page_size,
-                ): page
-                for page in range(2, page_count + 1)
-            }
-            for future in as_completed(futures):
-                page = futures[future]
-                rows = _export_rows(future.result())
-                page_rows[page] = rows
-                _emit(progress, f"{target.name}: 第 {page}/{page_count} 页完成，{len(rows)} 条")
-
-    rows = [row for page in sorted(page_rows) for row in page_rows[page]]
-    if expected_count is not None and len(rows) != expected_count:
-        raise RuntimeError(f"数据不完整: 页面显示 {expected_count} 条，实际获取 {len(rows)} 条")
+    rows, page_count, expected_count = fetch_checked_income_pages(
+        fetch, fields=FIELD_MAPPING, max_pages=MAX_PAGES,
+        concurrency=concurrency, progress=progress, allow_empty=True,
+    )
     return rows, {
         "row_count": len(rows),
         "expected_row_count": expected_count,
@@ -1603,15 +1592,6 @@ def process_income_rows(rows: list[dict[str, Any]]) -> pd.DataFrame:
     frame = frame[list(ORDERED_COLUMNS)]
     order_numbers = frame["订单编号"].fillna("").astype(str).str.strip()
     return frame[(order_numbers != "") & (order_numbers != "合计")].reset_index(drop=True)
-
-
-def parse_income_pagination(page_html: str) -> tuple[int, int | None]:
-    text = BeautifulSoup(str(page_html or ""), "html.parser").get_text(" ", strip=True)
-    page_match = re.search(r"(\d+)\s*/\s*(\d+)\s*页", text)
-    count_match = re.search(r"共\s*([\d,]+)\s*条", text)
-    page_count = int(page_match.group(2)) if page_match else 1
-    expected_count = int(count_match.group(1).replace(",", "")) if count_match else None
-    return page_count, expected_count
 
 
 def _request_income_page(
@@ -1638,7 +1618,7 @@ def _request_income_page(
                 context=f"{target.name} 收支报表第 {page} 页",
                 referer=INCOME_REPORT_REFERER,
             )
-            if not payload.get("success"):
+            if payload.get("success") is not True:
                 raise MabangApiError(f"{target.name} 收支报表第 {page} 页返回失败")
             return payload
         except Exception as exc:
@@ -1646,15 +1626,6 @@ def _request_income_page(
             if attempt < 3:
                 time.sleep(attempt)
     raise RuntimeError(f"第 {page} 页连续失败: {last_error}") from last_error
-
-
-def _export_rows(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    rows = payload.get("exportData")
-    if rows is None:
-        raise MabangApiError("马帮响应缺少 exportData")
-    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-        raise MabangApiError("马帮 exportData 格式异常")
-    return list(rows)
 
 
 def _create_run_dir(output_root: Path, period_label: str) -> Path:

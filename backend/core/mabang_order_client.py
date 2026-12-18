@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from html.parser import HTMLParser
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 from bs4 import BeautifulSoup
 
@@ -143,11 +143,11 @@ def _extract_item_cost(row_tag: Any) -> str:
         return ""
     for paragraph in cost_cell.select("p"):
         text = _clean_text(paragraph.get_text(" ", strip=True))
-        match = re.search(r"-?\d+(?:\.\d+)?", text)
+        match = re.search(r"-?\d+(?:\.\d+)?", text.replace(",", ""))
         if match:
             return _format_decimal(match.group(0))
     text = _clean_text(cost_cell.get_text(" ", strip=True))
-    match = re.search(r"-?\d+(?:\.\d+)?", text)
+    match = re.search(r"-?\d+(?:\.\d+)?", text.replace(",", ""))
     return _format_decimal(match.group(0)) if match else ""
 
 
@@ -255,8 +255,8 @@ def _request_order_json(
             response = client.client.post(endpoint, data=payload, headers=_order_headers(client))
             response.raise_for_status()
             data = _response_json_dict(response, context=error_prefix)
-            if not data.get("success"):
-                raise MabangApiError(f"{error_prefix}: {data}")
+            if _clean_text(data.get("success")).lower() not in {"1", "true"}:
+                raise MabangApiError(f"{error_prefix}，马帮未返回成功状态")
             return data
         except Exception as exc:
             last_error = exc
@@ -365,6 +365,90 @@ def _normalize_page_size(value: Any) -> int:
     if smaller_or_equal:
         return max(smaller_or_equal)
     return min(SUPPORTED_ORDER_PAGE_SIZES)
+
+
+class OrderTotalChanged(MabangApiError):
+    """The order list changed between pages. Discard the entire batch."""
+
+
+def _page_number(value: Any, context: str) -> int:
+    text = _clean_text(value)
+    if not text.isascii() or not text.isdecimal() or len(text) > 12:
+        raise MabangApiError(f"{context}缺少有效的分页信息")
+    return int(text)
+
+
+def iter_order_pages(
+    fetch_page: Callable[[int], dict[str, Any]], *, context: str, max_pages: int,
+) -> Iterator[dict[str, Any]]:
+    """order.oTc reports record count in pageCount, including split packages."""
+    total = size = None
+    seen: set[str] = set()
+    for page in range(1, max_pages + 1):
+        data = fetch_page(page)
+        if not isinstance(data, dict) or _clean_text(data.get("success")).lower() not in {"1", "true"}:
+            raise MabangApiError(f"{context}查询失败")
+        rows = data.get("orderDataList")
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise MabangApiError(f"{context}缺少有效的订单列表")
+        observed = _page_number(data.get("pageCount", data.get("total", data.get("Total"))), context)
+        capacity = _page_number(data.get("rowsPerPage"), context)
+        if not capacity or _page_number(data.get("page", page), context) != page:
+            raise MabangApiError(f"{context}返回的页码或每页条数异常，请重新查询")
+        if "exactTotal" in data and _clean_text(data["exactTotal"]).lower() not in {"1", "true"}:
+            raise MabangApiError(f"{context}未返回准确的订单总数，请缩小范围")
+        if total is None:
+            total, size = observed, capacity
+            if total > max_pages * size:
+                raise MabangApiError(f"{context}超过分页上限，请缩小查询范围")
+        if observed != total:
+            raise OrderTotalChanged(f"{context}分页期间记录总数发生变化，请重新查询")
+        if capacity != size or len(rows) != min(capacity, total - len(seen)):
+            raise MabangApiError(f"{context}第 {page} 页条数异常，无法确认订单完整性")
+        for row in rows:
+            identity = _clean_text(row.get("id") or row.get("orderId"))
+            if not identity or identity in seen:
+                raise MabangApiError(f"{context}第 {page} 页缺少内部订单编号或存在重复订单")
+            seen.add(identity)
+        complete = len(seen) == total
+        if "hasMore" in data:
+            flag = _clean_text(data["hasMore"]).lower()
+            if flag not in ({"0", "false"} if complete else {"1", "true"}):
+                raise MabangApiError(f"{context}后续分页标记与订单总数不一致")
+        yield data
+        if complete:
+            return
+    raise MabangApiError(f"{context}超过分页上限，订单未取全")
+
+
+def search_platform_orders(
+    client: MabangClient, numbers: Sequence[str], *, rows_per_page: int, retries: int, max_pages: int,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Compute misses only after validating all pages, never from a partial response."""
+    requested = set(numbers)
+    if not requested:
+        return [], []
+    client.client.cookies.set("order_rows_per_page_data_cookie", str(rows_per_page))
+
+    def fetch(page: int) -> dict[str, Any]:
+        payload = _build_order_payload_base(client, rows_per_page=rows_per_page, page=page)
+        payload.update({
+            "platformTracknumberSearchInput": "platformOrderId",
+            "platformTracknumberSearchtextarea": "\n".join(numbers),
+            "orderCursorMode": "1",  # Required for the batch filter to take effect.
+        })
+        return _request_order_json(client, ORDER_QUERY_PATH, payload=payload, retries=retries, error_prefix="批量查询订单")
+
+    matched = []
+    found = set()
+    for data in iter_order_pages(fetch, context="按编号查询订单", max_pages=max_pages):
+        for row in data["orderDataList"]:
+            number = _clean_text(row.get("platformOrderId"))
+            if not number or number not in requested:
+                raise MabangApiError("订单批量查询返回了未指定的订单编号，请重新查询")
+            found.add(number)
+            matched.append(row)
+    return matched, [number for number in numbers if number not in found]
 
 
 def _fetch_order_page(
@@ -552,20 +636,15 @@ def _fetch_all_pages(
     page_size: int,
 ) -> list[OrderRecord]:
     all_orders: list[OrderRecord] = []
-    page = 1
-    while True:
-        data = _fetch_order_page(client, shop_ids, start_time, end_time, page, page_size)
+
+    def fetch(page: int) -> dict[str, Any]:
+        return _fetch_order_page(client, shop_ids, start_time, end_time, page, page_size)
+
+    for data in iter_order_pages(fetch, context="寄样订单", max_pages=2000):
         orders = _parse_order_rows(data)
+        if any(order.shop_id not in shop_ids or not order.platform_order_id for order in orders):
+            raise MabangApiError("寄样订单返回的店铺或平台订单号异常")
         all_orders.extend(orders)
-        actual_page_size = _normalize_page_size(data.get("rowsPerPage") or page_size)
-        total = int(data.get("total") or data.get("Total") or 0)
-        if not orders:
-            break
-        if total > 0 and len(all_orders) >= total:
-            break
-        if len(orders) < actual_page_size:
-            break
-        page += 1
     return all_orders
 
 
@@ -596,12 +675,30 @@ def _fetch_order_item_html_map(
     )
     response.raise_for_status()
     payload = _response_json_dict(response, context="查询订单商品明细")
-    if not payload.get("success"):
-        raise MabangApiError(f"查询订单商品明细失败: {payload}")
-    html_map = payload.get("order_list_html_header") or {}
+    if _clean_text(payload.get("success")).lower() not in {"1", "true"}:
+        raise MabangApiError("查询订单商品明细失败，马帮未返回成功状态")
+    html_map = payload.get("order_list_html_header")
     if not isinstance(html_map, dict):
-        raise MabangApiError(f"查询订单商品明细失败：返回结构无效: {payload}")
+        raise MabangApiError("查询订单商品明细失败，返回结构无效")
     return {_clean_text(order_id): str(html_text or "") for order_id, html_text in html_map.items() if _clean_text(order_id)}
+
+
+def _item_quantity(row_tag: Any) -> str:
+    # Current pages put a multiplier beside the SKU. Older pages use a
+    # quantity column. Never infer one unit or choose between conflicting values.
+    markers = row_tag.select(".stock-product-nums")
+    columns = [cell for cell in row_tag.select("td[data-field='quantity']") if not cell.select_one(".stock-product-nums")]
+    if len(markers) > 1 or len(columns) > 1:
+        raise MabangApiError("订单商品明细存在多个数量标记")
+    quantities = set()
+    for cell in markers + columns:
+        text = _clean_text(cell.get_text(" ", strip=True))
+        if len(text) > 18 or not re.fullmatch(r"[0-9]+(?:\.0+)?", text):
+            raise MabangApiError("订单商品数量缺失或无效，无法确认件数")
+        quantities.add(int(text.split(".")[0]))
+    if len(quantities) != 1 or 0 in quantities:
+        raise MabangApiError("订单商品数量缺失、为零或不一致，无法确认件数")
+    return str(quantities.pop())
 
 
 def _parse_item_rows(item_html: str, order: OrderRecord) -> list[OrderItemRecord]:
@@ -610,14 +707,14 @@ def _parse_item_rows(item_html: str, order: OrderRecord) -> list[OrderItemRecord
     for row_tag in soup.select("tr"):
         sku_tag = row_tag.select_one("a.SkuNumber")
         name_tag = row_tag.select_one("span[data-field='productName']")
-        if sku_tag is None or name_tag is None:
+        if sku_tag is None and name_tag is None and not row_tag.select_one(".stock-product-nums, td[data-field='quantity']"):
             continue
+        if sku_tag is None or name_tag is None:
+            raise MabangApiError("订单商品明细缺少 SKU 或商品名称，无法核对数量")
         sku = _clean_text(sku_tag.get_text(" ", strip=True))
         product_name = _clean_text(name_tag.get("title") or name_tag.get_text(" ", strip=True))
         if not sku or not product_name:
-            continue
-        quantity_cell = row_tag.select_one("td[data-field='quantity']")
-        quantity = _clean_text(quantity_cell.get_text(" ", strip=True)) if quantity_cell else "1"
+            raise MabangApiError("订单商品明细的 SKU 或商品名称为空")
         items.append(
             OrderItemRecord(
                 order_id=order.order_id,
@@ -630,11 +727,33 @@ def _parse_item_rows(item_html: str, order: OrderRecord) -> list[OrderItemRecord
                 sku=sku,
                 product_name=product_name,
                 sell_price=_extract_item_cost(row_tag),
-                quantity=quantity or "1",
+                quantity=_item_quantity(row_tag),
                 weight=order.order_weight,
             )
         )
+    if not items:
+        raise MabangApiError("订单商品明细为空或无法解析，已停止生成不完整结果")
+    actual = sum(int(item.quantity) for item in items)
+    # The alternative summary can report 1 when the stock SKU multiplier
+    # and the primary order summary both report 2. Use it only as a fallback.
+    for key in ("order_ellipsis_title", "order_ellipsis_text", "order_ellipsis_other_title", "order_ellipsis_other_text"):
+        summary = _clean_text(order.raw.get(key))
+        expected = re.search(r"商品个数\s*[:：]\s*(\d+(?:,\d{3})*)", summary)
+        if expected:
+            if actual != int(expected[1].replace(",", "")):
+                raise MabangApiError("订单商品明细件数与马帮订单合计不一致")
+            break
     return items
+
+
+def fetch_item_batch(
+    client: MabangClient, orders: Sequence[OrderRecord], table_base: str, order_item_by: str,
+) -> dict[str, list[OrderItemRecord]]:
+    html = _fetch_order_item_html_map(client, orders, table_base, order_item_by)
+    ids = [_clean_text(order.order_id) for order in orders]
+    if not all(ids) or len(set(ids)) != len(ids) or set(html) != set(ids):
+        raise MabangApiError("商品明细与请求的订单编号不一致，已停止生成不完整结果")
+    return {key: _parse_item_rows(html[key], order) for key, order in zip(ids, orders)}
 
 
 def _chunk_list(values: Sequence[OrderRecord], size: int) -> list[list[OrderRecord]]:
@@ -651,12 +770,13 @@ def fetch_order_items(
     global _PROGRESS
     _PROGRESS = progress
 
-    valid_orders = [order for order in orders if _clean_text(order.order_id)]
-    if not valid_orders:
+    if not orders:
         return []
+    if any(not _clean_text(order.order_id) for order in orders):
+        raise MabangApiError("寄样订单缺少内部订单编号")
 
     groups: dict[tuple[str, str], list[OrderRecord]] = {}
-    for order in valid_orders:
+    for order in orders:
         key = (
             _clean_text(order.table_base) or DEFAULT_TABLE_BASE,
             _clean_text(order.order_by_item_for_ary) or DEFAULT_ORDER_ITEM_BY,
@@ -670,26 +790,14 @@ def fetch_order_items(
         for chunk in _chunk_list(group_orders, DETAIL_BATCH_SIZE):
             detail_batches.append((table_base, order_item_by, chunk))
 
-    total_orders = len(valid_orders)
+    total_orders = len(orders)
     processed_orders = 0
     total_batches = len(detail_batches)
     _emit(f"开始抓取订单明细，共 {total_orders} 单，分 {total_batches} 批")
 
     for batch_index, (table_base, order_item_by, order_chunk) in enumerate(detail_batches, start=1):
-        html_map = _fetch_order_item_html_map(client, order_chunk, table_base, order_item_by)
-        requested_order_ids = [_clean_text(order.order_id) for order in order_chunk if _clean_text(order.order_id)]
-        missing_order_ids = [order_id for order_id in requested_order_ids if order_id not in html_map]
-        if missing_order_ids:
-            _emit(f"明细批次返回不足：批次 {batch_index}/{total_batches}，缺少 {len(missing_order_ids)} 单")
-
-        for order in order_chunk:
-            order_id = _clean_text(order.order_id)
-            item_html = html_map.get(order_id, "")
-            if not item_html and len(order_chunk) == 1 and len(html_map) == 1:
-                item_html = next(iter(html_map.values()))
-            if not item_html:
-                continue
-            for item in _parse_item_rows(item_html, order):
+        for items in fetch_item_batch(client, order_chunk, table_base, order_item_by).values():
+            for item in items:
                 dedupe_order_no = _clean_text(item.platform_order_id or item.order_id).upper()
                 dedupe_key = f"{dedupe_order_no}||{_clean_text(item.sku).upper()}"
                 if dedupe_key in seen_keys:

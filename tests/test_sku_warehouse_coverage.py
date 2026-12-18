@@ -175,6 +175,12 @@ class SkuWarehouseCoverageTests(unittest.TestCase):
 
     def test_bad_filter_partial_and_repeated_pages_fail_without_exporting(self):
         cases = [
+            [{"success": True, "stockData": [stock("A")], "pageHtml": "共2条 1/1页"}],
+            [{"success": True, "stockData": [stock("A")], "pageHtml": "共2条 1/2页"},
+             {"success": True, "stockData": [stock("B")], "pageHtml": "共3条 2/2页"}],
+            [{"success": True, "stockData": [stock("A")], "pageHtml": "共3条 1/2页"},
+             {"success": True, "stockData": [stock("A"), stock("B")], "pageHtml": "共3条 2/2页"}],
+            [{"success": True, "stockData": [], "hasData": True}],
             [{"success": True, "stockData": [{**stock(), "developerId": "102"}]}],
             [{"success": True, "stockData": [stock(liveness="2")]}],
             [{"success": True, "stockData": [stock()], "pageHtml": "2/3页"}],

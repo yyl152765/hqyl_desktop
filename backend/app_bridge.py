@@ -113,6 +113,12 @@ from backend.services.erp_sku_earliest_store_service import (
     validate_payload as validate_erp_sku_earliest_payload,
 )
 from backend.services.erp_sku_earliest_store_workbook import inspect_workbook as inspect_erp_sku_workbook
+from backend.services.erp_sku_promo_price_service import (
+    list_erp_shop_groups,
+    run_erp_sku_promo_price,
+    validate_payload as validate_erp_sku_promo_price_payload,
+)
+from backend.services.erp_sku_promo_price_workbook import inspect_workbook as inspect_erp_promo_sku_workbook
 from backend.services.bigseller_claim_query import (
     run_bigseller_claim_query,
     validate_bigseller_claim_payload,
@@ -202,7 +208,7 @@ from backend.update_service import (
 )
 
 
-APP_VERSION = "1.0.45"
+APP_VERSION = "1.0.46"
 APP_NAME = "寰球云联自动化平台"
 
 
@@ -497,6 +503,13 @@ class AppBridge:
                     "key": "erp_sku_earliest_store",
                     "name": "ERP SKU TOP1 店铺查询",
                     "description": "直连 ERP 只读库，按 SKU 精确匹配 Shopee 全部状态商品，按创建时间、浏览量或销量查询 TOP1 店铺。",
+                    "status": "ready",
+                    "vendor": "local",
+                },
+                {
+                    "key": "erp_sku_promo_price",
+                    "name": "ERP SKU 促销价查询",
+                    "description": "直连 ERP 只读库，按店铺组与变体 SKU 模糊匹配，统计促销价众数（并列取最低价）并导出 Excel。",
                     "status": "ready",
                     "vendor": "local",
                 },
@@ -3975,6 +3988,65 @@ class AppBridge:
                      "sku_count": len(job.input.skus), "metric": job.metric, "countries": list(job.countries),
                      "shop_ids": list(job.shop_ids), "output_dir": str(job.output_dir),
                      "resume_checkpoint": str(job.resume_checkpoint or "")},
+        )
+
+    def list_erp_shop_groups(self) -> dict[str, Any]:
+        """Return active Shopee shop groups from the read-only ERP database."""
+        try:
+            groups = list_erp_shop_groups()
+            return {"ok": True, "groups": groups}
+        except (SkuQueryError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        except Exception:
+            return {"ok": False, "error": "读取 ERP 店铺组列表失败，请检查数据库连接配置"}
+
+    def inspect_erp_promo_sku_file(self, source_file: str) -> dict[str, Any]:
+        try:
+            return inspect_erp_promo_sku_workbook(str(source_file or "").strip())
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        except Exception:
+            return {"ok": False, "error": "读取 Excel 失败，请确认文件可访问、未加密且格式正确"}
+
+    def choose_erp_promo_sku_file(self) -> dict[str, Any]:
+        try:
+            import webview
+
+            result = webview.windows[0].create_file_dialog(
+                webview.OPEN_DIALOG, allow_multiple=False,
+                file_types=("Excel 文件 (*.xlsx;*.xls)",),
+            )
+            if not result:
+                return {"ok": False, "cancelled": True}
+            selected = result[0] if isinstance(result, (list, tuple)) else result
+            return self.inspect_erp_promo_sku_file(str(selected))
+        except Exception:
+            return {"ok": False, "error": "打开文件选择器失败，请直接输入 Excel 完整路径"}
+
+    def start_erp_sku_promo_price(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Read-only ERP promotion-price mode export; connection comes from trusted configuration only."""
+        try:
+            job = validate_erp_sku_promo_price_payload(payload or {})
+            self.config_store.save({"output_dir": str(job.output_dir)})
+        except (SkuQueryError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        except Exception:
+            return {"ok": False, "error": "读取参数或 Excel 失败，请检查输入文件和数据库配置"}
+        return self.tasks.start(
+            "ERP SKU 促销价查询",
+            lambda progress: run_erp_sku_promo_price(job, progress),
+            tool="erp_sku_promo_price",
+            context={
+                "source_file": str(job.input.source_path or ""),
+                "sheet_name": job.input.sheet_name,
+                "sku_count": len(job.input.skus),
+                "group_id": job.group_id,
+                "countries": list(job.countries),
+                "status_scope": job.status_scope,
+                "match_mode": job.match_mode,
+                "tie_break": job.tie_break,
+                "output_dir": str(job.output_dir),
+            },
         )
 
     def start_echotik_collection(self, payload: dict[str, Any]) -> dict[str, Any]:

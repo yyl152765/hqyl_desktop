@@ -12,15 +12,14 @@
 - 批量查询必须在请求体带上 ``platformTracknumberSearchInput=platformOrderId``、
   ``platformTracknumberSearchtextarea=<换行分隔的订单号>`` 以及 ``orderCursorMode=1``，
   缺少 ``orderCursorMode`` 时服务端会忽略批量条件、退回默认的整页订单列表；
-- 响应里的 ``notFoundPlatformOrderIds`` 就是本次没有命中的订单号。
+- ``pageCount`` 是订单记录数。取全分页后按实际命中的平台订单号计算差集。
 """
 
 from __future__ import annotations
 
 import math
 import re
-import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
@@ -230,9 +229,12 @@ def _format_number(value: Any, *, digits: int = 4) -> str:
 
 def _to_float(value: Any) -> float:
     try:
-        return float(_normalize_cell(value).replace(",", "") or 0)
-    except ValueError:
-        return 0.0
+        number = float(_normalize_cell(value).replace(",", ""))
+    except ValueError as exc:
+        raise MabangApiError("订单商品数量或单价缺失或无效") from exc
+    if not math.isfinite(number):
+        raise MabangApiError("订单商品数量或单价不是有限数值")
+    return number
 
 
 def _chunked(values: Sequence[Any], size: int) -> list[list[Any]]:
@@ -446,45 +448,11 @@ def _batch_search_orders(
     progress: ProgressCallback | None = None,
 ) -> tuple[list[Any], list[str]]:
     """一批订单号（≤2000）批量查询，返回命中的 OrderRecord 与未命中订单号。"""
-    matched: list[Any] = []
-    not_found: list[str] = []
-    page = 1
-    while page <= DEFAULT_MAX_PAGES_PER_BATCH:
-        payload: dict[str, Any] = order_client._build_order_payload_base(client, rows_per_page=rows_per_page, page=page)
-        payload.update(
-            {
-                "platformTracknumberSearchInput": "platformOrderId",
-                "platformTracknumberSearchtextarea": "\n".join(numbers),
-                # 缺少 orderCursorMode 时马帮会忽略批量条件，退回默认列表
-                "orderCursorMode": "1",
-            }
-        )
-        data = order_client._request_order_json(
-            client,
-            order_client.ORDER_QUERY_PATH,
-            payload=payload,
-            retries=DEFAULT_STEP_RETRIES,
-            error_prefix="批量查询订单",
-        )
-        raw_rows = data.get("orderDataList") or []
-        matched.extend(order_client._parse_order_rows({"orderDataList": raw_rows}))
-
-        for item in data.get("notFoundPlatformOrderIds") or []:
-            text = _safe_text(item)
-            if text:
-                not_found.append(text)
-
-        has_more = bool(data.get("hasMore"))
-        page_count = int(data.get("pageCount") or 1)
-        if not raw_rows:
-            break
-        if not has_more and (page >= page_count or len(raw_rows) < rows_per_page):
-            break
-        if page >= page_count and not has_more:
-            break
-        page += 1
-
-    return matched, not_found
+    rows, missing = order_client.search_platform_orders(
+        client, numbers, rows_per_page=rows_per_page, retries=DEFAULT_STEP_RETRIES,
+        max_pages=DEFAULT_MAX_PAGES_PER_BATCH,
+    )
+    return order_client._parse_order_rows({"orderDataList": rows}), missing
 
 
 def _fetch_items_for_orders(
@@ -515,14 +483,7 @@ def _fetch_items_for_orders(
     total_orders = len(orders)
     processed = 0
     for index, (table_base, order_item_by, chunk) in enumerate(batches, start=1):
-        html_map = order_client._fetch_order_item_html_map(client, chunk, table_base, order_item_by)
-        for order in chunk:
-            html = html_map.get(order_client._clean_text(order.order_id), "")
-            if not html and len(chunk) == 1 and len(html_map) == 1:
-                html = next(iter(html_map.values()))
-            result[order_client._clean_text(order.order_id)] = (
-                order_client._parse_item_rows(html, order) if html else []
-            )
+        result.update(order_client.fetch_item_batch(client, chunk, table_base, order_item_by))
         processed += len(chunk)
         if index % 5 == 0 or index == len(batches):
             _emit(progress, f"商品明细进度：{processed}/{total_orders} 单，批次 {index}/{len(batches)}")
@@ -533,7 +494,9 @@ def _fetch_items_for_orders(
 # 汇总：同订单同 SKU 合并，跨订单重复 SKU 只留一条
 # ---------------------------------------------------------------------------
 
-def aggregate_detail_rows(orders: Sequence[Any], items_map: dict[str, list[Any]]) -> list[OrderSkuRow]:
+def aggregate_detail_rows(
+    orders: Sequence[Any], items_map: dict[str, list[Any]], *, require_price: bool = True,
+) -> list[OrderSkuRow]:
     """把订单商品明细按 (订单编号, SKU) 聚合，返回明细行。"""
     order_meta = {order_client._clean_text(item.order_id): item for item in orders}
     aggregated: dict[tuple[str, str], OrderSkuRow] = {}
@@ -546,8 +509,10 @@ def aggregate_detail_rows(orders: Sequence[Any], items_map: dict[str, list[Any]]
                 continue
             order_no = order_client._clean_text(item.platform_order_id or item.order_id)
             key = (order_no, sku.upper())
-            quantity = _to_float(item.quantity) or 1.0
-            price = _to_float(item.sell_price)
+            quantity = _to_float(item.quantity)
+            if quantity <= 0 or not quantity.is_integer():
+                raise MabangApiError("订单商品明细数量无效")
+            price = _to_float(item.sell_price) if require_price or item.sell_price else 0.0
             existing = aggregated.get(key)
             if existing is not None:
                 existing.quantity += quantity
@@ -719,7 +684,6 @@ def run_mabang_order_sku_export(job: OrderSkuExportJob, progress: ProgressCallba
     batches = _chunked(list(job.order_numbers), MAX_ORDERS_PER_BATCH)
     _emit(progress, f"待查询订单编号 {total} 个，分 {len(batches)} 批（每批最多 {MAX_ORDERS_PER_BATCH} 个）")
 
-    all_rows: list[OrderSkuRow] = []
     matched_orders: dict[str, Any] = {}
     not_found: list[str] = []
 
@@ -738,17 +702,13 @@ def run_mabang_order_sku_export(job: OrderSkuExportJob, progress: ProgressCallba
                 progress=progress,
             )
             for order in orders:
-                matched_orders.setdefault(order.order_id, order)
+                if order.order_id in matched_orders:
+                    raise MabangApiError("不同查询批次返回了相同的内部订单编号，请重新核对订单")
+                matched_orders[order.order_id] = order
             not_found.extend(missing)
             _emit(progress, f"第 {index}/{len(batches)} 批：命中 {len(orders)} 单，未命中 {len(missing)} 个")
 
-        # 未命中兜底：用返回的订单号集合与输入集合做差集
-        matched_order_numbers = {
-            order_client._clean_text(order.platform_order_id) for order in matched_orders.values()
-        }
-        for order_no in job.order_numbers:
-            if order_no not in matched_order_numbers and order_no not in not_found:
-                not_found.append(order_no)
+        matched_order_numbers = {order.platform_order_id for order in matched_orders.values()}
 
         _emit(progress, f"批量查询完成：命中 {len(matched_orders)} 单，未命中 {len(not_found)} 个")
 
@@ -761,7 +721,9 @@ def run_mabang_order_sku_export(job: OrderSkuExportJob, progress: ProgressCallba
         )
 
     # 明细聚合：同一订单同一 SKU 合并数量与金额；跨订单重复的 SKU 在唯一清单里只留一条
-    detail_rows = aggregate_detail_rows(order_rows, items_map)
+    detail_rows = aggregate_detail_rows(
+        order_rows, items_map, require_price=bool({"unit_price", "amount"}.intersection(job.fields)),
+    )
     unique_rows = build_unique_rows(detail_rows)
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")

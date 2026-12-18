@@ -71,11 +71,10 @@ def _identify_order(row, shops) -> CancelOrder:
 
 
 def _fetch_batch(client, shops) -> list[CancelOrder]:
-    seen_pages: set[tuple[str, ...]] = set()
-    result: list[CancelOrder] = []
     shop_ids = list(shops)
     client.client.cookies.set("order_rows_per_page_data_cookie", str(PAGE_SIZE))
-    for page in range(1, MAX_PAGES_PER_BATCH + 1):
+
+    def fetch(page):
         payload = order_page._build_order_payload_base(client, rows_per_page=PAGE_SIZE, page=page)
         payload.update({
             "a": "abnormalList",
@@ -92,29 +91,20 @@ def _fetch_batch(client, shops) -> list[CancelOrder]:
             )
         except MabangApiError:
             raise MabangApiError("马帮取消订单列表格式异常，请重新登录后查询") from None
-        rows = data.get("orderDataList")
-        if not _true(data.get("success")) or not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-            raise MabangApiError("马帮取消订单列表返回异常，请检查账号权限或重新查询")
-        orders = [_identify_order(row, shops) for row in rows]
-        if orders:
-            fingerprint = tuple(sorted(order.order_id for order in orders))
-            if fingerprint in seen_pages:
-                raise MabangApiError("马帮返回重复的订单页，请重新查询")
-            seen_pages.add(fingerprint)
-            result.extend(orders)
+        return data
+
+    # The cancellation queue is live. Never combine two different totals,
+    # and never retry the synchronization request itself.
+    for attempt in range(2):
         try:
-            page_count = int(data.get("pageCount") or 0)
-            page_size = int(data.get("rowsPerPage") or PAGE_SIZE)
-        except (TypeError, ValueError):
-            raise MabangApiError("马帮取消订单分页信息无效") from None
-        if page_size < 1 or len(rows) > page_size or page_count < 0:
-            raise MabangApiError("马帮取消订单分页信息与返回行数不一致")
-        more = _true(data.get("hasMore")) or page < page_count
-        if more and not orders:
-            raise MabangApiError("马帮取消订单分页未返回完整数据")
-        if not more and (not orders or (page_count and page >= page_count) or len(orders) < page_size):
-            return result
-    raise MabangApiError("取消订单查询超过分页上限，请在马帮核对后重试")
+            return [
+                _identify_order(row, shops)
+                for data in order_page.iter_order_pages(fetch, context="马帮取消订单", max_pages=MAX_PAGES_PER_BATCH)
+                for row in data["orderDataList"]
+            ]
+        except order_page.OrderTotalChanged:
+            if attempt:
+                raise
 
 
 def _read_queue(client, progress: Callable[[str], None]) -> tuple[int, dict[str, CancelOrder]]:

@@ -11,6 +11,7 @@ import pandas as pd
 from bs4 import BeautifulSoup
 
 from backend.core.mabang_client import MabangApiError, MabangClient, decode_html_page
+from backend.services.sku_inventory_query import stock_page_rows, stock_pagination
 
 
 BASE_URL = "https://900853.private.mabangerp.com"
@@ -221,20 +222,24 @@ def build_stock_lookup_payload(sku: str) -> list[tuple[str, str]]:
 
 def lookup_stock_id(client: MabangClient, sku: str, stock_list_referer: str) -> StockLookup | None:
     data = post_form_json(client, STOCK_LIST_API_URL, build_stock_lookup_payload(sku), stock_list_referer)
-    if not data.get("success"):
-        raise MabangApiError(f"查询 SKU 失败: {sku}，返回: {safe_text(data.get('message')) or data}")
-    rows = data.get("stockData") or []
-    if not isinstance(rows, list):
-        raise MabangApiError(f"查询 SKU 返回字段异常: {sku}")
+    if data.get("success") not in (True, "1", "true"):
+        raise MabangApiError(f"查询 SKU 失败: {sku}")
+    rows = stock_page_rows(data, 1)
+    current, pages, count = stock_pagination(data)
+    if current not in (None, 1) or pages not in (None, 1) or (count is not None and count != len(rows)):
+        raise MabangApiError(f"SKU {sku} 的商品查询结果不完整，无法核对商品 ID")
     normalized_sku = sku.strip()
+    matched_ids = set()
     for row in rows:
-        if not isinstance(row, dict):
-            continue
         row_sku = safe_text(row.get("stockSku") or row.get("sku"))
         stock_id = safe_text(row.get("id") or row.get("stockId"))
-        if row_sku == normalized_sku and stock_id:
-            return StockLookup(sku=row_sku, stock_id=stock_id)
-    return None
+        if not row_sku or not stock_id:
+            raise MabangApiError(f"SKU {sku} 的查询结果缺少商品身份")
+        if row_sku == normalized_sku:
+            matched_ids.add(stock_id)
+    if len(matched_ids) > 1:
+        raise MabangApiError(f"SKU {sku} 对应多个商品 ID，无法确认采购日志")
+    return StockLookup(sku=normalized_sku, stock_id=matched_ids.pop()) if matched_ids else None
 
 
 def parse_purchase_log_rows(html_fragment: str) -> list[dict]:
@@ -242,8 +247,10 @@ def parse_purchase_log_rows(html_fragment: str) -> list[dict]:
     records: list[dict] = []
     for tr in soup.find_all("tr"):
         cells = [cell.get_text("\n", strip=True) for cell in tr.find_all("td")]
-        if len(cells) < len(OUTPUT_COLUMNS):
+        if not cells or (len(cells) == 1 and re.search(r"暂无(?:内容|数据|记录)|无数据", cells[0])):
             continue
+        if len(cells) < len(OUTPUT_COLUMNS):
+            raise MabangApiError("采购日志明细列不完整，请核对马帮返回格式")
         normalized = [re.sub(r"\s*\n\s*", "/", cell).strip() for cell in cells[: len(OUTPUT_COLUMNS)]]
         records.append(dict(zip(OUTPUT_COLUMNS, normalized)))
     return records
@@ -264,17 +271,24 @@ def fetch_purchase_log_page(
         ("createTimeSort", "2"),
     ]
     data = post_form_json(client, PURCHASE_LOG_API_URL, payload, referer)
-    if not data.get("success"):
-        raise MabangApiError(f"查询采购日志失败: stockId={stock_id}，返回: {safe_text(data.get('message')) or data}")
+    if data.get("success") not in (True, "1", "true"):
+        raise MabangApiError(f"采购日志第 {page} 页查询失败")
     total_num_text = safe_text(data.get("totalNum"))
-    total_num = int(total_num_text) if total_num_text.isdigit() else 0
-    return parse_purchase_log_rows(safe_text(data.get("message"))), total_num
+    if not re.fullmatch(r"[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+", total_num_text):
+        raise MabangApiError(f"采购日志第 {page} 页缺少有效的总条数")
+    if "page" in data and safe_text(data["page"]) != str(page):
+        raise MabangApiError(f"采购日志第 {page} 页返回了错误页码")
+    total_num = int(total_num_text.replace(",", ""))
+    records = parse_purchase_log_rows(safe_text(data.get("message")))
+    if not records and total_num:
+        raise MabangApiError(f"采购日志第 {page} 页提前返回空数据或缺少明细")
+    return records, total_num
 
 
 def purchase_date_in_range(record: dict, start_at: datetime, end_at: datetime) -> bool:
     purchase_at = parse_datetime(record.get("采购日期"))
     if purchase_at is None:
-        return False
+        raise MabangApiError("采购日志缺少有效的采购日期，无法核对日期范围")
     return start_at <= purchase_at <= end_at
 
 
@@ -298,7 +312,8 @@ def query_purchase_logs(job: PurchaseLogQuery, progress: ProgressCallback | None
             modify_referer, _ = open_iframe(client, STOCK_MODIFY_PAGE_PATH.format(stock_id=lookup.stock_id))
             page = 1
             sku_records = 0
-            fetched_records = 0
+            expected_total = None
+            seen_records: set[tuple[str, ...]] = set()
             while True:
                 records, total_num = fetch_purchase_log_page(
                     client,
@@ -307,16 +322,25 @@ def query_purchase_logs(job: PurchaseLogQuery, progress: ProgressCallback | None
                     rows_per_page=job.rows_per_page,
                     referer=modify_referer,
                 )
-                fetched_records += len(records)
+                if expected_total is None:
+                    expected_total = total_num
+                if expected_total != total_num:
+                    raise MabangApiError(f"{sku} 采购日志第 {page} 页总条数发生变化")
+                # The endpoint can return ten rows for a requested 500.
+                # Reconcile all rows before applying the local date filter.
+                if (not records and len(seen_records) < total_num) or len(seen_records) + len(records) > total_num:
+                    raise MabangApiError(f"{sku} 采购日志第 {page} 页与声明总条数不符")
                 for record in records:
+                    if not record.get("采购单号"):
+                        raise MabangApiError(f"{sku} 采购日志第 {page} 页缺少采购单号")
+                    key = tuple(record[column] for column in OUTPUT_COLUMNS)
+                    if key in seen_records:
+                        raise MabangApiError(f"{sku} 采购日志第 {page} 页存在重复明细或重复分页")
+                    seen_records.add(key)
                     if purchase_date_in_range(record, start_at, end_at):
                         output_records.append(record)
                         sku_records += 1
-                if not records:
-                    break
-                if total_num and fetched_records >= total_num:
-                    break
-                if len(records) < job.rows_per_page and not total_num:
+                if len(seen_records) == expected_total:
                     break
                 page += 1
                 if page > 500:

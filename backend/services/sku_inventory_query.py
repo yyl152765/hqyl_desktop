@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
@@ -123,7 +124,7 @@ def first_value(mapping: dict[str, Any], keys: Sequence[str]) -> object:
 
 def stock_row_identity(row: dict[str, Any]) -> str:
     stock_key = safe_text(first_value(row, ("stockId", "id", "stock_id"))) or safe_text(
-        first_value(row, ("stockSku", "sku"))
+        first_value(row, ("stockSku", "stockSkuRaw", "sku"))
     )
     if stock_key:
         return stock_key
@@ -131,29 +132,116 @@ def stock_row_identity(row: dict[str, Any]) -> str:
     return f"json:{hashlib.sha256(serialized.encode('utf-8')).hexdigest()}"
 
 
-def parse_pagination_state(data: dict[str, Any]) -> tuple[int | None, int | None]:
-    page_html = safe_text(data.get("pageHtml"))
+def is_empty_stock_response(data: dict[str, Any], page: int) -> bool:
+    # Verified against stock.getStockList: an empty first page omits stockData
+    # and hasData, returns pageHtml=false and the "暂无内容！" HTML template.
+    # The template also appears WITH populated stockData, so it alone is not
+    # evidence of an empty result. Never accept this shape mid-pagination.
+    message = data.get("message")
+    return (
+        page == 1
+        and data.get("success") is True
+        and "stockData" not in data
+        and "hasData" not in data
+        and data.get("pageHtml") is False
+        and isinstance(message, str)
+        and BeautifulSoup(message, "html.parser").get_text(" ", strip=True) == "暂无内容！"
+    )
+
+
+def stock_page_rows(data: dict[str, Any], page: int) -> list[dict[str, Any]]:
+    rows = data.get("stockData")
+    if not isinstance(rows, list):
+        if is_empty_stock_response(data, page):
+            return []
+        raise MabangApiError(f"库存 SKU 第 {page} 页缺少有效的 stockData")
+    if any(not isinstance(row, dict) for row in rows):
+        raise MabangApiError(f"库存 SKU 第 {page} 页记录格式异常")
+    if not rows and data.get("hasData") is True:
+        raise MabangApiError(f"库存 SKU 第 {page} 页标明有数据却未返回明细")
+    return rows
+
+
+def stock_pagination(data: dict[str, Any]) -> tuple[int | None, int | None, int | None]:
+    page_html = safe_text(data.get("pageHtml") or "")
     if not page_html:
-        return None, None
+        return None, None, None
     page_text = BeautifulSoup(page_html, "html.parser").get_text(" ", strip=True)
-    match = re.search(r"(\d+)\s*/\s*(\d+)\s*页", page_text)
+    count = re.search(r"共\s*(\d[\d,]*)\s*条", page_text)
+    total_count = int(count[1].replace(",", "")) if count else None
+    match = re.search(r"(\d[\d,]*)\s*/\s*(\d[\d,]*)\s*页", page_text)
     if not match:
-        return None, None
-    current_page = int(match.group(1))
-    total_pages = int(match.group(2))
-    if current_page < 1 or total_pages < 1:
-        return None, None
+        if total_count is None:
+            raise MabangApiError("库存 SKU 分页信息无法识别")
+        return None, None, total_count
+    current_page = int(match[1].replace(",", ""))
+    total_pages = int(match[2].replace(",", ""))
+    if total_pages == 0 and total_count == 0 and current_page in (0, 1):
+        return None, None, 0
+    if not 1 <= current_page <= total_pages:
+        raise MabangApiError("库存 SKU 页码无效")
+    return current_page, total_pages, total_count
+
+
+def parse_pagination_state(data: dict[str, Any]) -> tuple[int | None, int | None]:
+    current_page, total_pages, _ = stock_pagination(data)
     return current_page, total_pages
+
+
+@dataclass
+class StockPagination:
+    """Validate each stock.getStockList response before applying local filters."""
+
+    expected_pages: int | None = None
+    expected_count: int | None = None
+    seen: set[str] = field(default_factory=set)
+
+    def accept(
+        self, data: dict[str, Any], rows: list[dict[str, Any]], page: int, page_size: int, context: str,
+    ) -> bool:
+        current, pages, count = stock_pagination(data)
+        if current is not None and current != page:
+            raise MabangApiError(f"{context}返回了错误页码")
+        if pages is not None:
+            if self.expected_pages is not None and self.expected_pages != pages:
+                raise MabangApiError(f"{context}总页数发生变化")
+            self.expected_pages = pages
+        if count is not None:
+            if self.expected_count is not None and self.expected_count != count:
+                raise MabangApiError(f"{context}总条数发生变化")
+            self.expected_count = count
+        if not rows and ((self.expected_pages or 1) > 1 or (self.expected_count or 0) > len(self.seen)):
+            raise MabangApiError(f"{context}提前返回空数据")
+        for row in rows:
+            if not safe_text(first_value(row, ("stockSku", "stockSkuRaw", "sku"))):
+                raise MabangApiError(f"{context}缺少 SKU 编码")
+            identity = stock_row_identity(row)
+            if identity in self.seen:
+                raise MabangApiError(f"{context}出现重复 SKU 或重复分页，无法确认结果完整")
+            self.seen.add(identity)
+        # Mabang can cap the requested page size. Prefer declared totals
+        # and keep them even if an intermediate response omits the counters.
+        finished = page == self.expected_pages if self.expected_pages is not None else len(rows) < page_size
+        if self.expected_count is not None:
+            received = len(self.seen)
+            complete = received == self.expected_count
+            if received > self.expected_count or (self.expected_pages is not None and finished != complete):
+                raise MabangApiError(f"{context}已读取 {received} 条，与总数 {self.expected_count} 不符")
+            return complete
+        return finished
 
 
 def parse_number(value: object) -> float:
     text = safe_text(value).replace(",", "")
-    if not text:
+    if text in {"", "-", "--"}:
         return 0.0
     try:
-        return float(text)
-    except (TypeError, ValueError):
-        return 0.0
+        number = float(text)
+    except (TypeError, ValueError) as exc:
+        raise MabangApiError("库存明细数量格式异常，无法核算库存") from exc
+    if not math.isfinite(number):
+        raise MabangApiError("库存明细数量不是有限数值")
+    return number
 
 
 def normalize_number(value: object) -> int | float:
@@ -453,8 +541,7 @@ def query_inventory_records(
         for developer_index, developer in enumerate(selected_options, start=1):
             page = 1
             developer_record_count = 0
-            seen_stock_rows: set[str] = set()
-            previous_page_signature: tuple[str, ...] | None = None
+            pagination = StockPagination()
             while True:
                 _emit(
                     progress,
@@ -462,59 +549,26 @@ def query_inventory_records(
                 )
                 payload = build_stock_query_payload(job, developer_id=developer.id, page=page)
                 data = post_form_json(client, STOCK_LIST_API_URL, payload, referer)
-                if not data.get("success"):
-                    raise MabangApiError(
-                        f"{developer.name} 的库存 SKU 查询失败：{safe_text(data.get('message')) or data}"
-                    )
-                rows = data.get("stockData") or []
-                if not isinstance(rows, list):
-                    raise MabangApiError(f"{developer.name} 的库存 SKU 返回字段异常")
-                page_signature = tuple(
-                    stock_row_identity(stock_row)
-                    for stock_row in rows
-                    if isinstance(stock_row, dict)
-                )
-                if rows and previous_page_signature is not None and page_signature == previous_page_signature:
-                    _emit(
-                        progress,
-                        f"[{developer_index}/{len(selected_options)}] {developer.name}：马帮返回了重复分页，已停止继续翻页",
-                    )
-                    break
-                previous_page_signature = page_signature
-                new_stock_row_count = 0
+                context = f"{developer.name} 库存 SKU 第 {page} 页"
+                if data.get("success") not in (True, "1", "true"):
+                    raise MabangApiError(f"{context}查询失败")
+                rows = stock_page_rows(data, page)
+                finished = pagination.accept(data, rows, page, job.rows_per_page, context)
                 for stock_row in rows:
-                    if not isinstance(stock_row, dict):
-                        continue
-                    stock_key = stock_row_identity(stock_row)
-                    if stock_key and stock_key in seen_stock_rows:
-                        continue
-                    if stock_key:
-                        seen_stock_rows.add(stock_key)
-                    new_stock_row_count += 1
+                    warehouses = stock_row.get("stockWarehouseData")
+                    if not isinstance(warehouses, list) or any(not isinstance(item, dict) for item in warehouses):
+                        raise MabangApiError(f"{context}缺少有效的仓库明细")
                     if not row_matches_created_range(stock_row, job):
                         continue
                     for record in flatten_stock_warehouse_rows(stock_row, developer=developer):
                         warehouse_key = record["warehouse_id"] or record["warehouse_name"]
                         detail_key = (developer.id, record["sku"], safe_text(warehouse_key))
                         if detail_key in seen_details:
-                            continue
+                            raise MabangApiError(f"{context}存在重复的 SKU 仓库明细")
                         seen_details.add(detail_key)
                         records.append(record)
                         developer_record_count += 1
-                current_page, total_pages = parse_pagination_state(data)
-                if current_page is not None and total_pages is not None and current_page >= total_pages:
-                    _emit(
-                        progress,
-                        f"[{developer_index}/{len(selected_options)}] {developer.name}：已到最后一页（{current_page}/{total_pages}）",
-                    )
-                    break
-                if rows and new_stock_row_count == 0:
-                    _emit(
-                        progress,
-                        f"[{developer_index}/{len(selected_options)}] {developer.name}：当前分页没有新增 SKU，已停止继续翻页",
-                    )
-                    break
-                if not rows or len(rows) < job.rows_per_page:
+                if finished:
                     break
                 page += 1
                 if page > MAX_PAGE_COUNT:

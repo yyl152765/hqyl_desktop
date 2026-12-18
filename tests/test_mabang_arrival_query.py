@@ -7,7 +7,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, Sequence
 from urllib.parse import parse_qs, urlparse
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 from openpyxl import Workbook, load_workbook
@@ -29,6 +29,7 @@ from backend.services.mabang_arrival_query import (
     parse_arrival_total_pages,
     parse_export_template,
     parse_remark_lines,
+    query_arrival_batches,
     resolve_arrival_output_dir,
     run_mabang_arrival_query,
     _run_export_steps,
@@ -438,6 +439,47 @@ class MabangArrivalQueryTests(unittest.TestCase):
             124,
         )
         self.assertEqual(parse_arrival_total_pages(False), 0)
+
+    def _arrival_pages(self, *responses, remarks=("测试",)):
+        client = Mock()
+        url = "https://example.test/"
+        client.client.post.side_effect = [_response("POST", url, json_data=data) for data in responses]
+        result = query_arrival_batches(client, remarks, referer=url, rows_per_page=2)
+        self.assertEqual(client.client.post.call_count, len(responses))
+        return result
+
+    def test_arrival_verifies_each_remark_separately_with_shared_batch(self) -> None:
+        first = _batch_html("1", "A", "测试")
+        shared = _batch_html("2", "B", "测试")
+        batches, missing = self._arrival_pages(
+            {"success": True, "message": first, "pageHtml": "共2条 1/2页"},
+            {"success": True, "message": shared, "pageHtml": "共2条 2/2页"},
+            {"success": True, "message": shared, "pageHtml": "共1条 1/1页"},
+            {"success": True, "message": "<div>暂无数据</div>", "pageHtml": False},
+            remarks=("测试", "同批", "未命中"),
+        )
+        self.assertEqual([batch.batch_code for batch in batches], ["A", "B"])
+        self.assertEqual(batches[-1].matched_remarks, ("测试", "同批"))
+        self.assertEqual(missing, ("未命中",))
+
+    def test_arrival_rejects_repeats_bad_metadata_and_truncation(self) -> None:
+        first = {"success": True, "message": _batch_html("1", "A", "测试"), "pageHtml": "共2条 1/2页"}
+        last = {"success": True, "message": _batch_html("2", "B", "测试"), "pageHtml": "共2条 2/2页"}
+        for reply in [
+            first, dict(last, message=first["message"]), dict(last, message=""),
+            dict(last, message="<div>暂无数据</div>"), dict(last, pageHtml="2/3页"),
+            dict(last, pageHtml="共3条 2/2页"), dict(last, pageHtml="分页变更"),
+            dict(last, message=_batch_html("", "B", "测试")), {"success": True},
+        ]:
+            with self.subTest(reply=reply), self.assertRaises(MabangApiError):
+                self._arrival_pages(first, reply)
+        for reply in [
+            {"success": True}, dict(first, pageHtml="共2条 1/1页"),
+            {"success": True, "message": first["message"] + last["message"]},
+            {"success": True, "message": first["message"] + _batch_html("1", "C", "测试"), "pageHtml": "1/1页"},
+        ]:
+            with self.subTest(reply=reply), self.assertRaises(MabangApiError):
+                self._arrival_pages(reply)
 
     def test_template_discovers_all_49_fields_and_builds_parallel_arrays(self) -> None:
         template = parse_export_template(

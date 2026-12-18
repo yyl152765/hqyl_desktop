@@ -268,12 +268,12 @@ def parse_arrival_batches(message_html: Any) -> list[ArrivalBatch]:
 
     soup = BeautifulSoup(html_text, "html.parser")
     batches: list[ArrivalBatch] = []
-    seen: set[str] = set()
+    seen: dict[str, str] = {}
     for checkbox in soup.select('input[name="allot[]"]'):
         allocation_id = _safe_text(checkbox.get("value"))
         batch_code = _safe_text(checkbox.get("data-code"))
         if not allocation_id:
-            continue
+            raise MabangApiError("调拨列表存在缺少调拨 ID 的记录")
 
         allocation_list = checkbox.find_parent("ul")
         container: Tag | None = None
@@ -302,10 +302,11 @@ def parse_arrival_batches(message_html: Any) -> list[ArrivalBatch]:
                 _safe_text(remark_node.get_text(" ", strip=True) or remark_node.get("value"))
             )
 
-        key = allocation_id or batch_code
-        if key in seen:
+        if allocation_id in seen:
+            if seen[allocation_id] != batch_code:
+                raise MabangApiError("调拨列表中同一调拨 ID 的批次编号不一致")
             continue
-        seen.add(key)
+        seen[allocation_id] = batch_code
         batches.append(
             ArrivalBatch(
                 allocation_id=allocation_id,
@@ -316,19 +317,30 @@ def parse_arrival_batches(message_html: Any) -> list[ArrivalBatch]:
     return batches
 
 
-def parse_arrival_total_pages(page_html: Any) -> int:
-    """Return zero for an empty result and otherwise parse ``current/total``."""
-
-    if page_html is False or page_html is None:
-        return 0
+def _arrival_pagination(page_html: Any) -> tuple[int | None, int | None, int | None]:
     text = str(page_html or "").strip()
     if not text:
-        return 0
+        return None, None, None
     soup_text = BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
-    match = re.search(r"[\d,]+\s*/\s*([\d,]+)\s*(?:页)?", soup_text)
+    count = re.search(r"共\s*(\d[\d,]*)\s*条", soup_text)
+    total_count = int(count[1].replace(",", "")) if count else None
+    match = re.search(r"(\d[\d,]*)\s*/\s*(\d[\d,]*)", soup_text)
     if not match:
-        return 1
-    return max(1, int(match.group(1).replace(",", "")))
+        if total_count is None:
+            raise MabangApiError("调拨分页信息无法识别")
+        return None, None, total_count
+    current, pages = (int(value.replace(",", "")) for value in match.groups())
+    if pages == 0 and total_count == 0 and current in (0, 1):
+        return None, None, 0
+    if not 1 <= current <= pages:
+        raise MabangApiError("调拨列表页码无效")
+    return current, pages, total_count
+
+
+def parse_arrival_total_pages(page_html: Any) -> int:
+    """Return zero for an empty result and otherwise parse ``current/total``."""
+    _, pages, count = _arrival_pagination(page_html)
+    return pages or int(bool(count))
 
 
 def query_arrival_batches(
@@ -348,7 +360,9 @@ def query_arrival_batches(
 
     for remark_index, remark in enumerate(remarks, start=1):
         _emit(progress, f"[{remark_index}/{total_remarks}] 查询备注: {remark}")
-        matched_this_remark = False
+        seen_ids: set[str] = set()
+        expected_pages = expected_count = None
+        fetched_count = 0
         page = 1
         while True:
             payload = build_arrival_search_payload(
@@ -368,20 +382,44 @@ def query_arrival_batches(
                 },
             )
             response.raise_for_status()
-            response_payload = _json_object(response, context=f"备注“{remark}”第 {page} 页")
-            if response_payload.get("success") is False:
-                raise MabangApiError(
-                    f"备注“{remark}”第 {page} 页查询失败: {response_payload}"
-                )
+            context = f"备注“{remark}”第 {page} 页"
+            response_payload = _json_object(response, context=context)
+            if response_payload.get("success", True) not in (True, "true", "1"):
+                raise MabangApiError(f"{context}查询失败")
+
+            current, pages, count = _arrival_pagination(_search_page_html(response_payload))
+            if current is not None and current != page:
+                raise MabangApiError(f"{context}返回了错误页码")
+            if pages is not None:
+                if expected_pages is not None and pages != expected_pages:
+                    raise MabangApiError(f"{context}总页数发生变化")
+                expected_pages = pages
+            if count is not None:
+                if expected_count is not None and count != expected_count:
+                    raise MabangApiError(f"{context}总条数发生变化")
+                expected_count = count
 
             message_html = _search_result_html(response_payload)
             page_batches = parse_arrival_batches(message_html)
-            if page_batches:
-                matched_this_remark = True
-            elif message_html and not _is_no_data_fragment(message_html):
-                raise MabangApiError(
-                    f"备注“{remark}”第 {page} 页返回了无法解析的调拨列表"
-                )
+            if not page_batches:
+                if page > 1 or expected_count or (expected_pages or 1) > 1:
+                    raise MabangApiError(f"{context}调拨列表提前返回空数据")
+                if message_html:
+                    empty = _is_no_data_fragment(message_html)
+                else:
+                    empty = expected_count == 0 or (
+                        response_payload.get("pageHtml") is False and response_payload.get("message") in (False, "")
+                    )
+                if not empty:
+                    raise MabangApiError(f"{context}返回了无法解析的调拨列表")
+                break
+            page_ids = {batch.allocation_id for batch in page_batches}
+            if page_ids <= seen_ids:
+                raise MabangApiError(f"{context}重复分页，未返回新的调拨批次")
+            seen_ids.update(page_ids)
+            # A batch can span multiple matching records. Reconcile the raw
+            # count for this remark separately from the unique export IDs.
+            fetched_count += len(page_batches)
 
             for batch in page_batches:
                 existing = by_allocation_id.get(batch.allocation_id)
@@ -391,6 +429,8 @@ def query_arrival_batches(
                         matched_remarks=(remark,),
                     )
                     continue
+                if existing.batch_code and batch.batch_code and existing.batch_code != batch.batch_code:
+                    raise MabangApiError(f"{context}同一调拨 ID 的批次编号不一致")
                 matched_remarks = existing.matched_remarks
                 if remark not in matched_remarks:
                     matched_remarks += (remark,)
@@ -401,16 +441,27 @@ def query_arrival_batches(
                     matched_remarks=matched_remarks,
                 )
 
-            total_pages = parse_arrival_total_pages(_search_page_html(response_payload))
-            if not message_html or page >= max(1, total_pages):
+            if expected_pages is not None:
+                finished = page == expected_pages
+            elif expected_count is not None:
+                finished = fetched_count == expected_count
+            else:
+                if len(page_batches) >= int(payload["rowsPerPage"]):
+                    raise MabangApiError(f"{context}已满页但缺少调拨分页信息")
+                finished = True
+            if expected_count is not None and (
+                fetched_count > expected_count or finished != (fetched_count == expected_count)
+            ):
+                raise MabangApiError(f"{context}调拨条数与声明总数不符")
+            if finished:
                 break
-            if total_pages > max_pages or page >= max_pages:
+            if (expected_pages or 0) > max_pages or page >= max_pages:
                 raise MabangApiError(
                     f"备注“{remark}”分页超过安全上限 {max_pages} 页"
                 )
             page += 1
 
-        if not matched_this_remark:
+        if not seen_ids:
             unmatched.append(remark)
             _emit(progress, f"未查询到备注: {remark}")
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 
@@ -17,9 +17,13 @@ from backend.services.vietnam_income_collection import (
     write_manifest,
 )
 from backend.services.vietnam_mabang_income import (
+    REQUIRED_DETAIL_SOURCE_FIELDS,
+    _validate_detail_source_fields,
     build_income_detail_form,
     build_income_summary_form,
     discover_shopee_vietnam_shops,
+    fetch_income_detail_rows,
+    fetch_income_summary,
     normalize_income_rows,
     parse_income_pagination,
     parse_income_summary_table,
@@ -108,6 +112,95 @@ class VietnamMabangIncomeTests(unittest.TestCase):
     def test_pagination_parser_reads_total_pages_and_rows(self) -> None:
         page_html = "<div>每页 1000 条 共 3369 条 当前显示第 1-1000 条 1/4 页</div>"
         self.assertEqual(parse_income_pagination(page_html), (4, 3369))
+
+    def test_detail_pages_verify_response_identity_count_and_replay(self) -> None:
+        first_rows = [
+            {"platformOrder": str(n), "stockSku": "A", "shopName": "S", "itemTotal": "5"}
+            for n in range(100)
+        ]
+        last_rows = [dict(row, stockSku="B") for row in first_rows]
+        first = {
+            "success": True, "pageHtml": "每页 100 条 共 200 条 当前显示第 1-100 条 1/2 页 1 2 跳转",
+            "exportData": first_rows,
+        }
+        for html, data, error in [
+            ("1/2 页 共 200 条", last_rows, "页码异常"),
+            ("2/3 页 共 200 条", last_rows, "总页数"),
+            ("2/2 页 共 201 条", last_rows, "总条数"),
+            ("共 200 条 当前显示第 1-100 条 2/2 页", last_rows, "范围"),
+            ("2/2 页 共 200 条", last_rows[:-1], "不完整"),
+            ("2/2 页 共 200 条", [], "为空"),
+            ("2/2 页 共 200 条", [dict(row, rowNumber=i) for i, row in enumerate(reversed(first_rows))], "重复"),
+            ("共 200 条 当前显示第 101-200 条 2/2 页", last_rows, ""),
+        ]:
+            with self.subTest(error=error):
+                client = Mock()
+                client.post_form_json.side_effect = [first, dict(first, pageHtml=html, exportData=data)]
+                args = (client, ["101"], "2026-05-01", "2026-05-31")
+                if error:
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        fetch_income_detail_rows(*args, page_size=100)
+                else:
+                    rows, meta = fetch_income_detail_rows(*args, page_size=100)
+                    self.assertEqual(rows, first_rows + last_rows)
+                    self.assertEqual(meta["row_count"], 200)
+                    totals = validate_income_totals(
+                        normalize_income_rows(rows), [{"店铺名称": "S", "订单数": "100", "应收货款": "1000"}],
+                    )
+                    self.assertEqual(totals["status"], "passed")
+
+    def test_single_page_needs_a_confirmed_total(self) -> None:
+        client = Mock()
+        args = (client, ["101"], "2026-05-01", "2026-05-31")
+        rows = [{"platformOrder": "A"}]
+        for html in ("", "1/1 页", "共 2 条", "2/2 页 共 2 条"):
+            with self.subTest(html=html), self.assertRaises(RuntimeError):
+                client.post_form_json.return_value = {"success": True, "pageHtml": html, "exportData": rows}
+                fetch_income_detail_rows(*args)
+        client.post_form_json.return_value = {"success": True, "pageHtml": "共 1 条", "exportData": rows}
+        self.assertEqual(fetch_income_detail_rows(*args)[0], rows)
+
+    def test_detail_fields_and_summary_must_allow_per_store_validation(self) -> None:
+        raw = dict.fromkeys(REQUIRED_DETAIL_SOURCE_FIELDS, "")
+        raw.update(platformOrder="A", shopName="S", itemTotal=0)
+        _validate_detail_source_fields([raw])
+        for bad in (dict(raw, shopName=" "), dict(raw, itemTotal=None)):
+            with self.assertRaises(RuntimeError):
+                _validate_detail_source_fields([raw, bad])
+        detail = normalize_income_rows([raw])[0]
+        summary = {"店铺名称": "S", "订单数": "1", "应收货款": "0"}
+        for details, summaries in [
+            ([], []), ([detail], []), ([dict(detail, 店铺名称="")], [summary]),
+            ([detail], [summary, summary]), ([detail], [dict(summary, 店铺名称=" ")]),
+        ]:
+            with self.assertRaises(RuntimeError):
+                validate_income_totals(details, summaries)
+
+    def test_empty_or_truncated_summary_is_rejected_before_export(self) -> None:
+        client = Mock()
+        html = ('<tr><td>1</td><td>S</td><td data-field="totalNum">1</td>'
+                '<td data-field="itemTotal">10</td></tr>')
+        for table, page in [
+            ("", ""), (html, "1/2 页"), (html.replace(">S<", "><"), ""),
+            (html, "共 2 条 1/1 页"), (html, "共 1 条 当前显示第 2-2 条"),
+            (html.replace(">10<", "><"), ""), (html.replace(">10<", ">--<"), ""),
+        ]:
+            with self.assertRaises(RuntimeError):
+                client.post_form_json.return_value = {"success": True, "tableContent": table, "pageHtml": page}
+                fetch_income_summary(client, ["101"], "2026-05-01", "2026-05-31")
+
+    def test_malformed_receivable_and_fractional_count_never_pass_by_rounding(self) -> None:
+        detail = {"店铺名称": "S", "订单编号": "A", "收入-应收货款": 0}
+        summary = {"店铺名称": "S", "订单数": "1", "应收货款": 0}
+        for invalid in ("无效", "NaN", "", None, "--", "0.0.0"):
+            with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                validate_income_totals([{**detail, "收入-应收货款": invalid}], [summary])
+        with self.assertRaises(RuntimeError):
+            validate_income_totals([detail], [dict(summary, 订单数="1.5")])
+        result = validate_income_totals(
+            [{**detail, "收入-应收货款": "-1,200.50"}], [dict(summary, 应收货款="-1200.5")],
+        )
+        self.assertEqual(result["status"], "passed")
 
     def test_normalize_income_rows_maps_required_finance_fields(self) -> None:
         rows = normalize_income_rows(

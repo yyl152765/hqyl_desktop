@@ -49,6 +49,7 @@ PAGE_ENTRIES = {
     "bigseller-claim-query": "bigseller-claim-query.html",
     "bigseller-link-query": "bigseller-link-query.html",
     "erp-sku-earliest-store": "erp-sku-earliest-store.html",
+    "erp-sku-promo-price": "erp-sku-promo-price.html",
     "lazada-monthly-report": "lazada-monthly-report.html",
     "lazada-withdrawal-statistics": "lazada-withdrawal-statistics.html",
     "lazada-ads-monthly": "lazada-ads-monthly.html",
@@ -570,6 +571,31 @@ def self_check() -> int:
         erp_out = export_erp_sku_workbook(erp_input, [erp_row], check_dir / "erp-out")
         if not erp_out.is_file():
             raise RuntimeError("ERP SKU earliest store workbook export check failed")
+
+        from backend.services.erp_sku_promo_price_workbook import (
+            export_workbook as export_erp_promo_workbook,
+            load_input as load_erp_promo_input,
+        )
+
+        promo_source = check_dir / "erp-promo-input.xlsx"
+        promo_book = Workbook()
+        promo_book.active.title = "Sheet1"
+        promo_book.active.append(["hqfw0124B"])
+        promo_book.save(promo_source)
+        promo_book.close()
+        promo_input = load_erp_promo_input(promo_source, "Sheet1")
+        promo_out = export_erp_promo_workbook(
+            promo_input,
+            [{"sku": "hqfw0124B", "promo_price": 37.0, "currency": "PHP", "mode_count": 4, "total_count": 4,
+              "is_tied": False, "tied_detail": "", "top5_dist": "37.00(4条)", "has_fuzzy_extra": False,
+              "status": "matched", "message": ""}],
+            [],
+            check_dir / "erp-promo-out",
+            {"group_name": "自检店铺组", "timestamp_tag": "20261218_000000", "is_complete": True,
+             "summary_items": [("店铺组", "自检店铺组")]},
+        )
+        if not promo_out.is_file():
+            raise RuntimeError("ERP SKU promo price workbook export check failed")
 
     return 0
 

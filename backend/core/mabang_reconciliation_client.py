@@ -18,6 +18,9 @@ from urllib.parse import urljoin
 
 import httpx
 
+from backend.core.mabang_client import MabangApiError as OrderPageError
+from backend.core.mabang_order_client import iter_order_pages
+
 LOGGER = logging.getLogger(__name__)
 
 DEFAULT_USER_AGENT = (
@@ -27,6 +30,7 @@ DEFAULT_USER_AGENT = (
 DEFAULT_TIMEOUT_SECONDS = 60
 DEFAULT_MAX_WORKERS = 1
 DEFAULT_ORDER_BATCH_SIZE = 2000
+MAX_ORDER_BATCH_PAGES = 2000
 DEFAULT_RETRY_ATTEMPTS = 3
 DEFAULT_RETRY_BACKOFF_SECONDS = 2
 LOGIN_PAGE_PATH = "/index.htm"
@@ -284,79 +288,53 @@ class MabangClient:
 
         return results
 
+    def _search_order_chunk(
+        self, chunk: Sequence[str], *, field: str, rows_per_page: int, context: str,
+    ) -> dict[str, MabangOrderInfo]:
+        requested = set(chunk)
+        search = {
+            "OrderSearch.batchSearch": f"Order.{field}",
+            "OrderSearch.batchSearchValue": ",".join(chunk),
+            "OrderSearch.fuzzySearchConditions3": "1",
+        }
+
+        def fetch_page(page: int) -> dict[str, Any]:
+            data = {**self._build_order_payload_base(rows_per_page=rows_per_page, page=page), **search}
+            try:
+                return self._post_form_with_retry(
+                    self._url(ORDER_QUERY_PATH), data=data, headers=self._order_headers(),
+                    retry_attempts=DEFAULT_RETRY_ATTEMPTS if field == "platformOrderId" else 1,
+                )
+            except (MabangApiError, ValueError):
+                raise MabangApiError(f"{context}第 {page} 页请求失败") from None
+
+        results: dict[str, MabangOrderInfo] = {}
+        try:
+            pages = iter_order_pages(fetch_page, context=context, max_pages=MAX_ORDER_BATCH_PAGES)
+            for page, payload in enumerate(pages, start=1):
+                rows = payload["orderDataList"]
+                LOGGER.info("%s第 %s 页命中 %s 个订单", context, page, len(rows))
+                for row in rows:
+                    number = _safe_text(row.get(field))
+                    if number not in requested:
+                        raise MabangApiError(f"{context}第 {page} 页返回了未指定的单号，请重新查询")
+                    # Split packages have distinct internal IDs but share a lookup key.
+                    if number not in results:
+                        results[number] = self._build_order_info(row)
+        except OrderPageError as exc:
+            raise MabangApiError(str(exc)) from exc
+        return results
+
     def _search_orders_by_tracking_chunk(self, chunk: Sequence[str]) -> tuple[dict[str, MabangOrderInfo], list[str]]:
-        chunk_results: dict[str, MabangOrderInfo] = {}
-        matched_tracking_numbers: set[str] = set()
-        page = 1
-        while True:
-            response = self.client.post(
-                self._url(ORDER_QUERY_PATH),
-                data={
-                    **self._build_order_payload_base(rows_per_page=100, page=page),
-                    "OrderSearch.batchSearch": "Order.trackNumber",
-                    "OrderSearch.batchSearchValue": ",".join(chunk),
-                    "OrderSearch.fuzzySearchConditions3": "1",
-                },
-                headers=self._order_headers(),
-            )
-            response.raise_for_status()
-            payload = response.json()
-            if not payload.get("success"):
-                raise MabangApiError(f"马帮货运单批量查询失败: {payload}")
-
-            rows = payload.get("orderDataList") or []
-            LOGGER.info(
-                "马帮货运单批量查询页 %s 命中 %s 个订单",
-                page,
-                len(rows),
-            )
-            for row in rows:
-                order = self._build_order_info(row)
-                tracking_number = order.tracking_number
-                if tracking_number:
-                    matched_tracking_numbers.add(tracking_number)
-                    if tracking_number not in chunk_results:
-                        chunk_results[tracking_number] = order
-
-            if len(rows) < 100:
-                break
-            page += 1
-
-        missing_tracking_numbers = [tracking_number for tracking_number in chunk if tracking_number not in matched_tracking_numbers]
-        return chunk_results, missing_tracking_numbers
+        chunk_results = self._search_order_chunk(
+            chunk, field="trackNumber", rows_per_page=100, context="马帮货运单批量查询",
+        )
+        return chunk_results, [number for number in chunk if number not in chunk_results]
 
     def _search_orders_by_platform_order_id_chunk(self, chunk: Sequence[str]) -> dict[str, MabangOrderInfo]:
-        chunk_results: dict[str, MabangOrderInfo] = {}
-        rows_per_page = 500
-        page = 1
-        while True:
-            payload = self._post_form_with_retry(
-                self._url(ORDER_QUERY_PATH),
-                data={
-                    **self._build_order_payload_base(rows_per_page=rows_per_page, page=page),
-                    "OrderSearch.batchSearch": "Order.platformOrderId",
-                    "OrderSearch.batchSearchValue": ",".join(chunk),
-                    "OrderSearch.fuzzySearchConditions3": "1",
-                },
-                headers=self._order_headers(),
-            )
-
-            rows = payload.get("orderDataList") or []
-            LOGGER.info(
-                "Mabang platform order batch page %s hit %s orders",
-                page,
-                len(rows),
-            )
-            for row in rows:
-                order = self._build_order_info(row)
-                if order.platform_order_id and order.platform_order_id not in chunk_results:
-                    chunk_results[order.platform_order_id] = order
-
-            if len(rows) < rows_per_page:
-                break
-            page += 1
-
-        return chunk_results
+        return self._search_order_chunk(
+            chunk, field="platformOrderId", rows_per_page=500, context="马帮平台订单批量查询",
+        )
 
     def search_orders_by_platform_order_ids(
         self,
@@ -479,6 +457,8 @@ class MabangClient:
             response = self.client.post(url, data=data, headers=headers)
             response.raise_for_status()
             payload = response.json()
+            if not isinstance(payload, dict):
+                raise MabangApiError("马帮接口响应格式异常")
             last_payload = payload
             if payload.get("success"):
                 return payload

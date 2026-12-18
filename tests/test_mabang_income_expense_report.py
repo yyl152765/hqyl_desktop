@@ -450,6 +450,44 @@ class MabangIncomeExpenseReportTests(unittest.TestCase):
             all(call["expresstimeTimeStart"] == "2026-08-01 00:00:00" for call in client.calls)
         )
 
+    def test_direct_detail_queries_reject_replay_and_missing_pagination(self) -> None:
+        rows = [{"platformOrder": "A"}, {"platformOrder": "B"}]
+        first = {"success": True, "pageHtml": "1/2页 共4条", "exportData": rows}
+        for last in (
+            first, dict(first, pageHtml="2/2页 共4条", exportData=rows[::-1]),
+            dict(first, pageHtml="2/2页 共5条"), dict(first, pageHtml="2/2页"),
+            dict(first, pageHtml="2/2页 共4条", exportData=[{"platformOrder": "C"}, {}]),
+        ):
+            client = FakeIncomeClient()
+            with self.subTest(last=last), patch.object(client, "post_form_json", side_effect=[first, last]):
+                with self.assertRaises(RuntimeError):
+                    fetch_target_rows(client, OVERSEAS_WAREHOUSES[0], "2026-08-01", "2026-08-17", concurrency=1)
+
+    def test_direct_query_recognizes_only_the_last_totals_object(self) -> None:
+        client = FakeIncomeClient()
+        totals = dict(itemTotal=12, quantityTotal=2, shippingTotal=1, refundCost=0)
+        detail = dict(platformOrder="A", shopName="X", itemTotal=12)
+        good = {"success": True, "pageHtml": "共1条", "exportData": [detail, totals]}
+        responses = [
+            good, dict(good, exportData=[totals, detail]),
+            dict(good, exportData=[detail, dict(totals, shopName="X")]),
+        ]
+        with patch.object(client, "post_form_json", side_effect=responses):
+            args = client, OVERSEAS_WAREHOUSES[0], "2026-08-01", "2026-08-17"
+            self.assertEqual(fetch_target_rows(*args)[0], [detail])
+            for _ in range(2):
+                with self.assertRaises(RuntimeError):
+                    fetch_target_rows(*args)
+
+    def test_direct_query_accepts_only_confirmed_empty_result(self) -> None:
+        client = FakeIncomeClient()
+        empty = {"success": True, "pageHtml": "共0条", "exportData": []}
+        with patch.object(client, "post_form_json", side_effect=[empty, dict(empty, pageHtml="")]):
+            args = client, OVERSEAS_WAREHOUSES[0], "2026-08-01", "2026-08-17"
+            self.assertEqual(fetch_target_rows(*args)[0], [])
+            with self.assertRaises(RuntimeError):
+                fetch_target_rows(*args)
+
     def test_process_income_rows_keeps_legacy_columns_and_removes_total_rows(self) -> None:
         frame = process_income_rows(
             [
@@ -534,6 +572,50 @@ class MabangIncomeExpenseReportTests(unittest.TestCase):
             ["1", "server-cache-2"],
         )
         self.assertEqual(export_requests[0].url.params.get_list("field[]"), list(INCOME_EXPORT_FIELDS))
+
+    def test_replayed_chunk_restarts_group_or_preserves_previous_file(self) -> None:
+        for persistent in (False, True):
+            with self.subTest(persistent=persistent), tempfile.TemporaryDirectory() as temp_dir:
+                forms = []
+                cursors = []
+                first = [_official_export_row("SAME", marker) for marker in ("A", "B")]
+                last = [_official_export_row("SAME", marker) for marker in ("C", "D")]
+
+                def handler(request: httpx.Request) -> httpx.Response:
+                    if request.method == "POST":
+                        forms.append(request.content)
+                        return httpx.Response(200, json=_official_query_payload(4))
+                    page = int(request.url.params["pageNo"])
+                    cursors.append((page, request.url.params["cacheKey"]))
+                    if page == 0:
+                        data = [RAW_EXPORT_HEADER, *first]
+                    elif persistent or len(forms) == 1:
+                        data = [*reversed(first), _official_export_row("合计")]
+                    else:
+                        data = last
+                    return httpx.Response(200, json=_official_chunk_payload(
+                        data, cache_key="next", has_next=page == 0, max_page=1,
+                    ))
+
+                exporter, http_client = _make_official_exporter(handler)
+                output = Path(temp_dir) / "report.csv"
+                output.write_bytes(b"previous")
+                args = (REPORT_CATEGORIES[0], "2026-08-01", "2026-08-31", output)
+                try:
+                    if persistent:
+                        with self.assertRaisesRegex(IncomeExpenseExportError, "分片.*重复"):
+                            exporter.export_to_csv(*args)
+                        self.assertEqual(output.read_bytes(), b"previous")
+                    else:
+                        self.assertEqual(exporter.export_to_csv(*args), (4, 2))
+                        rows = _read_csv_rows(output)[1:]
+                        self.assertEqual([row[1] for row in rows], ["TX-A", "TX-B", "TX-C", "TX-D"])
+                finally:
+                    http_client.close()
+                self.assertEqual(len(forms), 2)
+                self.assertEqual(forms[0], forms[1])
+                self.assertEqual(cursors, [(0, "1"), (1, "next")] * 2)
+                self.assertEqual(list(Path(temp_dir).glob(".*.part")), [])
 
     def test_malaysia_export_handles_one_real_no_data_group_and_merges_one_csv(self) -> None:
         requests: list[httpx.Request] = []

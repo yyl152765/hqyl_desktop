@@ -4,16 +4,20 @@ import csv
 import json
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable
 
 from bs4 import BeautifulSoup
 
 from backend.core.mabang_client import MabangApiError, MabangClient
+from backend.core.mabang_income_pages import (
+    fetch_checked_income_pages,
+    income_page_info,
+    parse_income_pagination as parse_income_pagination,
+)
 from backend.core.mabang_order_client import OrderShopInfo, list_order_shops
 from backend.services.vietnam_income_collection import (
     REPORT_TYPES,
@@ -548,39 +552,15 @@ def fetch_income_detail_rows(
     concurrency: int = DETAIL_CONCURRENCY,
     progress: ProgressCallback | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    first = _request_detail_page(client, shop_ids, start_date, end_date, 1, page_size)
-    first_rows = _data_detail_rows(first.get("exportData"))
-    page_count, expected_count = parse_income_pagination(str(first.get("pageHtml") or ""))
-    page_count = max(page_count, 1)
-    if page_count > DETAIL_MAX_PAGES:
-        raise RuntimeError(f"马帮收支明细页数超过保护上限：{page_count}")
-    _emit(progress, f"马帮收支明细共 {expected_count or '?'} 条，{page_count} 页")
+    page_size = max(100, min(int(page_size), DETAIL_PAGE_SIZE))
 
-    page_rows: dict[int, list[dict[str, Any]]] = {1: first_rows}
-    if page_count > 1:
-        with ThreadPoolExecutor(max_workers=max(1, min(int(concurrency), 8))) as executor:
-            futures = {
-                executor.submit(
-                    _request_detail_page,
-                    client,
-                    shop_ids,
-                    start_date,
-                    end_date,
-                    page,
-                    page_size,
-                ): page
-                for page in range(2, page_count + 1)
-            }
-            for future in as_completed(futures):
-                page = futures[future]
-                payload = future.result()
-                rows = _data_detail_rows(payload.get("exportData"))
-                page_rows[page] = rows
-                _emit(progress, f"马帮收支明细第 {page}/{page_count} 页完成：{len(rows)} 条")
+    def fetch(page: int) -> dict[str, Any]:
+        return _request_detail_page(client, shop_ids, start_date, end_date, page, page_size)
 
-    rows = [row for page in sorted(page_rows) for row in page_rows[page]]
-    if expected_count is not None and len(rows) != expected_count:
-        raise RuntimeError(f"马帮收支明细不完整：页面总数 {expected_count}，实际获取 {len(rows)}")
+    rows, page_count, expected_count = fetch_checked_income_pages(
+        fetch, fields=FIELD_MAPPING, max_pages=DETAIL_MAX_PAGES,
+        concurrency=concurrency, progress=progress, allow_empty=False,
+    )
     return rows, {
         "row_count": len(rows),
         "expected_row_count": expected_count,
@@ -614,34 +594,14 @@ def _request_detail_page(
                 context=f"马帮收支明细第 {page} 页",
                 referer=INCOME_REPORT_REFERER,
             )
-            if not payload.get("success"):
-                raise MabangApiError(f"马帮收支明细第 {page} 页失败：{payload}")
+            if payload.get("success") is not True:
+                raise MabangApiError(f"马帮收支明细第 {page} 页未明确返回成功")
             return payload
         except Exception as exc:
             last_error = exc
             if attempt < 3:
                 time.sleep(attempt)
     raise RuntimeError(f"马帮收支明细第 {page} 页连续失败：{last_error}") from last_error
-
-
-def parse_income_pagination(page_html: str) -> tuple[int, int | None]:
-    text = BeautifulSoup(str(page_html or ""), "html.parser").get_text(" ", strip=True)
-    page_match = re.search(r"(\d+)\s*/\s*(\d+)\s*页", text)
-    count_match = re.search(r"共\s*([\d,]+)\s*条", text)
-    page_count = int(page_match.group(2)) if page_match else 1
-    total_count = int(count_match.group(1).replace(",", "")) if count_match else None
-    return page_count, total_count
-
-
-def _data_detail_rows(value: Any) -> list[dict[str, Any]]:
-    rows = value if isinstance(value, list) else []
-    return [
-        row
-        for row in rows
-        if isinstance(row, dict)
-        and str(row.get("platformOrder") or "").strip()
-        and str(row.get("platformOrder") or "").strip() != "合计"
-    ]
 
 
 def normalize_income_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -663,6 +623,11 @@ def _validate_detail_source_fields(rows: list[dict[str, Any]]) -> None:
     missing = [field for field in REQUIRED_DETAIL_SOURCE_FIELDS if field not in fields]
     if missing:
         raise RuntimeError(f"马帮收支明细缺少关键字段：{', '.join(missing)}")
+    for index, row in enumerate(rows, start=1):
+        if not str(row.get("shopName") or "").strip():
+            raise RuntimeError(f"马帮收支明细第 {index} 条缺少店铺名称")
+        if row.get("itemTotal") is None or not str(row["itemTotal"]).strip():
+            raise RuntimeError(f"马帮收支明细第 {index} 条缺少应收货款")
 
 
 def build_income_summary_form(
@@ -707,9 +672,16 @@ def fetch_income_summary(
         context="马帮收支汇总",
         referer=INCOME_REPORT_REFERER,
     )
-    if not payload.get("success"):
-        raise MabangApiError(f"马帮收支汇总失败：{payload}")
+    if payload.get("success") is not True:
+        raise MabangApiError("马帮收支汇总未明确返回成功")
     rows = parse_income_summary_table(str(payload.get("tableContent") or ""))
+    if not rows:
+        raise RuntimeError("马帮收支汇总未返回有效店铺数据")
+    current, pages, count, bounds = income_page_info(str(payload.get("pageHtml") or ""))
+    if pages != 1 or current not in (None, 1):
+        raise RuntimeError("马帮收支汇总返回多页或页码异常，无法核实全部店铺")
+    if (count is not None and count != len(rows)) or (bounds is not None and bounds != (1, len(rows))):
+        raise RuntimeError("马帮收支汇总店铺数与分页信息不符")
     return rows, {
         "row_count": len(rows),
         "update_time": str(payload.get("updateDateStr") or ""),
@@ -724,21 +696,27 @@ def parse_income_summary_table(table_html: str) -> list[dict[str, str]]:
         if len(cells) < 2:
             continue
         fields = {
-            str(cell.get("data-field") or ""): _clean_number(cell.get_text(" ", strip=True))
+            str(cell.get("data-field") or ""): cell.get_text(" ", strip=True)
             for cell in cells
             if cell.get("data-field")
         }
-        if "totalNum" not in fields or "itemTotal" not in fields:
+        if not fields:
             continue
         shop_name = " ".join(cells[1].get_text(" ", strip=True).split())
-        if not shop_name or shop_name == "合计":
+        if not shop_name:
+            raise RuntimeError("马帮收支汇总缺少店铺名称")
+        if shop_name == "合计":
             continue
+        if not fields.get("totalNum") or not fields.get("itemTotal"):
+            raise RuntimeError("马帮收支汇总缺少订单数或应收货款")
+        _order_count(fields["totalNum"])
+        _decimal(fields["itemTotal"])
         result.append(
             {
                 "店铺名称": shop_name,
-                "订单数": fields.get("totalNum", "0"),
-                "应收货款": fields.get("itemTotal", "0"),
-                "收入小计": fields.get("incomeTotal", "0"),
+                "订单数": _clean_number(fields["totalNum"]),
+                "应收货款": _clean_number(fields["itemTotal"]),
+                "收入小计": _clean_number(fields.get("incomeTotal")),
             }
         )
     return result
@@ -748,12 +726,14 @@ def validate_income_totals(
     detail_rows: list[dict[str, Any]],
     summary_rows: list[dict[str, Any]],
 ) -> dict[str, Any]:
+    if not detail_rows or not summary_rows:
+        raise RuntimeError("马帮收支明细或汇总为空，无法核对店铺")
     detail_by_store: dict[str, dict[str, Any]] = {}
     for row in detail_rows:
         shop = str(row.get("店铺名称") or "").strip()
         order = str(row.get("订单编号") or "").strip()
         if not shop or not order:
-            continue
+            raise RuntimeError("马帮收支明细缺少店铺名称或订单编号")
         values = detail_by_store.setdefault(shop, {"orders": set(), "receivable": Decimal("0")})
         values["orders"].add(order)
         values["receivable"] += _decimal(row.get("收入-应收货款"))
@@ -761,10 +741,10 @@ def validate_income_totals(
     summary_by_store: dict[str, dict[str, Any]] = {}
     for row in summary_rows:
         shop = str(row.get("店铺名称") or "").strip()
-        if not shop:
-            continue
+        if not shop or shop in summary_by_store:
+            raise RuntimeError("马帮收支汇总店铺名称为空或重复，无法逐店核对")
         summary_by_store[shop] = {
-            "order_count": int(_decimal(row.get("订单数"))),
+            "order_count": _order_count(row.get("订单数")),
             "receivable": _decimal(row.get("应收货款")),
         }
 
@@ -943,12 +923,17 @@ def _clean_number(value: Any) -> str:
 
 
 def _decimal(value: Any) -> Decimal:
-    text = _clean_number(value)
-    text = re.sub(r"[^0-9.\-]", "", text)
-    try:
-        return Decimal(text or "0")
-    except InvalidOperation:
-        return Decimal("0")
+    text = "" if value is None else str(value).strip()
+    if not re.fullmatch(r"[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?", text):
+        raise RuntimeError("马帮收支订单数或应收货款格式异常，无法逐店核对")
+    return Decimal(text.replace(",", ""))
+
+
+def _order_count(value: Any) -> int:
+    count = _decimal(value)
+    if count < 0 or count != count.to_integral_value():
+        raise RuntimeError("马帮收支汇总订单数必须为非负整数")
+    return int(count)
 
 
 def _decimal_text(value: Decimal) -> str:

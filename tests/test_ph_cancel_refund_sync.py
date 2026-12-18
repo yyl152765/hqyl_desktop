@@ -17,12 +17,13 @@ from launcher.main import resolve_entry_html
 
 
 def row(order_id, shop_id="7", country="PH"):
-    return {"platformOrderId": order_id, "shopId": shop_id, "countryCode": country,
+    return {"id": "internal-" + order_id, "platformOrderId": order_id, "shopId": shop_id, "countryCode": country,
             "platformId": "17", "showOrderStatusText": "取消订单", "exceptionInfo": "=1+1"}
 
 
 class MockMabang:
-    def __init__(self, monkeypatch, pages, receipts=()):
+    def __init__(self, monkeypatch, pages, receipts=(), page_size=500):
+        self.page_size = page_size
         self.pages = iter(pages)
         self.receipts = iter(receipts)
         self.submissions = []
@@ -54,8 +55,9 @@ class MockMabang:
             assert form["platformId[]"] == ["17"]
             assert form["orderPageKey"] == ["fixture-page"]
             self.queries.append(form)
-            page_rows, page_count = next(self.pages)
-            return httpx.Response(200, json={"success": True, "orderDataList": page_rows, "pageCount": page_count})
+            page_rows, total = next(self.pages)
+            return httpx.Response(200, json={"success": True, "orderDataList": page_rows, "pageCount": total,
+                                             "page": int(form["page"][0]), "rowsPerPage": self.page_size})
         if action == "order.orderInfoSynchronize":
             form = parse_qs(request.content.decode(), keep_blank_values=True)
             assert form["type"] == ["1"]
@@ -70,7 +72,7 @@ class MockMabang:
 
 
 def test_preview_pages_export_text_and_never_call_sync(monkeypatch, tmp_path):
-    upstream = MockMabang(monkeypatch, [([row("00000000000000000007")], 2), ([row("TEST-2")], 2)])
+    upstream = MockMabang(monkeypatch, [([row("00000000000000000007")], 2), ([row("TEST-2")], 2)], page_size=1)
     with upstream.http:
         queue, result = sync.preview_queue("fixture-user", "fixture-password", tmp_path, lambda _: None)
     assert list(queue) == ["00000000000000000007", "TEST-2"]
@@ -89,7 +91,7 @@ def test_sync_rechecks_only_approved_orders_and_does_not_override_filter(monkeyp
     monkeypatch.setattr(sync, "SYNC_BATCH", 1)
     current = [row("TEST-1"), row("TEST-2"), row("NEW-ORDER")]
     after = [row("TEST-2"), row("NEW-ORDER")]
-    upstream = MockMabang(monkeypatch, [(current, 1), (after, 1)], [{"success": True}, {"success": False, "code": 111}])
+    upstream = MockMabang(monkeypatch, [(current, 3), (after, 2)], [{"success": True}, {"success": False, "code": 111}])
     approved = {key: sync.CancelOrder(key, "7", "菲律宾测试店", row(key)) for key in ("TEST-1", "TEST-2", "TEST-3")}
     with upstream.http:
         result = sync.sync_queue("fixture-user", "fixture-password", tmp_path, approved, lambda _: None)
@@ -103,7 +105,7 @@ def test_sync_rechecks_only_approved_orders_and_does_not_override_filter(monkeyp
 def test_uncertain_receipt_saves_evidence_without_resubmission(monkeypatch, tmp_path):
     monkeypatch.setattr(sync, "SYNC_BATCH", 1)
     rows = [row("TEST-1"), row("TEST-2")]
-    upstream = MockMabang(monkeypatch, [(rows, 1), (rows, 1)], [httpx.ReadTimeout("fixture-timeout")])
+    upstream = MockMabang(monkeypatch, [(rows, 2), (rows, 2)], [httpx.ReadTimeout("fixture-timeout")])
     approved = {item["platformOrderId"]: sync.CancelOrder(item["platformOrderId"], "7", "菲律宾测试店", item) for item in rows}
     with upstream.http:
         result = sync.sync_queue("fixture-user", "fixture-password", tmp_path, approved, lambda _: None)
@@ -119,6 +121,39 @@ def test_rejects_order_outside_requested_scope_before_any_submission(monkeypatch
     with upstream.http, pytest.raises(mabang_client.MabangApiError, match="无法核对范围"):
         sync.preview_queue("fixture-user", "fixture-password", tmp_path, lambda _: None)
     assert upstream.submissions == []
+
+
+@pytest.mark.parametrize("count", [0, 201, 500, 501])
+def test_preview_record_total_does_not_request_an_extra_page(monkeypatch, tmp_path, count):
+    rows = [row(f"TEST-{i}") for i in range(count)]
+    pages = [(rows[:500], count)]
+    if count > 500:
+        pages.append((rows[500:], count))
+    upstream = MockMabang(monkeypatch, pages)
+    with upstream.http:
+        queue, _ = sync.preview_queue("fixture-user", "fixture-password", tmp_path, lambda _: None)
+    assert len(queue) == count
+    assert len(upstream.queries) == len(pages)
+    assert not upstream.submissions
+
+
+def test_cancel_total_changes_restart_once_and_discard_old_page(monkeypatch, tmp_path):
+    pages = [([row("OLD")], 2), ([row("OLD2")], 3), ([row("NEW")], 1)]
+    upstream = MockMabang(monkeypatch, pages, page_size=1)
+    with upstream.http:
+        queue, _ = sync.preview_queue("fixture-user", "fixture-password", tmp_path, lambda _: None)
+    assert list(queue) == ["NEW"]
+    assert [q["page"] for q in upstream.queries] == [["1"], ["2"], ["1"]]
+    assert not upstream.submissions
+
+
+@pytest.mark.parametrize("last", [[], [row("ONE")]])
+def test_bad_page_during_sync_recheck_prevents_any_submission(monkeypatch, tmp_path, last):
+    upstream = MockMabang(monkeypatch, [([row("ONE")], 2), (last, 2)], page_size=1)
+    approved = {"ONE": sync.CancelOrder("ONE", "7", "菲律宾测试店", row("ONE"))}
+    with upstream.http, pytest.raises(mabang_client.MabangApiError):
+        sync.sync_queue("fixture-user", "fixture-password", tmp_path, approved, lambda _: None)
+    assert not upstream.submissions
 
 
 def _finished(bridge, task):

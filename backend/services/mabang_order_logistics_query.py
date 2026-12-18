@@ -292,76 +292,10 @@ def _batch_search_orders(
     progress: ProgressCallback | None = None,
 ) -> tuple[list[OrderLogisticsRow], list[str]]:
     """按订单编号批量查询（<=2000 单/批），正确处理马帮总记录数语义的分页。"""
-    client.client.cookies.set("order_rows_per_page_data_cookie", str(rows_per_page))
-    matched: list[OrderLogisticsRow] = []
-    seen_keys: set[str] = set()
-    not_found: list[str] = []
-    seen_not_found: set[str] = set()
-    page = 1
-
-    while page <= DEFAULT_MAX_PAGES_PER_BATCH:
-        payload: dict[str, Any] = order_client._build_order_payload_base(client, rows_per_page=rows_per_page, page=page)
-        payload.update(
-            {
-                "platformTracknumberSearchInput": "platformOrderId",
-                "platformTracknumberSearchtextarea": "\n".join(numbers),
-                "orderCursorMode": "1",
-            }
-        )
-        data = order_client._request_order_json(
-            client,
-            order_client.ORDER_QUERY_PATH,
-            payload=payload,
-            retries=retries,
-            error_prefix="批量查询订单物流与重量",
-        )
-        raw_rows = data.get("orderDataList") or []
-        if not isinstance(raw_rows, list):
-            raise MabangApiError("马帮订单查询返回格式异常")
-
-        for item in data.get("notFoundPlatformOrderIds") or []:
-            text = _safe_text(item)
-            if text and text not in seen_not_found:
-                seen_not_found.add(text)
-                not_found.append(text)
-
-        if not raw_rows:
-            break
-
-        new_in_page = 0
-        for raw in raw_rows:
-            if not isinstance(raw, dict):
-                continue
-            row = order_row_from_raw(raw)
-            key = _row_dedupe_key(row)
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            matched.append(row)
-            new_in_page += 1
-
-        if new_in_page == 0:
-            break
-
-        # 马帮的 pageCount 字段表示记录总数（“共 N 条”），而不是总页数。
-        try:
-            total_records = int(data.get("pageCount") or 0)
-        except (TypeError, ValueError):
-            total_records = 0
-        try:
-            actual_size = int(data.get("rowsPerPage") or rows_per_page)
-        except (TypeError, ValueError):
-            actual_size = rows_per_page
-        has_more = bool(data.get("hasMore"))
-
-        if total_records > 0 and len(seen_keys) >= total_records:
-            break
-        if len(raw_rows) < max(1, actual_size) and not has_more:
-            break
-        page += 1
-
-    _emit(progress, f"批次分页完成：共 {page} 页，命中 {len(matched)} 条订单记录")
-    return matched, not_found
+    rows, missing = order_client.search_platform_orders(
+        client, numbers, rows_per_page=rows_per_page, retries=retries, max_pages=DEFAULT_MAX_PAGES_PER_BATCH,
+    )
+    return [order_row_from_raw(row) for row in rows], missing
 
 
 def _row_to_dict(row: OrderLogisticsRow) -> dict[str, str]:
@@ -455,7 +389,6 @@ def run_mabang_order_logistics_query(
     _emit(progress, f"待查询订单编号 {total} 个，分 {len(batches)} 批（每批最多 {MAX_ORDERS_PER_BATCH} 个）")
 
     matched_by_key: dict[str, OrderLogisticsRow] = {}
-    api_not_found: set[str] = set()
 
     with MabangClient(job.base_url, timeout_seconds=300, verify_ssl=False) as client:
         _emit(progress, "正在登录马帮 ERP")
@@ -473,8 +406,10 @@ def run_mabang_order_logistics_query(
                 progress=progress,
             )
             for row in rows:
-                matched_by_key.setdefault(_row_dedupe_key(row), row)
-            api_not_found.update(missing)
+                key = _row_dedupe_key(row)
+                if key in matched_by_key:
+                    raise MabangApiError("不同查询批次返回了相同的内部订单编号，请重新核对订单")
+                matched_by_key[key] = row
             _emit(progress, f"第 {index}/{len(batches)} 批：命中 {len(rows)} 条，未命中 {len(missing)} 个")
 
     input_index = {order_no: idx for idx, order_no in enumerate(job.order_numbers)}

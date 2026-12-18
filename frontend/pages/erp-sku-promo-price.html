@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ERP SKU 促销价查询</title>
+    <link rel="icon" type="image/png" href="../assets/logo.png" />
+    <link rel="stylesheet" href="../assets/app.css?v=20260623-log-panel-bs-claim-20260930" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside id="appSidebar" class="sidebar"></aside>
+      <main class="main">
+        <header class="page-header">
+          <div><div class="page-kicker">ERP 数据库 / Shopee / 促销价众数</div><h1>ERP SKU 促销价查询</h1></div>
+          <div id="taskBadge" class="status-pill idle">待运行</div>
+        </header>
+
+        <section class="overview-grid">
+          <article class="overview-card accent-green"><span>SKU 数</span><strong id="skuCount">0</strong><small id="sourceRowsText">输入 SKU 或选择 Excel</small></article>
+          <article class="overview-card"><span>已命中 / 并列取价</span><strong id="matchedCount">0 / 0</strong><small id="matchedCardHint">按变体记录条数取众数</small></article>
+          <article class="overview-card"><span>未找到 / 无价 / 失败</span><strong id="unmatchedCount">0 / 0 / 0</strong><small>异常状态独立标注</small></article>
+          <article class="overview-card file-card"><span>输出文件</span><strong id="outputFile">未生成</strong><small id="statusText">等待任务启动</small></article>
+        </section>
+
+        <section class="layout-grid sku-inventory-layout">
+          <form id="promoForm" class="surface form-surface">
+            <div class="section-head">
+              <div><h2>输入 SKU 与店铺组</h2><p>直连 ERP 只读库，按店铺组查询变体促销价众数并导出汇总与明细 Excel。</p></div>
+              <span class="section-badge">ERP 只读</span>
+            </div>
+            <div class="form-grid">
+              <label class="collection-store-field">
+                <span>单个或多个 SKU（可选）</span>
+                <textarea id="skuText" rows="3" placeholder="每行一个 SKU（或逗号/空格分隔），例如 hqfw0124B；与下方 Excel 二选一" spellcheck="false"></textarea>
+                <small>自动去重并保留输入顺序；默认按变体 SKU 模糊包含匹配。</small>
+              </label>
+              <label class="collection-store-field">
+                <span>来源 Excel（可选）</span>
+                <div class="input-action" style="grid-template-columns: minmax(0, 1fr) 108px">
+                  <input id="sourceFile" placeholder="粘贴 Excel 完整路径，或点击选择 Excel" spellcheck="false" aria-describedby="sourceFileHint" />
+                  <button id="chooseFileBtn" class="secondary" type="button" style="white-space: nowrap; padding: 0 10px">选择 Excel</button>
+                </div>
+                <small id="sourceFileHint" role="status" aria-live="polite">支持 .xlsx / .xls；自动识别 SKU 表头，也支持无表头单列（从 A1 直接开始）。</small>
+              </label>
+              <label>
+                <span>工作表</span>
+                <div class="input-action">
+                  <select id="sheetName" disabled><option value="">请选择工作表</option></select>
+                  <button id="inspectFileBtn" class="secondary" type="button">读取</button>
+                </div>
+              </label>
+              <label>
+                <span>筛选店铺组（关键字）</span>
+                <input id="groupSearch" placeholder="输入组名快速筛选，如 余瑶怡组" spellcheck="false" />
+              </label>
+              <label class="collection-store-field">
+                <span>店铺组（必选）</span>
+                <div class="input-action" style="grid-template-columns: minmax(0, 1fr) 92px">
+                  <select id="groupSelect"><option value="">正在加载店铺组…</option></select>
+                  <button id="refreshGroupsBtn" class="secondary" type="button">刷新</button>
+                </div>
+                <small id="groupHint" role="status" aria-live="polite">从 ERP 店铺组实时读取有效店铺列表。</small>
+              </label>
+              <label>
+                <span>商品状态范围</span>
+                <select id="statusScope">
+                  <option value="normal_only" selected>仅正常在售（不含已售完/下架）</option>
+                  <option value="normal_with_sold_out">正常在售 + 已售完</option>
+                  <option value="all_active">全部未归档商品（含下架）</option>
+                </select>
+              </label>
+              <label>
+                <span>变体 SKU 匹配方式</span>
+                <select id="matchMode">
+                  <option value="fuzzy" selected>模糊匹配（含组合品变体）</option>
+                  <option value="exact">精确匹配（忽略大小写）</option>
+                </select>
+              </label>
+              <label>
+                <span>次数并列取值规则</span>
+                <select id="tieBreak">
+                  <option value="lowest" selected>取最低价</option>
+                  <option value="highest">取最高价</option>
+                </select>
+              </label>
+              <label>
+                <span>站点筛选（可选）</span>
+                <input id="countries" placeholder="两位国家代码，如 PH；留空为店铺组内全部站点" spellcheck="false" />
+              </label>
+              <label class="output-field">
+                <span>输出目录</span>
+                <div class="input-action">
+                  <input id="outputDir" placeholder="使用设置中的输出目录，或选择其他目录" />
+                  <button id="chooseDirBtn" class="secondary" type="button">选择</button>
+                </div>
+              </label>
+            </div>
+            <div class="query-rule-note" aria-label="查询规则">
+              <strong>当前口径</strong>
+              <span id="ruleStatus">仅正常在售</span>
+              <span id="ruleMatch">变体 SKU 模糊匹配（含组合品）</span>
+              <span id="ruleTie">按变体记录条数取众数 / 并列取最低价</span>
+            </div>
+            <div class="form-note" style="margin: 12px 18px 0">促销价取自 ERP <code>biz_shopee.shopee_model_list.current_price</code>。导出 Excel 含「SKU促销价」「命中变体明细」「查询口径说明」三张工作表，便于直接粘贴和与 ERP 页面逐条核对。</div>
+            <div class="actions">
+              <button id="runBtn" class="primary" type="submit">查询并导出</button>
+              <button id="openOutputBtn" class="secondary" type="button" disabled>打开输出目录</button>
+            </div>
+          </form>
+
+          <div class="right-stack">
+            <section class="surface">
+              <div class="section-head tight"><div><h2>查询进度</h2><p id="progressText" role="status" aria-live="polite">等待开始查询</p></div><span id="progressCount" class="section-badge">0 / 0</span></div>
+              <div id="queryProgress" class="update-progress-track" role="progressbar" aria-label="ERP SKU 促销价查询进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="margin: 12px 20px 20px"><div id="queryProgressBar" class="update-progress-bar"></div></div>
+            </section>
+            <section class="surface log-surface">
+              <div class="section-head tight"><div><h2>运行日志</h2><p>记录店铺组解析、批次查询进度与导出状态</p></div><button id="copyLogBtn" class="secondary compact-btn" type="button" aria-label="复制全部运行日志">复制日志</button></div>
+              <pre id="logBox" class="log-box" tabindex="0"></pre>
+            </section>
+          </div>
+        </section>
+
+        <section id="queryResult" class="surface sku-inventory-result" hidden>
+          <div class="section-head tight"><div><h2>查询结果</h2><p id="resultSummary">暂无结果</p></div><button id="openFileBtn" class="secondary compact-btn" type="button" disabled>打开 Excel</button></div>
+          <div id="previewNotice" class="collection-scope-note" hidden>演示模式：以下内容为界面示例，没有连接 ERP，也没有生成 Excel。</div>
+          <div id="failureNotice" class="collection-scope-note" role="status" hidden></div>
+          <div class="collection-table-wrap sku-inventory-table-wrap">
+            <table aria-label="ERP SKU 促销价查询结果">
+              <thead>
+                <tr>
+                  <th scope="col">SKU</th>
+                  <th scope="col">促销价</th>
+                  <th scope="col">币种</th>
+                  <th scope="col">众数 / 总变体</th>
+                  <th scope="col">并列</th>
+                  <th scope="col">价格分布(Top5)</th>
+                  <th scope="col">状态</th>
+                  <th scope="col">说明</th>
+                </tr>
+              </thead>
+              <tbody id="resultTableBody"></tbody>
+            </table>
+            <div id="resultEmpty" class="developer-empty" hidden>暂无查询结果</div>
+          </div>
+          <div class="sku-inventory-pagination" style="flex-wrap: wrap">
+            <span id="resultLimitNote">页面预览</span>
+            <button id="resultPrevBtn" class="secondary compact-btn" type="button">上一页</button>
+            <span id="resultPageText">第 1 / 1 页</span>
+            <button id="resultNextBtn" class="secondary compact-btn" type="button">下一页</button>
+          </div>
+        </section>
+      </main>
+    </div>
+    <div id="toast" class="toast hidden"></div>
+    <script src="../assets/common.js?v=20261218-1"></script>
+    <script src="../assets/pages/erp-sku-promo-price.js?v=20261218-1"></script>
+  </body>
+</html>
