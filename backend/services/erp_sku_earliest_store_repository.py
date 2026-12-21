@@ -22,9 +22,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-QUERY_CONTRACT = "erp-sku-top1-store-v3"
+QUERY_CONTRACT = "erp-sku-top1-store-v4"
 DEFAULT_METRIC = "create_time"
 VALID_METRICS = ("create_time", "views", "sales")
+DEFAULT_MATCH_MODE = "exact_with_parent"
+VALID_MATCH_MODES = ("exact_with_parent", "contains", "exact_model_only")
 APPLICATION_NAME = "hqyl_shopee_sku_earliest_store"
 ENV_PREFIX = "ERP_SKU_DB_"
 ALLOWED_SSL_MODES = frozenset({"require", "verify-ca", "verify-full", "disable"})
@@ -49,8 +51,72 @@ _METRIC_SQL_PARTS: dict[str, dict[str, str]] = {
     },
 }
 
-_SQL_TEMPLATE = """
-WITH requested AS (
+_MATCH_MODE_SQL_PARTS: dict[str, str] = {
+    "exact_with_parent": """requested AS (
+    SELECT DISTINCT unnest(%(skus)s::text[]) AS input_sku
+), raw_candidates AS (
+    SELECT q.input_sku, m.model_sku AS matched_sku,
+           m.shop_id, m.item_id::text AS item_id, m.model_id,
+           b.create_time, b.item_status, b.has_model,
+           b.archived AS item_archived, m.archived AS model_archived,
+           b.clean_time AS base_clean_time, m.clean_time AS model_clean_time,
+           (b.item_id IS NOT NULL) AS base_found,
+           'model_sku'::text AS match_source, 0 AS source_priority
+    FROM requested q
+    JOIN biz_shopee.shopee_model_list m ON m.model_sku = q.input_sku
+    LEFT JOIN biz_shopee.shopee_item_base_info b
+      ON b.shop_id = m.shop_id AND b.item_id = m.item_id::text
+    UNION ALL
+    SELECT q.input_sku, b.item_sku,
+           b.shop_id, b.item_id, 0::bigint,
+           b.create_time, b.item_status, b.has_model,
+           b.archived, NULL::boolean,
+           b.clean_time, NULL::timestamp, TRUE,
+           CASE WHEN b.has_model IS FALSE THEN 'item_sku_no_model'
+                ELSE 'parent_sku' END, 1
+    FROM requested q
+    JOIN biz_shopee.shopee_item_base_info b ON b.item_sku = q.input_sku
+)""",
+    "contains": """requested AS (
+    SELECT input_sku, pattern
+    FROM unnest(%(skus)s::text[], %(patterns)s::text[]) AS t(input_sku, pattern)
+), model_hits AS MATERIALIZED (
+    SELECT m.model_sku, m.shop_id, m.item_id, m.model_id, m.archived, m.clean_time
+    FROM biz_shopee.shopee_model_list m
+    WHERE m.model_sku ILIKE ANY(%(patterns)s::text[])
+), base_hits AS MATERIALIZED (
+    SELECT b.item_sku, b.shop_id, b.item_id, b.create_time, b.item_status, b.has_model, b.archived, b.clean_time
+    FROM biz_shopee.shopee_item_base_info b
+    WHERE b.item_sku ILIKE ANY(%(patterns)s::text[])
+), raw_candidates AS (
+    SELECT q.input_sku, m.model_sku AS matched_sku,
+           m.shop_id, m.item_id::text AS item_id, m.model_id,
+           b.create_time, b.item_status, b.has_model,
+           b.archived AS item_archived, m.archived AS model_archived,
+           b.clean_time AS base_clean_time, m.clean_time AS model_clean_time,
+           (b.item_id IS NOT NULL) AS base_found,
+           CASE WHEN m.model_sku = q.input_sku THEN 'model_sku'
+                ELSE 'model_sku_contains' END AS match_source,
+           CASE WHEN m.model_sku = q.input_sku THEN 0 ELSE 2 END AS source_priority
+    FROM requested q
+    JOIN model_hits m ON m.model_sku ILIKE q.pattern
+    LEFT JOIN biz_shopee.shopee_item_base_info b
+      ON b.shop_id = m.shop_id AND b.item_id = m.item_id::text
+    UNION ALL
+    SELECT q.input_sku, b.item_sku,
+           b.shop_id, b.item_id, 0::bigint,
+           b.create_time, b.item_status, b.has_model,
+           b.archived, NULL::boolean,
+           b.clean_time, NULL::timestamp, TRUE,
+           CASE WHEN b.item_sku = q.input_sku AND b.has_model IS FALSE THEN 'item_sku_no_model'
+                WHEN b.item_sku = q.input_sku THEN 'parent_sku'
+                WHEN b.has_model IS FALSE THEN 'item_sku_no_model_contains'
+                ELSE 'parent_sku_contains' END,
+           CASE WHEN b.item_sku = q.input_sku THEN 1 ELSE 3 END
+    FROM requested q
+    JOIN base_hits b ON b.item_sku ILIKE q.pattern
+)""",
+    "exact_model_only": """requested AS (
     SELECT DISTINCT unnest(%(skus)s::text[]) AS input_sku
 ), raw_candidates AS (
     SELECT q.input_sku, m.model_sku AS matched_sku,
@@ -75,7 +141,11 @@ WITH requested AS (
     FROM requested q
     JOIN biz_shopee.shopee_item_base_info b ON b.item_sku = q.input_sku
     WHERE b.has_model IS NOT TRUE
-), items AS (
+)""",
+}
+
+_SQL_TEMPLATE = """
+WITH {candidate_cte}, items AS (
     SELECT DISTINCT ON (input_sku, shop_id, item_id) *
     FROM raw_candidates
     ORDER BY input_sku, shop_id, item_id, source_priority, model_id
@@ -159,12 +229,27 @@ def normalize_metric(metric: Any) -> str:
     return value
 
 
-def sql_for_metric(metric: str = DEFAULT_METRIC) -> str:
+def normalize_match_mode(match_mode: Any) -> str:
+    value = str(match_mode or "").strip().lower()
+    if not value:
+        return DEFAULT_MATCH_MODE
+    if value not in VALID_MATCH_MODES:
+        raise ValueError("请选择有效的 SKU 匹配方式（精确匹配含主SKU、包含匹配或仅变体精确匹配）")
+    return value
+
+
+def escape_like_pattern(value: str) -> str:
+    """Escape SQL LIKE/ILIKE wildcard characters using backslash."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def sql_for_metric(metric: str = DEFAULT_METRIC, match_mode: str = DEFAULT_MATCH_MODE) -> str:
     key = normalize_metric(metric)
-    return _SQL_TEMPLATE.format(**_METRIC_SQL_PARTS[key])
+    mode = normalize_match_mode(match_mode)
+    return _SQL_TEMPLATE.format(candidate_cte=_MATCH_MODE_SQL_PARTS[mode], **_METRIC_SQL_PARTS[key])
 
 
-CORE_SQL = sql_for_metric(DEFAULT_METRIC)
+CORE_SQL = sql_for_metric(DEFAULT_METRIC, DEFAULT_MATCH_MODE)
 
 
 class SkuQueryError(RuntimeError):
@@ -307,6 +392,7 @@ class QuerySpec:
     shop_ids: tuple[str, ...] = ()   # user filter; intersected with the scope
     countries: tuple[str, ...] = ()  # user filter on api_shop_info.region
     metric: str = DEFAULT_METRIC
+    match_mode: str = DEFAULT_MATCH_MODE
 
     def effective_shop_filter(self) -> tuple[bool, list[str]]:
         """Return (all_shops, shop_ids) after intersecting user filter with the authorised scope."""
@@ -458,9 +544,15 @@ class ErpSkuRepository:
     def _execute(self, spec: QuerySpec) -> list[dict[str, Any]]:
         all_shops, shop_ids = spec.effective_shop_filter()
         regions = [country.strip().upper() for country in spec.countries if country.strip()]
-        params = {"skus": list(spec.skus), "all_shops": all_shops, "shop_ids": shop_ids,
-                  "filter_regions": bool(regions), "regions": regions}
-        sql = sql_for_metric(spec.metric)
+        mode = normalize_match_mode(spec.match_mode)
+        unique_skus = list(dict.fromkeys(spec.skus))
+        params: dict[str, Any] = {
+            "skus": unique_skus, "all_shops": all_shops, "shop_ids": shop_ids,
+            "filter_regions": bool(regions), "regions": regions,
+        }
+        if mode == "contains":
+            params["patterns"] = [f"%{escape_like_pattern(sku)}%" for sku in unique_skus]
+        sql = sql_for_metric(spec.metric, mode)
         connection = self._connect()
         cursor = connection.cursor()
         try:

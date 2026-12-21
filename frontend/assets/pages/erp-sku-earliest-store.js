@@ -41,10 +41,31 @@
       valueField: "item_sale",
     },
   };
+  const MATCH_MODE_UI = {
+    exact_with_parent: {
+      label: "精确匹配（含主 SKU / 变体 SKU）",
+      rule: "精确匹配（含主 SKU / 变体 SKU）",
+      hint: "清理两端空白，保留前导零与后缀；默认同时精确匹配变体 SKU 与主 SKU（Parent SKU），区分大小写。",
+      logDesc: "SKU 精确匹配（含主 SKU / 变体 SKU）",
+    },
+    contains: {
+      label: "包含匹配（变体/主 SKU 包含，不区分大小写）",
+      rule: "包含匹配（变体/主 SKU，不区分大小写）",
+      hint: "清理两端空白，按变体 SKU 或主 SKU 包含关系匹配（不区分大小写），类似 ERP「包含」搜索，可命中组合链接下的子变体。",
+      logDesc: "SKU 包含匹配（变体/主 SKU，不区分大小写）",
+    },
+    exact_model_only: {
+      label: "仅变体 SKU 精确匹配（不含多变体主 SKU）",
+      rule: "仅变体 SKU 精确匹配（区分大小写）",
+      hint: "清理两端空白，区分大小写；多变体商品只精确匹配变体 SKU（model_sku），不匹配多变体主 SKU。",
+      logDesc: "仅变体 SKU 精确匹配",
+    },
+  };
   let outputDir = "";
   let resultOutputDir = "";
   let outputFile = "";
   let resultMetric = "create_time";
+  let resultMatchMode = "exact_with_parent";
   let resultRows = [];
   let resultPage = 1;
   let running = false;
@@ -67,10 +88,17 @@
     return METRIC_UI[metric] || METRIC_UI.create_time;
   }
 
-  function syncMetricUi(formMetric, tableMetric) {
+  function matchModeConfig(mode) {
+    return MATCH_MODE_UI[mode] || MATCH_MODE_UI.exact_with_parent;
+  }
+
+  function syncMetricUi(formMetric, tableMetric, formMatchMode) {
     const formMeta = metricConfig(formMetric || $("metric").value);
     const tableMeta = metricConfig(tableMetric || ($("queryResult").hidden ? $("metric").value : resultMetric));
+    const matchMeta = matchModeConfig(formMatchMode || $("matchMode").value);
     $("metricRule").textContent = formMeta.rule;
+    $("matchModeRule").textContent = matchMeta.rule;
+    $("skuInputHint").textContent = matchMeta.hint;
     $("metricNote").textContent = formMeta.note;
     $("matchedCardHint").textContent = tableMeta.cardHint;
     $("winnerShopCol").textContent = tableMeta.shopCol;
@@ -79,7 +107,7 @@
 
   function updateControls() {
     const busy = running || inspecting || preparing;
-    ["runBtn", "skuText", "sourceFile", "chooseFileBtn", "inspectFileBtn", "metric", "countries", "shopIds", "outputDir", "chooseDirBtn", "resumeCheckpoint", "chooseCheckpointBtn"].forEach((id) => { $(id).disabled = busy; });
+    ["runBtn", "skuText", "sourceFile", "chooseFileBtn", "inspectFileBtn", "metric", "matchMode", "countries", "shopIds", "outputDir", "chooseDirBtn", "resumeCheckpoint", "chooseCheckpointBtn"].forEach((id) => { $(id).disabled = busy; });
     $("sheetName").disabled = busy || !$("sheetName").value;
     $("runBtn").textContent = running ? "正在查询…" : inspecting || preparing ? "正在读取文件…" : "查询并导出";
     $("retryFailedBtn").hidden = !resumeRequest;
@@ -178,6 +206,7 @@
   function buildRequest() {
     const request = {
       metric: $("metric").value || "create_time",
+      match_mode: $("matchMode").value || "exact_with_parent",
       output_dir: $("outputDir").value.trim() || outputDir,
     };
     const skuText = $("skuText").value.trim();
@@ -210,8 +239,9 @@
       lastRequest = { ...request };
       delete lastRequest.resume_checkpoint;
       const meta = metricConfig(request.metric);
+      const matchMeta = matchModeConfig(request.match_mode);
       const task = await HQYL.startTask(() => {
-        HQYL.appendLog(`准备查询：${sourcePath ? `${sourcePath} / ${request.sheet_name}` : "手动输入 SKU"}；Shopee 全部状态（含归档记录），SKU 精确匹配，${meta.logDesc}。`);
+        HQYL.appendLog(`准备查询：${sourcePath ? `${sourcePath} / ${request.sheet_name}` : "手动输入 SKU"}；Shopee 全部状态（含归档记录），${matchMeta.logDesc}，${meta.logDesc}。`);
         return HQYL.api().start_erp_sku_earliest_store(request);
       });
       if (!task) setProgress(progressCompleted, progressTotal, "任务启动失败，请查看运行日志后重试");
@@ -261,7 +291,8 @@
 
   function restoreInputs(context) {
     if (context.metric && METRIC_UI[context.metric]) $("metric").value = context.metric;
-    syncMetricUi($("metric").value);
+    if (context.match_mode && MATCH_MODE_UI[context.match_mode]) $("matchMode").value = context.match_mode;
+    syncMetricUi($("metric").value, undefined, $("matchMode").value);
     if (context.source_file) {
       const changed = $("sourceFile").value.trim() !== context.source_file;
       $("sourceFile").value = context.source_file;
@@ -289,7 +320,8 @@
       $("sourceFile").addEventListener("input", () => { inspectedPath = ""; $("resumeCheckpoint").value = ""; setSheets([], ""); $("sourceFileHint").textContent = "路径已更新，请读取工作表列表。"; });
       $("chooseFileBtn").addEventListener("click", chooseSource);
       $("inspectFileBtn").addEventListener("click", inspectSource);
-      $("metric").addEventListener("change", () => { $("resumeCheckpoint").value = ""; syncMetricUi($("metric").value); });
+      $("metric").addEventListener("change", () => { $("resumeCheckpoint").value = ""; syncMetricUi($("metric").value, undefined, $("matchMode").value); });
+      $("matchMode").addEventListener("change", () => { $("resumeCheckpoint").value = ""; syncMetricUi($("metric").value, undefined, $("matchMode").value); });
       ["sheetName", "countries", "shopIds", "skuText"].forEach((id) => $(id).addEventListener("change", () => { $("resumeCheckpoint").value = ""; }));
       $("chooseDirBtn").addEventListener("click", chooseOutputDir);
       $("chooseCheckpointBtn").addEventListener("click", chooseCheckpoint);
@@ -350,6 +382,7 @@
     applyResult(result) {
       lastResult = result;
       resultMetric = METRIC_UI[result.metric] ? result.metric : ($("metric").value || "create_time");
+      resultMatchMode = MATCH_MODE_UI[result.match_mode] ? result.match_mode : ($("matchMode").value || "exact_with_parent");
       outputFile = result.output_file || "";
       resultOutputDir = result.run_dir || result.output_dir || "";
       const allRows = Array.isArray(result.rows) ? result.rows : [];
@@ -379,8 +412,9 @@
       $("previewNotice").hidden = !result.is_preview;
       $("failureNotice").hidden = !incomplete;
       const meta = metricConfig(resultMetric);
+      const matchMeta = matchModeConfig(resultMatchMode);
       $("failureNotice").textContent = `已确认 ${confirmed} / ${total} 个 SKU：未找到 ${notFound}，数据待核验 ${incompleteData}，失败/未执行 ${failed}。失败、超时与未执行不等于“未找到”；数据待核验的 SKU 未回填 TOP1 店铺。${resumeRequest ? "点击“继续补查失败/未执行项”可沿用已确认结果。" : ""}`;
-      $("resultSummary").textContent = `维度「${meta.label}」，共查询 ${total} 个 SKU：已匹配 ${matched}，ERP留存范围未找到 ${notFound}，数据待核验 ${incompleteData}，失败/未执行 ${failed}。${Number(result.resumed_count) > 0 ? `沿用较早批次已确认 ${Number(result.resumed_count)} 个。` : ""}${outputFile ? "完整结果见 Excel。" : result.is_preview ? "演示模式未生成 Excel。" : "Excel 尚未生成，请查看运行日志。"}`;
+      $("resultSummary").textContent = `维度「${meta.label}」/ 方式「${matchMeta.rule}」，共查询 ${total} 个 SKU：已匹配 ${matched}，ERP留存范围未找到 ${notFound}，数据待核验 ${incompleteData}，失败/未执行 ${failed}。${Number(result.resumed_count) > 0 ? `沿用较早批次已确认 ${Number(result.resumed_count)} 个。` : ""}${outputFile ? "完整结果见 Excel。" : result.is_preview ? "演示模式未生成 Excel。" : "Excel 尚未生成，请查看运行日志。"}`;
       $("resultLimitNote").textContent = result.preview_limited || allRows.length > PREVIEW_LIMIT ? `预览前 ${resultRows.length} 个 SKU，完整内容见 Excel` : `共 ${resultRows.length} 条，每页 ${RESULT_PAGE_SIZE} 条`;
       setProgress(confirmed, total, incomplete ? (result.completion_message || "结果不完整") : result.is_preview ? "界面演示已完成，未连接 ERP" : "全部 SKU 已确认，查询完成");
       renderResultPage();

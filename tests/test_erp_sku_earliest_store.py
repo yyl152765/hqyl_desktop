@@ -23,6 +23,8 @@ from backend.services.erp_sku_earliest_store_repository import (
     QuerySpec,
     SkuQueryError,
     classify_database_error,
+    escape_like_pattern,
+    normalize_match_mode,
     normalize_metric,
     sql_for_metric,
 )
@@ -225,6 +227,36 @@ class RepositoryTests(unittest.TestCase):
         ErpSkuRepository(SETTINGS, lambda _s: connection).query_batch(QuerySpec(("A",), COMPANY, metric="sales"))
         self.assertIn("item_sale DESC NULLS LAST", connection.executed[0][0])
 
+    def test_match_mode_sql_selection_and_contains_patterns(self):
+        self.assertEqual(normalize_match_mode(None), "exact_with_parent")
+        self.assertEqual(normalize_match_mode(" CONTAINS "), "contains")
+        self.assertEqual(normalize_match_mode("exact_model_only"), "exact_model_only")
+        with self.assertRaises(ValueError):
+            normalize_match_mode("regex")
+        self.assertEqual(escape_like_pattern(r"a%b_c\d"), r"a\%b\_c\\d")
+
+        parent_sql = sql_for_metric("create_time", "exact_with_parent")
+        self.assertIn("'parent_sku'", parent_sql)
+        self.assertNotIn("WHERE b.has_model IS NOT TRUE", parent_sql)
+
+        legacy_sql = sql_for_metric("create_time", "exact_model_only")
+        self.assertIn("WHERE b.has_model IS NOT TRUE", legacy_sql)
+
+        contains_sql = sql_for_metric("views", "contains")
+        self.assertIn("model_hits AS MATERIALIZED", contains_sql)
+        self.assertIn("m.model_sku ILIKE ANY(%(patterns)s::text[])", contains_sql)
+        self.assertIn("b.item_sku ILIKE ANY(%(patterns)s::text[])", contains_sql)
+        self.assertIn("'model_sku_contains'", contains_sql)
+        self.assertIn("'parent_sku_contains'", contains_sql)
+
+        connection = FakeConnection()
+        ErpSkuRepository(SETTINGS, lambda _s: connection).query_batch(
+            QuerySpec(("hqsU2441", "a%b_c"), COMPANY, match_mode="contains")
+        )
+        sql, params = connection.executed[0]
+        self.assertIn("ILIKE ANY(%(patterns)s::text[])", sql)
+        self.assertEqual(params["patterns"], ["%hqsU2441%", r"%a\%b\_c%"])
+
 
 class RowBuildingTests(unittest.TestCase):
     def build(self, row):
@@ -283,6 +315,38 @@ class RowBuildingTests(unittest.TestCase):
         self.assertEqual((missing_views["status"], neg_sales["status"]), ("incomplete", "incomplete"))
         self.assertIn("浏览量TOP1店铺", missing_views["message"])
         self.assertIn("销量TOP1店铺", neg_sales["message"])
+
+    def test_parent_sku_and_contains_match_sources(self):
+        parent_row = service.build_row(
+            candidate("hqsU2441", match_source="parent_sku", model_id="0"),
+            "2026-12-21 12:00:00", NOW, match_mode="exact_with_parent",
+        )
+        self.assertEqual(parent_row["status"], "matched")
+        self.assertEqual(parent_row["model_id"], "")
+        self.assertIn("Parent SKU", parent_row["message"])
+
+        contains_model = service.build_row(
+            candidate("hqsU2441", matched_sku="HQSU2441A", match_source="model_sku_contains", model_id="441718628451"),
+            "2026-12-21 12:00:00", NOW, match_mode="contains",
+        )
+        self.assertEqual(contains_model["status"], "matched")
+        self.assertEqual(contains_model["model_id"], "441718628451")
+        self.assertIn("HQSU2441A", contains_model["message"])
+
+        contains_parent = service.build_row(
+            candidate("hqsU2441", matched_sku="hqsU2441-SET", match_source="parent_sku_contains", model_id="0"),
+            "2026-12-21 12:00:00", NOW, match_mode="contains",
+        )
+        self.assertEqual(contains_parent["status"], "matched")
+        self.assertEqual(contains_parent["model_id"], "")
+        self.assertIn("hqsU2441-SET", contains_parent["message"])
+
+        bad_contains = service.build_row(
+            candidate("hqsU2441", matched_sku="OTHER999", match_source="model_sku_contains"),
+            "2026-12-21 12:00:00", NOW, match_mode="contains",
+        )
+        self.assertEqual(bad_contains["status"], "incomplete")
+        self.assertIn("未包含输入 SKU", bad_contains["message"])
 
 
 def make_job(directory: Path, skus="A\nB", **extra):
@@ -387,6 +451,21 @@ class ServiceRunTests(unittest.TestCase):
             make_job(self.dir, "A\nB", resume_checkpoint=str(checkpoint), countries="PH")
         with self.assertRaises(CheckpointError):  # metric change must not reuse old results
             make_job(self.dir, "A\nB", resume_checkpoint=str(checkpoint), metric="views")
+        with self.assertRaises(CheckpointError):  # match_mode change must not reuse old results
+            make_job(self.dir, "A\nB", resume_checkpoint=str(checkpoint), match_mode="contains")
+
+    def test_contains_mode_uses_smaller_batches_and_records_match_mode(self):
+        skus = [f"hqsU{index:04d}" for index in range(20)]
+        job = make_job(self.dir, "\n".join(skus), match_mode="contains")
+        result, repo = self.run_job(job, lambda spec: [
+            candidate(sku, matched_sku=f"{sku}A", match_source="model_sku_contains") for sku in spec.skus
+        ])
+        self.assertTrue(result["is_complete"])
+        self.assertEqual(result["match_mode"], "contains")
+        self.assertEqual([len(call) for call in repo.calls], [15, 5])
+        summary_sheet = load_workbook(result["output_file"])["ERP创建时间对标汇总"]
+        summary_map = {row[0].value: row[1].value for row in summary_sheet.iter_rows(min_col=1, max_col=2)}
+        self.assertIn("包含匹配", summary_map["匹配方式"])
 
     def test_views_and_sales_runs_export_and_preserve_zero(self):
         job = make_job(self.dir, "A\nB", metric="views")
@@ -553,11 +632,14 @@ class BridgeTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, self.ENV):
             bridge = self.bridge()
-            bridge.start_erp_sku_earliest_store({"sku_text": "A", "metric": "sales", "output_dir": directory})
+            bridge.start_erp_sku_earliest_store({
+                "sku_text": "A", "metric": "sales", "match_mode": "contains", "output_dir": directory,
+            })
             call = bridge.tasks.start.call_args
             self.assertEqual(call.args[0], "ERP SKU TOP1 店铺查询")
             self.assertEqual(call.kwargs["tool"], "erp_sku_earliest_store")
             self.assertEqual(call.kwargs["context"]["metric"], "sales")
+            self.assertEqual(call.kwargs["context"]["match_mode"], "contains")
             self.assertNotIn("private-secret", json.dumps(call.kwargs, default=str))
         bridge = self.bridge()  # build before clearing the environment (config paths need HOME/APPDATA)
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):

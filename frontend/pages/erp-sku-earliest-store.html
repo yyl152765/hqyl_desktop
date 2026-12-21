@@ -32,8 +32,8 @@
             <div class="form-grid">
               <label class="collection-store-field">
                 <span>单个或多个 SKU（可选）</span>
-                <textarea id="skuText" rows="3" placeholder="每行一个 SKU，如 HQsy000864B；与下方 Excel 二选一" spellcheck="false"></textarea>
-                <small>只清理两端空白，区分大小写，保留前导零与后缀；不做模糊匹配。</small>
+                <textarea id="skuText" rows="3" placeholder="每行一个 SKU，如 hqsU2441 或 HQsy000864B；与下方 Excel 二选一" spellcheck="false"></textarea>
+                <small id="skuInputHint">清理两端空白，保留前导零与后缀；默认同时精确匹配变体 SKU 与主 SKU（Parent SKU），区分大小写。</small>
               </label>
               <label class="collection-store-field">
                 <span>来源 Excel（可选）</span>
@@ -42,12 +42,20 @@
               </label>
               <label><span>工作表</span><div class="input-action"><select id="sheetName" disabled><option value="">请选择工作表</option></select><button id="inspectFileBtn" class="secondary" type="button">读取</button></div></label>
               <label><span>排名维度（三选一）</span><select id="metric"><option value="create_time" selected>创建时间最早</option><option value="views">浏览量 TOP1</option><option value="sales">销量 TOP1</option></select></label>
+              <label>
+                <span>SKU 匹配方式</span>
+                <select id="matchMode">
+                  <option value="exact_with_parent" selected>精确匹配（含主 SKU / 变体 SKU）</option>
+                  <option value="contains">包含匹配（变体/主 SKU 包含，不区分大小写）</option>
+                  <option value="exact_model_only">仅变体 SKU 精确匹配（不含多变体主 SKU）</option>
+                </select>
+              </label>
               <label><span>站点筛选（可选）</span><input id="countries" placeholder="两位国家代码，逗号分隔，如 PH,MY；留空为授权范围内全部" spellcheck="false" /></label>
               <label><span>店铺筛选（可选）</span><input id="shopIds" placeholder="Shop ID，逗号分隔；留空为授权范围内全部" spellcheck="false" /></label>
               <label class="output-field"><span>输出目录</span><div class="input-action"><input id="outputDir" placeholder="使用设置中的输出目录，或选择其他目录" /><button id="chooseDirBtn" class="secondary" type="button">选择</button></div></label>
             </div>
             <div class="query-rule-note" aria-label="查询规则">
-              <strong>查询口径</strong><span>Shopee</span><span>全部商品状态</span><span>包含留存归档记录</span><span>完整 SKU 精确匹配</span><span id="metricRule">商品平台创建时间最早</span>
+              <strong>查询口径</strong><span>Shopee</span><span>全部商品状态</span><span>包含留存归档记录</span><span id="matchModeRule">精确匹配（含主 SKU / 变体 SKU）</span><span id="metricRule">商品平台创建时间最早</span>
             </div>
             <div id="metricNote" class="form-note" style="margin: 12px 18px 0">先求每家店铺最早的商品平台创建时间，再选所有店铺中最早者；并列时保留并列标记，稳定展示一家。时间为 ERP 业务本地时间（Asia/Shanghai），不是店铺账号创建时间。</div>
             <div class="form-note" style="margin: 10px 18px 0">仅代表“ERP 当前留存且 SKU 能匹配的记录”。存在有效排名指标与店铺资料时直接回填 TOP1 店铺，少量历史无主表/缺失关键指标的孤儿记录在说明中备注；仅当全部匹配记录均缺关键数据时标为“数据待核验”。连接失败、超时不会被当作“未找到”。</div>
@@ -90,7 +98,7 @@
       </main>
     </div>
     <div id="toast" class="toast hidden"></div>
-    <script src="../assets/common.js?v=20261203-1"></script>
-    <script src="../assets/pages/erp-sku-earliest-store.js?v=20261203-1"></script>
+    <script src="../assets/common.js?v=20261221-1"></script>
+    <script src="../assets/pages/erp-sku-earliest-store.js?v=20261221-1"></script>
   </body>
 </html>

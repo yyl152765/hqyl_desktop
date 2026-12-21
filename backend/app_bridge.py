@@ -208,7 +208,7 @@ from backend.update_service import (
 )
 
 
-APP_VERSION = "1.0.46"
+APP_VERSION = "1.0.47"
 APP_NAME = "寰球云联自动化平台"
 
 
@@ -502,7 +502,7 @@ class AppBridge:
                 {
                     "key": "erp_sku_earliest_store",
                     "name": "ERP SKU TOP1 店铺查询",
-                    "description": "直连 ERP 只读库，按 SKU 精确匹配 Shopee 全部状态商品，按创建时间、浏览量或销量查询 TOP1 店铺。",
+                    "description": "直连 ERP 只读库，支持精确（含主 SKU/变体 SKU）或包含匹配 Shopee 全部状态商品，按创建时间、浏览量或销量查询 TOP1 店铺。",
                     "status": "ready",
                     "vendor": "local",
                 },
@@ -3985,7 +3985,8 @@ class AppBridge:
             "ERP SKU TOP1 店铺查询", lambda progress: run_erp_sku_earliest_store(job, progress),
             tool="erp_sku_earliest_store",
             context={"source_file": str(job.input.source_path or ""), "sheet_name": job.input.sheet_name,
-                     "sku_count": len(job.input.skus), "metric": job.metric, "countries": list(job.countries),
+                     "sku_count": len(job.input.skus), "metric": job.metric, "match_mode": job.match_mode,
+                     "countries": list(job.countries),
                      "shop_ids": list(job.shop_ids), "output_dir": str(job.output_dir),
                      "resume_checkpoint": str(job.resume_checkpoint or "")},
         )

@@ -91,7 +91,7 @@ const HQYL = (() => {
       { id: "bigseller_link_query", href: "bigseller-link-query.html", name: "BS 抓取链接", icon: "链", tag: "Shopee", category: "Shopee 商品", description: "查询最早上架链接和店铺", keywords: "SKU 子SKU 店铺名 商品链接 上架时间 最早 Excel" },
     ] },
     { id: "erp", name: "ERP 数据库", icon: "E", keywords: "ERP 数据库 只读 Shopee SKU", items: [
-      { id: "erp_sku_earliest_store", href: "erp-sku-earliest-store.html", name: "ERP SKU TOP1 店铺查询", icon: "榜", tag: "Shopee", category: "ERP 只读查询", description: "按 SKU 查询创建时间、浏览量或销量 TOP1 店铺", keywords: "SKU TOP1 创建时间 浏览量 销量 第一店铺 最早 爆款 ERP 数据库 精确匹配 全部状态 归档 Excel" },
+      { id: "erp_sku_earliest_store", href: "erp-sku-earliest-store.html", name: "ERP SKU TOP1 店铺查询", icon: "榜", tag: "Shopee", category: "ERP 只读查询", description: "按 SKU 查询创建时间、浏览量或销量 TOP1 店铺", keywords: "SKU 主SKU ParentSKU TOP1 创建时间 浏览量 销量 第一店铺 最早 爆款 ERP 数据库 精确匹配 包含匹配 全部状态 归档 Excel" },
       { id: "erp_sku_promo_price", href: "erp-sku-promo-price.html", name: "ERP SKU 促销价查询", icon: "价", tag: "Shopee", category: "ERP 只读查询", description: "按店铺组与变体 SKU 模糊查询促销价众数并导出", keywords: "SKU 变体SKU 促销价 折扣价 众数 最低价 店铺组 余瑶怡组 模糊查询 ERP 数据库 Excel" },
     ] },
   ];
@@ -913,7 +913,7 @@ const HQYL = (() => {
       return { ...defaults, ...saved };
     };
     return {
-      async get_app_info() { return { ok: true, app: { name: "寰球云联自动化平台", version: "1.0.46" }, date_range: { start_date: "2026-06-01", end_date: "2026-06-23" }, settings: { output_dir: "C:\\Users\\Demo\\Desktop", vietnam_last_manifest_path: previewVietnamManifest ? previewManifestPath : "", rows_per_page: 500, update_manifest_url: "", captcha_username: "preview-user", captcha_password_configured: true, dingtalk: { app_key_configured: true, app_key_masked: "din****key", app_secret_configured: true, user_count: 1, operator_names: ["王小妹"] }, sales_group_ids: ["preview-group"], income_expense_category_ids: [], income_expense_warehouse_keys: [] }, account_state: accountState(), mabang_order_weight_export: { start_time: previousMonthEnd.slice(0, 7) + "-01 00:00:00", end_time: previousMonthEnd + " 23:59:59", output_dir: previewScopedDirs("mabang_order_weight_export").output_dir }, group_sales_report: { groups: [{ id: "preview-group", name: "示例小组" }] }, warehouse_sales_export: { month_range: { start_month: "2026-06", end_month: "2026-11" }, categories: [], warehouses: [], output_dir: previewScopedDirs("warehouse_sales_export").output_dir }, mabang_income_expense_report: { date_range: { start_date: "2026-07-01", end_date: "2026-07-31" }, categories: [{ id: "1038955", name: "lazada菲律宾", mabang_name: "lazada菲律宾" }], warehouses: [{ key: "1091307", name: "实速通", warehouse_ids: ["1091307"], mabang_names: ["莫斯科五号仓-实速通"], note: "" }, { key: "1100204", name: "印尼雅仓海外仓", warehouse_ids: ["1100204"], mabang_names: ["ID8803-雅仓海外仓"], note: "" }, { key: "1100500", name: "菲律宾雅仓海外仓", warehouse_ids: ["1100500"], mabang_names: ["PH8807-雅仓海外仓"], note: "" }, { key: "1096191", name: "马来雅仓海外仓", warehouse_ids: ["1096191"], mabang_names: ["MY8805-雅仓海外仓"], note: "" }] } }; },
+      async get_app_info() { return { ok: true, app: { name: "寰球云联自动化平台", version: "1.0.47" }, date_range: { start_date: "2026-06-01", end_date: "2026-06-23" }, settings: { output_dir: "C:\\Users\\Demo\\Desktop", vietnam_last_manifest_path: previewVietnamManifest ? previewManifestPath : "", rows_per_page: 500, update_manifest_url: "", captcha_username: "preview-user", captcha_password_configured: true, dingtalk: { app_key_configured: true, app_key_masked: "din****key", app_secret_configured: true, user_count: 1, operator_names: ["王小妹"] }, sales_group_ids: ["preview-group"], income_expense_category_ids: [], income_expense_warehouse_keys: [] }, account_state: accountState(), mabang_order_weight_export: { start_time: previousMonthEnd.slice(0, 7) + "-01 00:00:00", end_time: previousMonthEnd + " 23:59:59", output_dir: previewScopedDirs("mabang_order_weight_export").output_dir }, group_sales_report: { groups: [{ id: "preview-group", name: "示例小组" }] }, warehouse_sales_export: { month_range: { start_month: "2026-06", end_month: "2026-11" }, categories: [], warehouses: [], output_dir: previewScopedDirs("warehouse_sales_export").output_dir }, mabang_income_expense_report: { date_range: { start_date: "2026-07-01", end_date: "2026-07-31" }, categories: [{ id: "1038955", name: "lazada菲律宾", mabang_name: "lazada菲律宾" }], warehouses: [{ key: "1091307", name: "实速通", warehouse_ids: ["1091307"], mabang_names: ["莫斯科五号仓-实速通"], note: "" }, { key: "1100204", name: "印尼雅仓海外仓", warehouse_ids: ["1100204"], mabang_names: ["ID8803-雅仓海外仓"], note: "" }, { key: "1100500", name: "菲律宾雅仓海外仓", warehouse_ids: ["1100500"], mabang_names: ["PH8807-雅仓海外仓"], note: "" }, { key: "1096191", name: "马来雅仓海外仓", warehouse_ids: ["1096191"], mabang_names: ["MY8805-雅仓海外仓"], note: "" }] } }; },
       async get_latest_task_status(tool) { return tasks[tool] || { ok: false, empty: true }; },
       async get_task_status(id) { return Object.values(tasks).find((task) => task.id === id) || { ok: false, error: "任务不存在" }; },
       async get_lazada_campaign_download_info() {
@@ -1501,6 +1501,9 @@ const HQYL = (() => {
         const metric = ["create_time", "views", "sales"].includes(String(payload?.metric || "").trim())
           ? String(payload.metric).trim()
           : "create_time";
+        const matchMode = ["exact_with_parent", "contains", "exact_model_only"].includes(String(payload?.match_mode || "").trim())
+          ? String(payload.match_mode).trim()
+          : "exact_with_parent";
         const blank = { candidate_shop_id: "", candidate_shop_name: "", region: "", item_id: "", create_time: "", item_views: null, item_sale: null, extra_clean_time: "", item_status: "" };
         const rows = [
           { ...blank, sku: "DEMO-SKU-001", status: "matched", candidate_shop_id: "100000001", candidate_shop_name: "演示店铺 A", region: "PH", item_id: "100000000001", create_time: "2026-01-03 09:00:00", item_views: 1405, item_sale: 7684, extra_clean_time: "2026-01-03 09:05:00", item_status: "NORMAL", message: "演示数据" },
@@ -1510,13 +1513,13 @@ const HQYL = (() => {
         ];
         const task = startPreviewTask("erp_sku_earliest_store", {
           is_preview: true, is_complete: false, completion_message: "演示结果包含待核验与失败项，未连接 ERP",
-          metric, source_file: payload.source_file || "", sheet_name: payload.sheet_name || "", total_rows: 4, sku_count: 4,
+          metric, match_mode: matchMode, source_file: payload.source_file || "", sheet_name: payload.sheet_name || "", total_rows: 4, sku_count: 4,
           matched_count: 1, not_found_count: 1, incomplete_count: 1, failed_count: 1, not_run_count: 0, confirmed_count: 3,
           rows, preview_limited: false, output_file: "", output_dir: "", checkpoint_file: "",
         });
         task.status = "failed";
         task.error = task.result.completion_message;
-        task.context = { ...payload, metric, sku_count: 4 };
+        task.context = { ...payload, metric, match_mode: matchMode, sku_count: 4 };
         task.logs = ["演示模式未连接 ERP，也未生成文件。", "[ERP进度 3/4] 演示结果已展示"];
         return task;
       },
