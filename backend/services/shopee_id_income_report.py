@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import calendar
+from dataclasses import dataclass
 from datetime import date, datetime
 import hashlib
 from pathlib import Path
@@ -13,7 +14,9 @@ import zipfile
 
 from openpyxl import load_workbook
 
+from backend.core.ziniao_browser import ZiniaoClickNotDispatchedError
 from backend.services.shopee_id_finance_verification import FINANCE_PASSWORD_STATE_JS
+from backend.services.shopee_id_login import ShopeeLoginRequired, is_shopee_login_url, read_shopee_page_state
 
 
 SHOPEE_ID_HOST = "seller.shopee.co.id"
@@ -722,13 +725,15 @@ def _navigate_url(browser: Any, store_id: str, url: str) -> None:
 
 
 def _raw_income_state(browser: Any, store_id: str) -> dict[str, Any]:
-    result = browser.evaluate(store_id, INCOME_PAGE_STATE)
-    if not isinstance(result, dict) or ("history_grid" not in result and "income_page" not in result):
+    result = read_shopee_page_state(browser, store_id, INCOME_PAGE_STATE)
+    if not isinstance(result, dict):
+        raise ValueError("无法识别 Shopee 印尼收入报表页面结构")
+    if is_shopee_login_url(str(result.get("url") or "")):
+        raise ShopeeLoginRequired()
+    if "history_grid" not in result and "income_page" not in result:
         raise ValueError("无法识别 Shopee 印尼收入报表页面结构")
     page_url = urlsplit(str(result.get("url") or ""))
     hostname = (page_url.hostname or "").casefold()
-    if hostname == "accounts.shopee.co.id" and page_url.path.rstrip("/") == "/seller/login":
-        raise ValueError("店铺 Shopee 登录已失效，请在紫鸟中重新登录该店铺后重试；其他店铺继续处理")
     if hostname != SHOPEE_ID_HOST:
         raise ValueError("当前页面不是 Shopee 印尼卖家中心（seller.shopee.co.id），已拒绝操作")
     if result.get("challenge"):
@@ -836,12 +841,15 @@ def _wait_settled_history_page(
 ) -> dict[str, Any]:
     wait = _IncomePageWait(timeout, verify_password)
     settled_sig: tuple[Any, ...] | None = None
+    busy_since: float | None = None
+    reloaded_stuck_busy = False
     last_issue = f"等待收入报表历史第 {expected_page} 页加载稳定超时"
 
     while True:
         state = _raw_income_state(browser, store_id)
         if wait.handle_password_dialog(state):
             settled_sig = None
+            busy_since = None
             continue
 
         url = str(state.get("url") or "")
@@ -861,24 +869,43 @@ def _wait_settled_history_page(
 
         if state.get("busy"):
             settled_sig = None
+            now = time.monotonic()
+            if busy_since is None:
+                busy_since = now
+            if (
+                expected_page == 1
+                and previous_rows_sig is None
+                and not reloaded_stuck_busy
+                and (now - busy_since) >= max(min(float(timeout) * 0.5, 20.0), 10.0)
+                and (wait.deadline - now) >= 10.0
+            ):
+                reloaded_stuck_busy = True
+                busy_since = None
+                _navigate_url(browser, store_id, MY_REPORTS_INCOME_URL)
+                continue
             last_issue = f"收入报表历史第 {expected_page} 页仍在加载中"
         elif not _is_my_reports_income_url(url):
+            busy_since = None
             settled_sig = None
             last_issue = "等待跳转到 My Reports 收入报表历史页面"
         elif grid_count > 1:
             raise ValueError("收入报表历史页面存在多个 .grid-table 表格，无法唯一确认")
         elif grid_count != 1 or not headers:
+            busy_since = None
             settled_sig = None
             last_issue = "等待收入报表历史 .grid-table 渲染完成"
         elif not _validate_history_headers(headers):
             raise ValueError(f"收入报表历史表头与预期不符：{headers}")
         elif not rows and not empty_confirmed:
+            busy_since = None
             settled_sig = None
             last_issue = "收入报表历史仅渲染表头或暂存空表，尚未确认真实数据或空状态"
         elif rows and any(int(r.get("cell_count") or 0) < 5 for r in rows):
+            busy_since = None
             settled_sig = None
             last_issue = "收入报表历史数据行单元格未渲染完整"
         else:
+            busy_since = None
             if rows:
                 if active_page_count != 1 or not active_page_text.isdigit():
                     settled_sig = None
@@ -1012,14 +1039,20 @@ def _wait_history_row_ready_and_download(
                 row, expected_page = found
                 status = _classify_history_row_status(row)
                 if status == "download":
-                    selector = _revalidate_history_download_before_click(
-                        browser, store_id, target_month, expected_page, row, verify_password
-                    )
-                    verified = download_income_xlsx(
-                        browser, store_id, selector, download_dir, target_month=target_month,
-                        timeout=download_timeout, poll_interval=poll_interval,
-                    )
-                    return {**verified, "source": source, "history_page": expected_page}
+                    for click_attempt in range(2):
+                        selector = _revalidate_history_download_before_click(
+                            browser, store_id, target_month, expected_page, row, verify_password
+                        )
+                        try:
+                            verified = download_income_xlsx(
+                                browser, store_id, selector, download_dir, target_month=target_month,
+                                timeout=download_timeout, poll_interval=poll_interval,
+                            )
+                            return {**verified, "source": source, "history_page": expected_page}
+                        except ZiniaoClickNotDispatchedError:
+                            if click_attempt == 1:
+                                raise
+                            time.sleep(min(poll_interval, 0.5))
                 if status != "processing":
                     raise ValueError(f"目标月报状态不可下载：{row.get('action_text') or status}（未重复导出）")
             next_refresh = time.monotonic() + max(refresh_interval, 0.01)
@@ -1133,6 +1166,9 @@ def _wait_income_export_page_ready(
         elif export_btn_disabled or not export_btn_selector:
             settled_sig = None
             last_issue = "Income 页面 Export 按钮当前处于禁用状态"
+        elif income_page.get("export_notices"):
+            settled_sig = None
+            last_issue = "Income 页面仍有上一次操作提示，请稍后重试；未提交 Export"
         else:
             current_sig = (
                 parsed_url.path,
@@ -1193,6 +1229,12 @@ def validate_empty_income_evidence(evidence: Any, target_month: str) -> bool:
     )
 
 
+@dataclass
+class _IncomeExportSubmission:
+    # Set before dispatch: a lost response must never permit another Export.
+    requested: bool = False
+
+
 def export_monthly_income_report(
     browser: Any,
     store_id: str,
@@ -1207,8 +1249,47 @@ def export_monthly_income_report(
     verify_password: Callable[[], bool] | None = None,
     refresh_interval: float = 20.0,
     progress: Callable[[str], None] | None = None,
+    recover_login: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Reuse the exact Released ID calendar-month report; generate once only if absent."""
+    submission = _IncomeExportSubmission()
+    recovered = False
+    while True:
+        try:
+            return _export_monthly_income_report_once(
+                browser, store_id, target_month, download_dir, submission=submission,
+                timeout=timeout, generation_timeout=generation_timeout,
+                download_timeout=download_timeout, poll_interval=poll_interval,
+                max_history_pages=max_history_pages, verify_password=verify_password,
+                refresh_interval=refresh_interval, progress=progress,
+            )
+        except ShopeeLoginRequired:
+            if recovered or not callable(recover_login):
+                raise
+            recovered = True
+            if not recover_login():
+                raise
+            # Login resets page state. Restart the history scan, never reuse the
+            # old page number, row selector or partial absence evidence.
+            _navigate_url(browser, store_id, MY_REPORTS_INCOME_URL)
+
+
+def _export_monthly_income_report_once(
+    browser: Any,
+    store_id: str,
+    target_month: str,
+    download_dir: str | Path,
+    *,
+    submission: _IncomeExportSubmission,
+    timeout: float,
+    generation_timeout: float,
+    download_timeout: float,
+    poll_interval: float,
+    max_history_pages: int,
+    verify_password: Callable[[], bool] | None,
+    refresh_interval: float,
+    progress: Callable[[str], None] | None,
+) -> dict[str, Any]:
     bounds = month_date_bounds(target_month)
     page_limit = max(int(max_history_pages), 1)
     target_dir = Path(download_dir).resolve()
@@ -1217,6 +1298,16 @@ def export_monthly_income_report(
     if (not _is_my_reports_income_url(str(initial_state.get("url") or ""))
             or str(pagination.get("active_page_text") or "1") != "1"):
         _navigate_url(browser, store_id, MY_REPORTS_INCOME_URL)
+    if submission.requested:
+        if progress:
+            progress(f"重新登录后继续核对 {target_month} 收入报表生成结果，不会重复提交 Export")
+        return _wait_history_row_ready_and_download(
+            browser, store_id, target_month, 1, target_dir,
+            generation_timeout=generation_timeout, download_timeout=download_timeout,
+            poll_interval=poll_interval, verify_password=verify_password,
+            timeout=timeout, max_history_pages=page_limit, refresh_interval=refresh_interval,
+            source="generated", progress=progress,
+        )
     if progress:
         progress(f"核对 {target_month} 收入报表的完整导出历史")
     found = _find_history_report(
@@ -1231,28 +1322,43 @@ def export_monthly_income_report(
         if status == "download":
             if progress:
                 progress(f"历史第 {page} 页已有 {target_month} 整月收入报表，直接下载")
-            selector = _revalidate_history_download_before_click(
-                browser, store_id, target_month, page, row, verify_password
-            )
-            verified = download_income_xlsx(
-                browser, store_id, selector, target_dir, target_month=target_month,
-                timeout=download_timeout, poll_interval=poll_interval,
-            )
-            return {**verified, "source": source, "history_page": page}
+            for click_attempt in range(2):
+                selector = _revalidate_history_download_before_click(
+                    browser, store_id, target_month, page, row, verify_password
+                )
+                try:
+                    verified = download_income_xlsx(
+                        browser, store_id, selector, target_dir, target_month=target_month,
+                        timeout=download_timeout, poll_interval=poll_interval,
+                    )
+                    return {**verified, "source": source, "history_page": page}
+                except ZiniaoClickNotDispatchedError:
+                    if click_attempt == 1:
+                        raise
+                    time.sleep(min(poll_interval, 0.5))
         if status != "processing":
             raise ValueError(f"整月收入报表已存在但不可下载：{row.get('action_text') or status}；未重复导出")
     else:
         source = "generated"
         _navigate_url(browser, store_id, bounds["income_url"])
-        ready = _wait_income_export_page_ready(
-            browser, store_id, target_month, timeout=timeout,
-            poll_interval=poll_interval, verify_password=verify_password,
-        )
-        if (ready["income_page"].get("export_notices") or []):
-            raise ValueError("Income 页面仍有上一次操作提示，请稍后重试；未提交 Export")
-        if progress:
-            progress(f"历史中没有 {target_month} 整月收入报表，确认 Released 和日期后提交一次 Export")
-        browser.click(store_id, ready["income_page"]["export_button_selector"])
+        for click_attempt in range(2):
+            ready = _wait_income_export_page_ready(
+                browser, store_id, target_month, timeout=timeout,
+                poll_interval=poll_interval, verify_password=verify_password,
+            )
+            if (ready["income_page"].get("export_notices") or []):
+                raise ValueError("Income 页面仍有上一次操作提示，请稍后重试；未提交 Export")
+            if click_attempt == 0 and progress:
+                progress(f"历史中没有 {target_month} 整月收入报表，确认 Released 和日期后提交一次 Export")
+            submission.requested = True
+            try:
+                browser.click(store_id, ready["income_page"]["export_button_selector"])
+                break
+            except ZiniaoClickNotDispatchedError:
+                submission.requested = False
+                if click_attempt == 1:
+                    raise
+                time.sleep(min(poll_interval, 0.5))
         # Allow the asynchronous export request to acknowledge before leaving the page.
         # An uncertain click/response must never lead to a second Export.
         acknowledgement = _IncomePageWait(min(timeout, 15.0), verify_password)

@@ -398,6 +398,39 @@ class NativeAccountBrowserTests(unittest.TestCase):
         self.assertEqual(driver.execute_script.call_count, 4)
         element.click.assert_called_once()
 
+    def test_slow_first_clear_sample_still_takes_second_reading_and_clicks(self):
+        client, runtime, driver, store = self.opened()
+        client.open_store(store)
+        element = Mock()
+        driver.find_elements.return_value = [element]
+        driver.execute_script.side_effect = [
+            {'connected': True, 'clear': True, 'x': 50, 'y': 60},
+            {'connected': True, 'clear': True, 'x': 50, 'y': 60},
+        ]
+        # Even if the first WebDriver poll exceeds 3s under 5-worker load, a
+        # single clear sample must never be misreported as "still moving".
+        with patch('backend.core.ziniao_browser.time.monotonic', side_effect=[0, 4, 4.1, 4.2]), \
+                patch('backend.core.ziniao_browser.time.sleep'):
+            client.click('123', '#export')
+        self.assertEqual(driver.execute_script.call_count, 2)
+        element.click.assert_called_once()
+
+    def test_perpetually_moving_clear_element_fails_closed_after_extended_window(self):
+        from backend.core.ziniao_browser import ZiniaoClickInterceptedError
+        client, runtime, driver, store = self.opened()
+        client.open_store(store)
+        element = Mock()
+        driver.find_elements.return_value = [element]
+        driver.execute_script.side_effect = [
+            {'connected': True, 'clear': True, 'x': 50, 'y': 10},
+            {'connected': True, 'clear': True, 'x': 50, 'y': 20},
+        ]
+        with patch('backend.core.ziniao_browser.time.monotonic', side_effect=[0, 0.5, 0.6, 12.0]), \
+                patch('backend.core.ziniao_browser.time.sleep'):
+            with self.assertRaisesRegex(ZiniaoClickInterceptedError, '仍在移动'):
+                client.click('123', '#export')
+        element.click.assert_not_called()
+
     def test_permanent_mask_returns_interception_without_dispatch(self):
         from backend.core.ziniao_browser import ZiniaoClickInterceptedError
         client,runtime,driver,store = self.opened()

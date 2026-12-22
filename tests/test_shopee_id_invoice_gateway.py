@@ -198,6 +198,8 @@ class FakeWebDriverBrowser:
             },
             "month_options": {
                 "popper_count": 1 if self.popper_open else 0,
+                "interactable": self.popper_open,
+                "rect": {"x": 10, "y": 20, "width": 240, "height": 260} if self.popper_open else None,
                 "options": copy.deepcopy(self.options) if self.popper_open else [],
             },
             "table_count": self.table_count,
@@ -897,6 +899,92 @@ class ShopeeIdInvoiceGatewayTests(unittest.TestCase):
         self.assertEqual(verified["filename"], expected_name)
         self.assertGreaterEqual(cr_stat_calls, 2)
         self.assertGreaterEqual(pdf_stat_calls, 2)
+
+    def test_laporan_pajak_tax_only_row_downloads_tax_invoice_and_completes_batch(self) -> None:
+        from backend.services import shopee_id_monthly_invoice as batch_service
+
+        store = {"store_id": "101", "store_name": "Test-印尼001-ID022", "platform_name": "Shopee-印尼-本土"}
+        browser = FakeWebDriverBrowser(
+            store,
+            options=[
+                {"index": 1, "text": "December 2026", "is_empty_month": True, "disabled": False, "selector": ".eds-select__options > .eds-option:nth-child(1)"},
+                {"index": 2, "text": "November 2026", "is_empty_month": False, "disabled": False, "selector": ".eds-select__options > .eds-option:nth-child(2)"},
+            ],
+            initial_selected_month="December 2026",
+            month_empty={"December 2026"},
+            month_rows={
+                "December 2026": [],
+                "November 2026": [
+                    make_row_state(1, "Laporan Pajak/ Tax Report for 1 Nov - 30 Nov 2026", "30 Nov 2026",
+                                   include_master=False, include_tax=True, include_itemised=True),
+                    make_row_state(2, "SVS invoices for 1 Nov - 30 Nov 2026", "30 Nov 2026",
+                                   include_master=True, include_tax=True, include_itemised=True),
+                ],
+            },
+        )
+        gateway = ShopeeIdInvoiceGateway(browser.profile, browser=browser, timeout=1.0, poll_interval=0.01)
+        gateway.preflight([store])
+        manifest_path = batch_service.create_batch(self.root / "batch", browser.profile, "2026-11", [store])
+        batch_result = batch_service.run_batch(manifest_path, gateway)
+        self.assertTrue(batch_result["is_complete"], batch_result)
+        self.assertEqual(batch_result["master_invoice_count"], 1)
+        self.assertEqual(batch_result["tax_invoice_count"], 2)
+        self.assertEqual(batch_result["file_count"], 4)
+
+        # Normal fee row missing Master Invoice must still fail closed.
+        bad_normal = make_row_state(1, "SVS invoices for 1 Nov - 30 Nov 2026", "30 Nov 2026",
+                                    include_master=False, include_tax=True, include_itemised=True)
+        with self.assertRaisesRegex(ValueError, "Master Invoice"):
+            ShopeeIdInvoiceGateway._validate_row_actions_and_month(bad_normal, "2026-11")
+
+        # Laporan Pajak row with no Tax Invoice must still fail closed.
+        bad_tax_report = make_row_state(1, "Laporan Pajak/ Tax Report for 1 Nov - 30 Nov 2026", "30 Nov 2026",
+                                        include_master=False, include_tax=False, include_itemised=True)
+        with self.assertRaisesRegex(ValueError, "Master Invoice"):
+            ShopeeIdInvoiceGateway._validate_row_actions_and_month(bad_tax_report, "2026-11")
+
+    def test_unmarked_empty_month_settles_only_after_grace_window(self) -> None:
+        browser = FakeWebDriverBrowser(
+            self.store,
+            initial_selected_month="December 2026",
+            options=[
+                {"index": 1, "text": "December 2026", "is_empty_month": True, "disabled": False, "selector": ".eds-select__options > .eds-option:nth-child(1)"},
+                {"index": 2, "text": "November 2026", "is_empty_month": False, "disabled": False, "selector": ".eds-select__options > .eds-option:nth-child(2)"},
+            ],
+            month_rows={"December 2026": [], "November 2026": []},
+            month_empty={"December 2026", "November 2026"},
+        )
+        gateway = ShopeeIdInvoiceGateway(browser.profile, browser=browser, timeout=0.2, poll_interval=0.01)
+        gateway.preflight([self.store])
+        result = gateway.export(self.store, "2026-11", self.root / "unmarked_empty")
+        self.assertEqual(result["row_count"], 0)
+        self.assertEqual(result["evidence"]["empty_text"], "No receipt found")
+        self.assertFalse(result["evidence"]["is_empty_month_option"])
+
+    def test_undispatched_pdf_click_revalidates_and_retries_once(self) -> None:
+        browser = FakeWebDriverBrowser(
+            self.store,
+            month_rows={
+                "November 2026": [],
+                "October 2026": [make_row_state(1, "Shopee invoices - October 2026", "October 2026")],
+            },
+        )
+        original_click = browser.click
+        failed_once = {"done": False}
+
+        def flaky_click(store_id: str, selector: str) -> None:
+            if "eds-table__row" in selector and not failed_once["done"]:
+                failed_once["done"] = True
+                raise ZiniaoClickNotDispatchedError("页面控件仍在移动，尚未执行点击")
+            original_click(store_id, selector)
+
+        browser.click = flaky_click
+        gateway = ShopeeIdInvoiceGateway(browser.profile, browser=browser, timeout=1.0, poll_interval=0.01)
+        gateway.preflight([self.store])
+        result = gateway.export(self.store, "2026-10", self.root / "retry_pdf_click")
+        self.assertTrue(failed_once["done"])
+        self.assertEqual(result["master_invoice_count"], 1)
+        self.assertEqual(result["tax_invoice_count"], 1)
 
 
 if __name__ == "__main__":

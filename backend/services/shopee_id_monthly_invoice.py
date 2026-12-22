@@ -22,6 +22,7 @@ from backend.services.shopee_id_invoice_gateway import (
     InvoiceExportError,
     REQUIRED_ACTIONS,
     StoreCloseUnconfirmed,
+    is_tax_only_row_description,
     safe_slug,
     validate_pdf,
     parse_month_label,
@@ -692,7 +693,28 @@ def _validate_completeness(files: list[dict[str, Any]], row_count: int, evidence
                 or any(label not in {"master invoice", "itemised billing", "itemized billing"} for label in normalized_labels)):
             raise ValueError("缺失税票的页面证据未确认 Master Invoice 或含未知按钮")
         missing_tax_rows.add(row)
-    if row_count < 0 or len(files) != expected_income_count + row_count * len(REQUIRED_ACTIONS) - len(missing_tax_rows):
+    tax_only_raw = evidence.get("tax_only_rows", [])
+    if not isinstance(tax_only_raw, list):
+        raise ValueError("仅含税票行的页面证据无效")
+    tax_only_rows = set()
+    for item in tax_only_raw:
+        if not isinstance(item, dict):
+            raise ValueError("仅含税票行的页面证据无效")
+        row = item.get("row_index")
+        labels = item.get("observed_actions")
+        description = item.get("description")
+        if (type(row) is not int or row not in range(1, row_count + 1)
+                or row in tax_only_rows or row in missing_tax_rows
+                or item.get("reason") != "tax_only_row"
+                or not isinstance(description, str) or not is_tax_only_row_description(description)
+                or not isinstance(labels, list) or any(not isinstance(label, str) for label in labels)):
+            raise ValueError("仅含税票行的页面证据无效")
+        normalized_labels = [label.strip().casefold() for label in labels]
+        if (normalized_labels.count("tax invoice") != 1
+                or any(label not in {"tax invoice", "itemised billing", "itemized billing"} for label in normalized_labels)):
+            raise ValueError("仅含税票行的页面证据未确认唯一 Tax Invoice 或含未知按钮")
+        tax_only_rows.add(row)
+    if row_count < 0 or len(files) != expected_income_count + row_count * len(REQUIRED_ACTIONS) - len(missing_tax_rows) - len(tax_only_rows):
         raise ValueError("下载结果需包含一份整月收入 Excel，以及每行 Master Invoice 和 Tax Invoice PDF")
     income = [f for f in files if f["invoice_type"] == INCOME_REPORT_TYPE]
     if len(income) != expected_income_count or (income and income[0]["row_index"] != 0):
@@ -704,7 +726,7 @@ def _validate_completeness(files: list[dict[str, Any]], row_count: int, evidence
         if item["invoice_type"] != INCOME_REPORT_TYPE:
             by_row.setdefault(item["row_index"], set()).add(item["invoice_type"])
     if set(by_row) != set(range(1, row_count + 1)) or any(
-        kinds != ({"master_invoice"} if row in missing_tax_rows else set(REQUIRED_ACTIONS))
+        kinds != ({"tax_invoice"} if row in tax_only_rows else {"master_invoice"} if row in missing_tax_rows else set(REQUIRED_ACTIONS))
         for row, kinds in by_row.items()
     ):
         raise ValueError("部分税票行缺少 Master Invoice 或 Tax Invoice")

@@ -355,3 +355,65 @@ class IncomeReportTests(unittest.TestCase):
         self.assertEqual(verified["filename"], expected_name)
         self.assertGreaterEqual(cr_stat_calls, 2)
         self.assertGreaterEqual(xlsx_stat_calls, 2)
+
+    def test_transient_toast_clears_before_export_and_undispatched_export_retries_once(self):
+        from backend.core.ziniao_browser import ZiniaoClickNotDispatchedError
+
+        browser = ReportBrowser([[]])
+        eval_calls = {"income": 0}
+        original_evaluate = browser.evaluate
+        original_click = browser.click
+        export_failed_once = {"done": False}
+
+        def flaky_evaluate(store_id, script):
+            state = original_evaluate(store_id, script)
+            if "/portal/finance/income" in state["url"]:
+                eval_calls["income"] += 1
+                state["income_page"]["export_notices"] = ["Verified"] if eval_calls["income"] <= 2 else []
+            return state
+
+        def flaky_click(store_id, selector):
+            if selector == "#export" and not export_failed_once["done"]:
+                export_failed_once["done"] = True
+                raise ZiniaoClickNotDispatchedError("页面控件仍在移动，尚未执行点击")
+            original_click(store_id, selector)
+
+        browser.evaluate = flaky_evaluate
+        browser.click = flaky_click
+        result = self.run_export(browser)
+        self.assertEqual(result["source"], "generated")
+        self.assertTrue(export_failed_once["done"])
+        self.assertEqual(browser.clicks.count("#export"), 1)
+        self.assertGreaterEqual(eval_calls["income"], 3)
+
+    def test_stuck_busy_on_history_page_1_reloads_once_and_recovers(self):
+        browser = ReportBrowser([[history_row()]])
+        now = {"t": 0.0}
+        reloaded = {"done": False}
+        original_navigate = browser.navigate
+        original_evaluate = browser.evaluate
+
+        def tracked_nav(url):
+            reloaded["done"] = True
+            original_navigate(url)
+
+        def busy_until_reload(store_id, script):
+            state = original_evaluate(store_id, script)
+            if not reloaded["done"]:
+                state["busy"] = True
+            return state
+
+        def advance(seconds):
+            now["t"] += seconds
+
+        browser.driver.get.side_effect = tracked_nav
+        browser.evaluate = busy_until_reload
+        with patch.object(income.time, "monotonic", side_effect=lambda: now["t"]), \
+                patch.object(income.time, "sleep", side_effect=advance):
+            state = income._wait_settled_history_page(
+                browser, "synthetic", expected_page=1, previous_rows_sig=None,
+                timeout=45.0, poll_interval=5.0, verify_password=None,
+            )
+        self.assertTrue(reloaded["done"])
+        self.assertEqual(len(browser.navigations), 1)
+        self.assertEqual(len(state["history_grid"]["rows"]), 1)

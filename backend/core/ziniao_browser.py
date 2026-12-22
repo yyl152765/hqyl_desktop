@@ -455,6 +455,8 @@ class ZiniaoBrowser:
             # overlays or re-resolving a positional selector. Two clear samples
             # at the same centre avoid dispatching into a moving drawer.
             deadline = time.monotonic() + 3
+            clear_deadline = None
+            clear_samples = 0
             previous_center = None
             scrolled = False
             last_state: dict[str, Any] = {}
@@ -466,14 +468,31 @@ class ZiniaoBrowser:
                         raise ZiniaoClickNotDispatchedError('页面控件已变化，尚未执行点击，请重试该店铺')
                     last_state = state
                     scrolled = False if state.get('offscreen') is True else True
-                    center = (state.get('x'), state.get('y')) if state.get('clear') is True else None
-                    if center is not None and center == previous_center:
-                        break
-                    previous_center = center
+                    if state.get('clear') is True:
+                        clear_samples += 1
+                        center = (state.get('x'), state.get('y'))
+                        if center == previous_center:
+                            break
+                        previous_center = center
+                        if clear_deadline is None:
+                            clear_deadline = time.monotonic() + 10
+                    else:
+                        previous_center = None
+                        clear_samples = 0
                 else:
                     previous_center = None
+                    clear_samples = 0
                     last_state = {}
-                if time.monotonic() >= deadline:
+                active_deadline = (
+                    max(deadline, clear_deadline)
+                    if (clear_samples > 0 and clear_deadline is not None)
+                    else deadline
+                )
+                # Never report a clear element as still moving on its very first
+                # sample before taking a second reading to compare coordinates.
+                if time.monotonic() >= active_deadline and not (
+                    operable and last_state.get('clear') is True and clear_samples < 2
+                ):
                     if not operable:
                         raise ZiniaoClickNotDispatchedError('页面控件尚不可操作，请重试该店铺')
                     raise ZiniaoClickInterceptedError(self._click_interception_message(last_state))

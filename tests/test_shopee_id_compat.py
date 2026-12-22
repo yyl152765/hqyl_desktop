@@ -175,3 +175,26 @@ class ShopeeCompatibilityTests(unittest.TestCase):
         for entries in bad:
             with self.subTest(entries=entries), self.assertRaises(ValueError):
                 service._validate_completeness(copy.deepcopy(files), 1, {"unavailable_documents": entries})
+
+    def test_tax_only_rows_evidence_contract_and_rejection_of_forgeries(self):
+        files = [{"invoice_type": "income_report", "row_index": 0, "path": "income.xlsx"},
+                 {"invoice_type": "tax_invoice", "row_index": 1, "path": "tax.pdf"}]
+        entry = {
+            "row_index": 1,
+            "description": "Laporan Pajak/ Tax Report for 1 Nov - 30 Nov 2026",
+            "reason": "tax_only_row",
+            "observed_actions": ["Tax Invoice", "Itemised Billing"],
+        }
+        service._validate_completeness(files, 1, {"tax_only_rows": [entry]})
+        bad = [
+            [],
+            [entry, entry],
+            [{**entry, "row_index": 2}],
+            [{**entry, "description": "SVS invoices for 1 Nov - 30 Nov 2026"}],
+            [{**entry, "reason": "not_provided"}],
+            [{**entry, "observed_actions": ["Master Invoice", "Tax Invoice"]}],
+            [{**entry, "observed_actions": ["Itemised Billing"]}],
+        ]
+        for entries in bad:
+            with self.subTest(entries=entries), self.assertRaises(ValueError):
+                service._validate_completeness(copy.deepcopy(files), 1, {"tax_only_rows": entries})
