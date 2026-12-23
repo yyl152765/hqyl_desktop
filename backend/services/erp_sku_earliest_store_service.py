@@ -1,5 +1,5 @@
 # ruff: noqa: DTZ001, S110
-"""ERP SKU -> TOP1 store (read-only, Shopee, all statuses; create_time / views / sales)."""
+"""ERP抓取链接（ERP SKU -> TOP1 店铺，只读、Shopee 状态顺延，支持创建时间/浏览量/销量）."""
 from __future__ import annotations
 
 import hashlib
@@ -24,7 +24,10 @@ from backend.services.erp_sku_earliest_store_repository import (
     APPLICATION_NAME,
     DEFAULT_MATCH_MODE,
     DEFAULT_METRIC,
+    FALLBACK_ITEM_STATUSES,
+    ITEM_STATUS_LABELS,
     QUERY_CONTRACT,
+    STATUS_SCOPE,
     AuthorizedScope,
     CandidateRow,
     DatabaseSettings,
@@ -91,7 +94,7 @@ MATCH_MODE_META: dict[str, dict[str, str]] = {
         "scope_text": "完整 SKU 精确匹配（含主 SKU / 变体 SKU，区分大小写）",
         "not_found_message": (
             "ERP 留存且在授权/筛选范围内的 Shopee 商品中没有该 SKU（含主 SKU / 变体 SKU）的精确匹配"
-            "（已含全部状态与归档记录）；不代表该 SKU 从未存在"
+            "（按正常/已售完→已下架→卖家删除→审核中→平台删除顺延查找，不含已封禁，含归档记录）；不代表该 SKU 从未存在"
         ),
     },
     "contains": {
@@ -99,7 +102,7 @@ MATCH_MODE_META: dict[str, dict[str, str]] = {
         "scope_text": "SKU 包含匹配（变体 SKU / 主 SKU 包含，不区分大小写）",
         "not_found_message": (
             "ERP 留存且在授权/筛选范围内的 Shopee 商品中没有包含该 SKU（含主 SKU / 变体 SKU，不区分大小写）的匹配"
-            "（已含全部状态与归档记录）；不代表该 SKU 从未存在"
+            "（按正常/已售完→已下架→卖家删除→审核中→平台删除顺延查找，不含已封禁，含归档记录）；不代表该 SKU 从未存在"
         ),
     },
     "exact_model_only": {
@@ -107,11 +110,12 @@ MATCH_MODE_META: dict[str, dict[str, str]] = {
         "scope_text": "完整变体 SKU 精确匹配（区分大小写，多变体商品不匹配主 SKU）",
         "not_found_message": (
             "ERP 留存且在授权/筛选范围内的 Shopee 商品中没有该变体 SKU 的精确匹配"
-            "（已含全部状态与归档记录）；不代表该 SKU 从未存在"
+            "（按正常/已售完→已下架→卖家删除→审核中→平台删除顺延查找，不含已封禁，含归档记录）；不代表该 SKU 从未存在"
         ),
     },
 }
-SCOPE_BASE_PREFIX = "Shopee / 全部商品状态 / 包含 ERP 留存的归档记录"
+STATUS_SCOPE_DISPLAY = "Shopee 正常/已售完优先，无匹配按 已下架→卖家删除→审核中→平台删除 顺延（不含已封禁，含归档记录）"
+SCOPE_BASE_PREFIX = "Shopee / 正常·已售完优先→已下架→卖家删除→审核中→平台删除（不含已封禁，含归档记录）"
 SCOPE_PREFIX = f"{SCOPE_BASE_PREFIX} / {MATCH_MODE_META[DEFAULT_MATCH_MODE]['scope_text']}"
 SCOPE_TEXT = f"{SCOPE_PREFIX} / {METRIC_META[DEFAULT_METRIC]['scope_suffix']}"
 TIME_TEXT = "时间为 ERP 存储的 Asia/Shanghai 业务本地时间，未额外换算；不是店铺账号创建时间，也不是商品同步到 ERP 的时间"
@@ -150,7 +154,7 @@ def checkpoint_identity(job: SkuEarliestJob) -> dict[str, Any]:
     return {
         "input_kind": source.input_kind, "source_sha256": source.source_sha256, "sheet_name": source.sheet_name,
         "skus": list(source.skus), "platform": "shopee", "match_mode": normalize_match_mode(job.match_mode),
-        "status_scope": "all",
+        "status_scope": STATUS_SCOPE,
         "archive_scope": "include", "metric": normalize_metric(job.metric),
         "countries": sorted(job.countries), "shop_ids": sorted(job.shop_ids),
         "scope_digest": hashlib.sha256(job.scope.digest_text.encode("utf-8")).hexdigest(),
@@ -211,6 +215,13 @@ def _fmt(value: datetime | None) -> str:
     return value.strftime(TIME_FORMAT) if value else ""
 
 
+def format_item_status(status: str) -> str:
+    raw = str(status or "").strip()
+    if not raw:
+        return ""
+    return ITEM_STATUS_LABELS.get(raw.upper(), raw)
+
+
 def _yes_no(value: bool | None) -> str:
     return "" if value is None else "是" if value else "否"
 
@@ -238,11 +249,13 @@ def build_row(
         return row
     row = empty_row(sku, "", "matched")
     with_model = candidate.match_source in {"model_sku", "model_sku_contains"}
+    raw_status = str(candidate.item_status or "").strip().upper()
+    display_status = format_item_status(candidate.item_status)
     row.update(
         candidate_shop_id=candidate.candidate_shop_id, candidate_shop_name=candidate.candidate_shop_name,
         region=candidate.region, item_id=candidate.item_id, model_id=candidate.model_id if with_model else "",
         matched_sku=candidate.matched_sku, create_time=_fmt(candidate.candidate_create_time),
-        item_status=candidate.item_status, item_archived=_yes_no(candidate.item_archived),
+        item_status=display_status, item_archived=_yes_no(candidate.item_archived),
         model_archived=_yes_no(candidate.model_archived), match_source=candidate.match_source,
         matched_item_count=candidate.matched_item_count, matched_shop_count=candidate.matched_shop_count,
         data_issue_count=candidate.data_issue_count, tied_shop_count=candidate.tied_shop_count,
@@ -284,6 +297,8 @@ def build_row(
         row["message"] = f"数据待核验：{'；'.join(problems)}；{known}，未作为“{meta['winner_label']}”回填"
         return row
     notes = []
+    if raw_status in FALLBACK_ITEM_STATUSES:
+        notes.append(f"顺延命中「{display_status}」（前置状态无匹配）")
     if candidate.tied_shop_count > 1:
         notes.append(f"有 {candidate.tied_shop_count} 家店铺{meta['tie_label']}，按 Shop ID、Item ID、Model ID 升序稳定展示一家，"
                      "不代表它是唯一最优店铺（见明细）")
@@ -456,7 +471,7 @@ def run_erp_sku_earliest_store(
     summary_items = [
         ("排名维度", meta["label"]),
         ("匹配方式", match_meta["label"]),
-        ("商品范围", "Shopee 全部状态（含归档记录）"),
+        ("商品范围", STATUS_SCOPE_DISPLAY),
         ("查询口径", scope_text), ("时间口径", TIME_TEXT), ("查询逻辑版本", QUERY_CONTRACT),
         ("授权范围", "公司级全部店铺" if job.scope.company_wide else f"{len(job.scope.shop_ids)} 家授权店铺"),
         ("站点筛选", ",".join(job.countries) or "无"), ("店铺筛选", ",".join(job.shop_ids) or "无"),

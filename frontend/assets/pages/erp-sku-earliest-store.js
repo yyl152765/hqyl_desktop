@@ -9,6 +9,15 @@
     failed: { label: "查询失败", className: "failed" },
     not_run: { label: "未执行", className: "failed" },
   };
+  const ITEM_STATUS_LABELS = {
+    NORMAL: "正常",
+    SOLD_OUT: "已售完",
+    UNLIST: "已下架",
+    SELLER_DELETE: "卖家删除",
+    REVIEWING: "审核中",
+    SHOPEE_DELETE: "平台删除",
+    BANNED: "已封禁",
+  };
   const METRIC_UI = {
     create_time: {
       label: "创建时间最早",
@@ -16,7 +25,7 @@
       shopCol: "创建时间第一店铺",
       valueCol: "平台创建时间",
       rule: "商品平台创建时间最早",
-      note: "先求每家店铺最早的商品平台创建时间，再选所有店铺中最早者；并列时保留并列标记，稳定展示一家。时间为 ERP 业务本地时间（Asia/Shanghai），不是店铺账号创建时间。",
+      note: "先查“正常/已售完”，无匹配时按“已下架 → 卖家删除 → 审核中 → 平台删除”依次顺延（不查已封禁）；在命中的最优先状态内，先求每家店铺最早的商品平台创建时间，再选所有店铺中最早者。时间为 ERP 业务本地时间（Asia/Shanghai），不是店铺账号创建时间。",
       logDesc: "按商品平台创建时间最早排名",
       valueField: "create_time",
     },
@@ -26,7 +35,7 @@
       shopCol: "浏览量TOP1店铺",
       valueCol: "最高单商品浏览量",
       rule: "单商品浏览量 TOP1",
-      note: "取 Shopee 全部商品状态（含归档记录）中每家店铺单商品浏览量最高者再跨店排名；并列时保留并列标记，按 Shop ID、Item ID、Model ID 升序稳定展示一家。",
+      note: "先查“正常/已售完”，无匹配时按“已下架 → 卖家删除 → 审核中 → 平台删除”依次顺延（不查已封禁，含留存归档记录）；在命中的最优先状态内取每家店铺单商品浏览量最高者再跨店排名，并列时保留并列标记并按 Shop ID、Item ID、Model ID 升序稳定展示一家。",
       logDesc: "按单商品浏览量 TOP1 排名",
       valueField: "item_views",
     },
@@ -36,7 +45,7 @@
       shopCol: "销量TOP1店铺",
       valueCol: "最高单商品销量",
       rule: "单商品销量 TOP1",
-      note: "取 Shopee 全部商品状态（含归档记录）中每家店铺单商品销量最高者再跨店排名；并列时保留并列标记，按 Shop ID、Item ID、Model ID 升序稳定展示一家。",
+      note: "先查“正常/已售完”，无匹配时按“已下架 → 卖家删除 → 审核中 → 平台删除”依次顺延（不查已封禁，含留存归档记录）；在命中的最优先状态内取每家店铺单商品销量最高者再跨店排名，并列时保留并列标记并按 Shop ID、Item ID、Model ID 升序稳定展示一家。",
       logDesc: "按单商品销量 TOP1 排名",
       valueField: "item_sale",
     },
@@ -241,7 +250,7 @@
       const meta = metricConfig(request.metric);
       const matchMeta = matchModeConfig(request.match_mode);
       const task = await HQYL.startTask(() => {
-        HQYL.appendLog(`准备查询：${sourcePath ? `${sourcePath} / ${request.sheet_name}` : "手动输入 SKU"}；Shopee 全部状态（含归档记录），${matchMeta.logDesc}，${meta.logDesc}。`);
+        HQYL.appendLog(`准备查询：${sourcePath ? `${sourcePath} / ${request.sheet_name}` : "手动输入 SKU"}；Shopee 正常/已售完优先→已下架→卖家删除→审核中→平台删除（不含已封禁，含归档记录），${matchMeta.logDesc}，${meta.logDesc}。`);
         return HQYL.api().start_erp_sku_earliest_store(request);
       });
       if (!task) setProgress(progressCompleted, progressTotal, "任务启动失败，请查看运行日志后重试");
@@ -281,7 +290,9 @@
         return `<td title="${escapeHtml(text === "—" ? "" : text)}">${escapeHtml(text)}</td>`;
       };
       const metricValue = winner ? row[meta.valueField] : "";
-      return `<tr>${cell(row.sku)}${cell(winner ? row.candidate_shop_name : "")}${cell(winner ? row.candidate_shop_id : "")}${cell(winner ? row.region : "")}${cell(winner ? row.item_id : "")}${cell(metricValue)}${cell(winner ? row.item_status : "")}<td><span class="collection-state ${status.className}">${status.label}</span></td>${cell(row.message)}</tr>`;
+      const rawStatus = winner ? String(row.item_status || "").trim() : "";
+      const statusLabel = ITEM_STATUS_LABELS[rawStatus.toUpperCase()] || rawStatus;
+      return `<tr>${cell(row.sku)}${cell(winner ? row.candidate_shop_name : "")}${cell(winner ? row.candidate_shop_id : "")}${cell(winner ? row.region : "")}${cell(winner ? row.item_id : "")}${cell(metricValue)}${cell(statusLabel)}<td><span class="collection-state ${status.className}">${status.label}</span></td>${cell(row.message)}</tr>`;
     }).join("");
     $("resultEmpty").hidden = resultRows.length > 0;
     $("resultPrevBtn").disabled = resultPage <= 1;
@@ -311,7 +322,7 @@
   const page = {
     key: "erp_sku_earliest_store",
     taskKey: "erp_sku_earliest_store",
-    title: "ERP SKU TOP1 店铺查询",
+    title: "ERP抓取链接",
     async init(info) {
       outputDir = info.settings?.output_dir || "";
       $("outputDir").value = outputDir;

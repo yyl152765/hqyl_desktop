@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>ERP SKU TOP1 店铺查询</title>
+    <title>ERP抓取链接</title>
     <link rel="icon" type="image/png" href="../assets/logo.png" />
     <link rel="stylesheet" href="../assets/app.css?v=20260623-log-panel-bs-claim-20260930" />
   </head>
@@ -12,7 +12,7 @@
       <aside id="appSidebar" class="sidebar"></aside>
       <main class="main">
         <header class="page-header">
-          <div><div class="page-kicker">ERP 数据库 / Shopee / 只读查询</div><h1>ERP SKU TOP1 店铺查询</h1></div>
+          <div><div class="page-kicker">ERP 数据库 / Shopee / 只读查询</div><h1>ERP抓取链接</h1></div>
           <div id="taskBadge" class="status-pill idle">待运行</div>
         </header>
 
@@ -55,9 +55,9 @@
               <label class="output-field"><span>输出目录</span><div class="input-action"><input id="outputDir" placeholder="使用设置中的输出目录，或选择其他目录" /><button id="chooseDirBtn" class="secondary" type="button">选择</button></div></label>
             </div>
             <div class="query-rule-note" aria-label="查询规则">
-              <strong>查询口径</strong><span>Shopee</span><span>全部商品状态</span><span>包含留存归档记录</span><span id="matchModeRule">精确匹配（含主 SKU / 变体 SKU）</span><span id="metricRule">商品平台创建时间最早</span>
+              <strong>查询口径</strong><span>Shopee</span><span>正常/已售完优先 → 已下架 → 卖家删除 → 审核中 → 平台删除（不含已封禁）</span><span>包含留存归档记录</span><span id="matchModeRule">精确匹配（含主 SKU / 变体 SKU）</span><span id="metricRule">商品平台创建时间最早</span>
             </div>
-            <div id="metricNote" class="form-note" style="margin: 12px 18px 0">先求每家店铺最早的商品平台创建时间，再选所有店铺中最早者；并列时保留并列标记，稳定展示一家。时间为 ERP 业务本地时间（Asia/Shanghai），不是店铺账号创建时间。</div>
+            <div id="metricNote" class="form-note" style="margin: 12px 18px 0">先查“正常/已售完”，无匹配时按“已下架 → 卖家删除 → 审核中 → 平台删除”依次顺延（不查已封禁）；在命中的最优先状态内，先求每家店铺最早的商品平台创建时间，再选所有店铺中最早者。时间为 ERP 业务本地时间（Asia/Shanghai），不是店铺账号创建时间。</div>
             <div class="form-note" style="margin: 10px 18px 0">仅代表“ERP 当前留存且 SKU 能匹配的记录”。存在有效排名指标与店铺资料时直接回填 TOP1 店铺，少量历史无主表/缺失关键指标的孤儿记录在说明中备注；仅当全部匹配记录均缺关键数据时标为“数据待核验”。连接失败、超时不会被当作“未找到”。</div>
             <details style="margin: 16px 18px 0">
               <summary>从上次进度继续</summary>
@@ -87,7 +87,7 @@
           <div id="failureNotice" class="collection-scope-note" role="status" hidden></div>
           <div id="retryActions" class="actions" hidden><button id="retryFailedBtn" class="primary" type="button" hidden>继续补查失败/未执行项</button></div>
           <div class="collection-table-wrap sku-inventory-table-wrap">
-            <table aria-label="ERP SKU TOP1 店铺查询结果">
+            <table aria-label="ERP抓取链接查询结果">
               <thead><tr><th scope="col">SKU</th><th id="winnerShopCol" scope="col">创建时间第一店铺</th><th scope="col">Shop ID</th><th scope="col">站点</th><th scope="col">Item ID</th><th id="winnerValueCol" scope="col">平台创建时间</th><th scope="col">商品状态</th><th scope="col">对标状态</th><th scope="col">说明</th></tr></thead>
               <tbody id="resultTableBody"></tbody>
             </table>
@@ -98,7 +98,7 @@
       </main>
     </div>
     <div id="toast" class="toast hidden"></div>
-    <script src="../assets/common.js?v=20261221-1"></script>
-    <script src="../assets/pages/erp-sku-earliest-store.js?v=20261221-1"></script>
+    <script src="../assets/common.js?v=20261222-1"></script>
+    <script src="../assets/pages/erp-sku-earliest-store.js?v=20261222-1"></script>
   </body>
 </html>

@@ -1,6 +1,6 @@
-# ERP SKU TOP1 店铺查询
+# ERP抓取链接
 
-入口：侧栏「ERP 数据库 → ERP SKU TOP1 店铺查询」。直连 ERP PostgreSQL **只读**查询，不需要 ERP 账号登录、紫鸟或浏览器。
+入口：侧栏「ERP 数据库 → ERP抓取链接」（原名「ERP SKU TOP1 店铺查询」）。直连 ERP PostgreSQL **只读**查询，不需要 ERP 账号登录、紫鸟或浏览器。
 
 ## 业务口径
 
@@ -8,7 +8,14 @@
   1. `create_time`（默认）：**创建时间最早**——先求每家店铺最早的有效商品平台创建时间（`shopee_item_base_info.create_time`），再选所有店铺中最早者；
   2. `views`：**浏览量 TOP1**——先求每家店铺单商品浏览量（`shopee_item_extra_info.views`）最高者，再跨店选最高者；
   3. `sales`：**销量 TOP1**——先求每家店铺单商品销量（`shopee_item_extra_info.sale`）最高者，再跨店选最高者。
-- Shopee，**全部商品状态**，**包含 ERP 仍留存的商品/变体归档记录**；三种维度均不增加“在售”“未归档”过滤。
+- **商品状态顺延规则（三种维度均生效）**：按 `shopee_item_base_info.item_business_status`（缺失时回退 `item_status`）分顺位查找，包含 ERP 仍留存的商品/变体归档记录：
+  1. 第一顺位：`NORMAL`（正常）+ `SOLD_OUT`（已售完）；
+  2. 无匹配时顺延：`UNLIST`（已下架）；
+  3. 无匹配时顺延：`SELLER_DELETE`（卖家删除）；
+  4. 无匹配时顺延：`REVIEWING`（审核中）；
+  5. 无匹配时顺延：`SHOPEE_DELETE`（平台删除）；
+  6. **不查询** `BANNED`（已封禁）状态；上述 5 级均无匹配时记为「ERP留存范围未找到」。
+  仅在命中的最优先状态层内进行跨店排名、并列判定与结果统计；页面与 Excel 明细的「商品状态」列显示中文状态，顺延命中时在「说明」中标注 `顺延命中「<状态>」（前置状态无匹配）`。
 - **SKU 匹配方式（三选一）**：
   1. `exact_with_parent`（默认）：**精确匹配（含主 SKU / 变体 SKU）**——区分大小写、只清理两端空白；同时精确匹配变体 SKU（`shopee_model_list.model_sku`）与商品主 SKU（`shopee_item_base_info.item_sku`，不再排除多变体商品），同商品同时命中时优先记为 `model_sku`，仅命中多变体主 SKU 时 `match_source` 记为 `parent_sku`；
   2. `contains`：**包含匹配（变体/主 SKU 包含，不区分大小写）**——类似 ERP 的“包含”搜索，同时检查 `model_sku` 和 `item_sku` 包含输入 SKU（走 `gin_trgm_ops` 索引，批次上限自动收敛至 15 个 SKU），可命中挂在其他 Parent SKU 下的子变体，明细中标明 `model_sku_contains` / `parent_sku_contains` 及实际命中的 SKU；

@@ -22,11 +22,30 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-QUERY_CONTRACT = "erp-sku-top1-store-v4"
+QUERY_CONTRACT = "erp-sku-top1-store-v5"
 DEFAULT_METRIC = "create_time"
 VALID_METRICS = ("create_time", "views", "sales")
 DEFAULT_MATCH_MODE = "exact_with_parent"
 VALID_MATCH_MODES = ("exact_with_parent", "contains", "exact_model_only")
+STATUS_SCOPE = "fallback:normal_sold_out>unlist>seller_delete>reviewing>shopee_delete"
+ALLOWED_ITEM_STATUSES = (
+    "NORMAL",
+    "SOLD_OUT",
+    "UNLIST",
+    "SELLER_DELETE",
+    "REVIEWING",
+    "SHOPEE_DELETE",
+)
+ITEM_STATUS_LABELS: dict[str, str] = {
+    "NORMAL": "正常",
+    "SOLD_OUT": "已售完",
+    "UNLIST": "已下架",
+    "SELLER_DELETE": "卖家删除",
+    "REVIEWING": "审核中",
+    "SHOPEE_DELETE": "平台删除",
+    "BANNED": "已封禁",
+}
+FALLBACK_ITEM_STATUSES = frozenset({"UNLIST", "SELLER_DELETE", "REVIEWING", "SHOPEE_DELETE"})
 APPLICATION_NAME = "hqyl_shopee_sku_earliest_store"
 ENV_PREFIX = "ERP_SKU_DB_"
 ALLOWED_SSL_MODES = frozenset({"require", "verify-ca", "verify-full", "disable"})
@@ -57,7 +76,10 @@ _MATCH_MODE_SQL_PARTS: dict[str, str] = {
 ), raw_candidates AS (
     SELECT q.input_sku, m.model_sku AS matched_sku,
            m.shop_id, m.item_id::text AS item_id, m.model_id,
-           b.create_time, b.item_status, b.has_model,
+           b.create_time,
+           COALESCE(NULLIF(upper(btrim(b.item_business_status)), ''),
+                    NULLIF(upper(btrim(b.item_status)), '')) AS item_status,
+           b.has_model,
            b.archived AS item_archived, m.archived AS model_archived,
            b.clean_time AS base_clean_time, m.clean_time AS model_clean_time,
            (b.item_id IS NOT NULL) AS base_found,
@@ -69,7 +91,10 @@ _MATCH_MODE_SQL_PARTS: dict[str, str] = {
     UNION ALL
     SELECT q.input_sku, b.item_sku,
            b.shop_id, b.item_id, 0::bigint,
-           b.create_time, b.item_status, b.has_model,
+           b.create_time,
+           COALESCE(NULLIF(upper(btrim(b.item_business_status)), ''),
+                    NULLIF(upper(btrim(b.item_status)), '')) AS item_status,
+           b.has_model,
            b.archived, NULL::boolean,
            b.clean_time, NULL::timestamp, TRUE,
            CASE WHEN b.has_model IS FALSE THEN 'item_sku_no_model'
@@ -85,13 +110,17 @@ _MATCH_MODE_SQL_PARTS: dict[str, str] = {
     FROM biz_shopee.shopee_model_list m
     WHERE m.model_sku ILIKE ANY(%(patterns)s::text[])
 ), base_hits AS MATERIALIZED (
-    SELECT b.item_sku, b.shop_id, b.item_id, b.create_time, b.item_status, b.has_model, b.archived, b.clean_time
+    SELECT b.item_sku, b.shop_id, b.item_id, b.create_time, b.item_status, b.item_business_status,
+           b.has_model, b.archived, b.clean_time
     FROM biz_shopee.shopee_item_base_info b
     WHERE b.item_sku ILIKE ANY(%(patterns)s::text[])
 ), raw_candidates AS (
     SELECT q.input_sku, m.model_sku AS matched_sku,
            m.shop_id, m.item_id::text AS item_id, m.model_id,
-           b.create_time, b.item_status, b.has_model,
+           b.create_time,
+           COALESCE(NULLIF(upper(btrim(b.item_business_status)), ''),
+                    NULLIF(upper(btrim(b.item_status)), '')) AS item_status,
+           b.has_model,
            b.archived AS item_archived, m.archived AS model_archived,
            b.clean_time AS base_clean_time, m.clean_time AS model_clean_time,
            (b.item_id IS NOT NULL) AS base_found,
@@ -105,7 +134,10 @@ _MATCH_MODE_SQL_PARTS: dict[str, str] = {
     UNION ALL
     SELECT q.input_sku, b.item_sku,
            b.shop_id, b.item_id, 0::bigint,
-           b.create_time, b.item_status, b.has_model,
+           b.create_time,
+           COALESCE(NULLIF(upper(btrim(b.item_business_status)), ''),
+                    NULLIF(upper(btrim(b.item_status)), '')) AS item_status,
+           b.has_model,
            b.archived, NULL::boolean,
            b.clean_time, NULL::timestamp, TRUE,
            CASE WHEN b.item_sku = q.input_sku AND b.has_model IS FALSE THEN 'item_sku_no_model'
@@ -121,7 +153,10 @@ _MATCH_MODE_SQL_PARTS: dict[str, str] = {
 ), raw_candidates AS (
     SELECT q.input_sku, m.model_sku AS matched_sku,
            m.shop_id, m.item_id::text AS item_id, m.model_id,
-           b.create_time, b.item_status, b.has_model,
+           b.create_time,
+           COALESCE(NULLIF(upper(btrim(b.item_business_status)), ''),
+                    NULLIF(upper(btrim(b.item_status)), '')) AS item_status,
+           b.has_model,
            b.archived AS item_archived, m.archived AS model_archived,
            b.clean_time AS base_clean_time, m.clean_time AS model_clean_time,
            (b.item_id IS NOT NULL) AS base_found,
@@ -133,7 +168,10 @@ _MATCH_MODE_SQL_PARTS: dict[str, str] = {
     UNION ALL
     SELECT q.input_sku, b.item_sku,
            b.shop_id, b.item_id, 0::bigint,
-           b.create_time, b.item_status, b.has_model,
+           b.create_time,
+           COALESCE(NULLIF(upper(btrim(b.item_business_status)), ''),
+                    NULLIF(upper(btrim(b.item_status)), '')) AS item_status,
+           b.has_model,
            b.archived, NULL::boolean,
            b.clean_time, NULL::timestamp, TRUE,
            CASE WHEN b.has_model IS FALSE THEN 'item_sku_no_model'
@@ -158,6 +196,14 @@ WITH {candidate_cte}, items AS (
            x.views AS item_views,
            x.sale AS item_sale,
            x.clean_time AS extra_clean_time,
+           CASE
+               WHEN i.item_status IN ('NORMAL', 'SOLD_OUT') THEN 1
+               WHEN i.item_status = 'UNLIST' THEN 2
+               WHEN i.item_status = 'SELLER_DELETE' THEN 3
+               WHEN i.item_status = 'REVIEWING' THEN 4
+               WHEN i.item_status = 'SHOPEE_DELETE' THEN 5
+               ELSE NULL
+           END AS status_priority,
            (NOT i.base_found
             OR ({metric_issue})
             OR i.match_source = 'unknown_model_flag'
@@ -170,16 +216,29 @@ WITH {candidate_cte}, items AS (
     LEFT JOIN biz_shopee.api_shop_info s ON s.shop_id = i.shop_id
     WHERE (%(all_shops)s OR i.shop_id::text = ANY(%(shop_ids)s::text[]))
       AND (NOT %(filter_regions)s OR upper(btrim(s.region)) = ANY(%(regions)s::text[]))
-), annotated AS (
+      AND (NOT i.base_found OR i.item_status IN ('NORMAL', 'SOLD_OUT', 'UNLIST', 'SELLER_DELETE', 'REVIEWING', 'SHOPEE_DELETE'))
+), tier_scoped AS (
     SELECT e.*,
-           count(*) OVER (PARTITION BY input_sku) AS matched_item_count,
            count(*) FILTER (WHERE data_issue)
              OVER (PARTITION BY input_sku) AS data_issue_count,
+           min(status_priority) FILTER (WHERE NOT data_issue)
+             OVER (PARTITION BY input_sku) AS winning_priority,
+           min(status_priority)
+             OVER (PARTITION BY input_sku) AS fallback_priority
+    FROM enriched e
+), active_tier AS (
+    SELECT *
+    FROM tier_scoped
+    WHERE (winning_priority IS NOT NULL AND NOT data_issue AND status_priority = winning_priority)
+       OR (winning_priority IS NULL AND status_priority IS NOT DISTINCT FROM fallback_priority)
+), annotated AS (
+    SELECT a.*,
+           count(*) OVER (PARTITION BY input_sku) AS matched_item_count,
            row_number() OVER (
              PARTITION BY input_sku, shop_id
              ORDER BY data_issue ASC, {rank_order}, item_id, model_id
            ) AS shop_rn
-    FROM enriched e
+    FROM active_tier a
 ), shop_best AS (
     SELECT * FROM annotated WHERE shop_rn = 1
 ), ranked AS (

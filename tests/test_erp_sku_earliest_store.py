@@ -248,6 +248,21 @@ class RepositoryTests(unittest.TestCase):
         self.assertIn("b.item_sku ILIKE ANY(%(patterns)s::text[])", contains_sql)
         self.assertIn("'model_sku_contains'", contains_sql)
         self.assertIn("'parent_sku_contains'", contains_sql)
+        self.assertIn("b.item_business_status", contains_sql)
+
+        for metric in ("create_time", "views", "sales"):
+            for mode in ("exact_with_parent", "contains", "exact_model_only"):
+                sql = sql_for_metric(metric, mode)
+                self.assertIn("b.item_business_status", sql)
+                self.assertIn("WHEN i.item_status IN ('NORMAL', 'SOLD_OUT') THEN 1", sql)
+                self.assertIn("WHEN i.item_status = 'UNLIST' THEN 2", sql)
+                self.assertIn("WHEN i.item_status = 'SELLER_DELETE' THEN 3", sql)
+                self.assertIn("WHEN i.item_status = 'REVIEWING' THEN 4", sql)
+                self.assertIn("WHEN i.item_status = 'SHOPEE_DELETE' THEN 5", sql)
+                self.assertIn("('NORMAL', 'SOLD_OUT', 'UNLIST', 'SELLER_DELETE', 'REVIEWING', 'SHOPEE_DELETE')", sql)
+                self.assertNotIn("'BANNED'", sql)
+                self.assertIn("tier_scoped AS", sql)
+                self.assertIn("active_tier AS", sql)
 
         connection = FakeConnection()
         ErpSkuRepository(SETTINGS, lambda _s: connection).query_batch(
@@ -347,6 +362,26 @@ class RowBuildingTests(unittest.TestCase):
         )
         self.assertEqual(bad_contains["status"], "incomplete")
         self.assertIn("未包含输入 SKU", bad_contains["message"])
+
+    def test_status_labels_and_fallback_notes(self):
+        normal = self.build(candidate("S", item_status="NORMAL"))
+        self.assertEqual(normal["item_status"], "正常")
+        self.assertNotIn("顺延命中", normal["message"])
+
+        sold_out = self.build(candidate("S", item_status="SOLD_OUT"))
+        self.assertEqual(sold_out["item_status"], "已售完")
+        self.assertNotIn("顺延命中", sold_out["message"])
+
+        for code, label in (
+            ("UNLIST", "已下架"),
+            ("SELLER_DELETE", "卖家删除"),
+            ("REVIEWING", "审核中"),
+            ("SHOPEE_DELETE", "平台删除"),
+        ):
+            row = self.build(candidate("S", item_status=code))
+            self.assertEqual(row["status"], "matched")
+            self.assertEqual(row["item_status"], label)
+            self.assertIn(f"顺延命中「{label}」", row["message"])
 
 
 def make_job(directory: Path, skus="A\nB", **extra):
@@ -628,7 +663,7 @@ class BridgeTests(unittest.TestCase):
         from backend.app_bridge import AppBridge
 
         info_tools = {item["key"]: item for item in AppBridge().get_app_info()["tools"]}
-        self.assertEqual(info_tools["erp_sku_earliest_store"]["name"], "ERP SKU TOP1 店铺查询")
+        self.assertEqual(info_tools["erp_sku_earliest_store"]["name"], "ERP抓取链接")
 
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, self.ENV):
             bridge = self.bridge()
@@ -636,7 +671,7 @@ class BridgeTests(unittest.TestCase):
                 "sku_text": "A", "metric": "sales", "match_mode": "contains", "output_dir": directory,
             })
             call = bridge.tasks.start.call_args
-            self.assertEqual(call.args[0], "ERP SKU TOP1 店铺查询")
+            self.assertEqual(call.args[0], "ERP抓取链接")
             self.assertEqual(call.kwargs["tool"], "erp_sku_earliest_store")
             self.assertEqual(call.kwargs["context"]["metric"], "sales")
             self.assertEqual(call.kwargs["context"]["match_mode"], "contains")
