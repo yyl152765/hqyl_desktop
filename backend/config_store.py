@@ -18,6 +18,7 @@ from backend.runtime_paths import superbrowser_root
 APP_NAME = "HQYLAutomation"
 DEFAULT_OUTPUT_DIR = "D:\\报表"
 _GROUP_SALES_RUN_DIR = re.compile(r"菲律宾各组商品销量报表_\d{8}_\d{8}_\d{6}(?:_\d+)?")
+_INCOME_EXPENSE_RUN_DIR = re.compile(r"马帮收支报表_\d{8}_\d{8}_\d{8}_\d{6}_\d{6}")
 DEFAULT_ROWS_PER_PAGE = 500
 _SETTINGS_LOCK = threading.RLock()
 
@@ -92,7 +93,7 @@ def normalize_output_directory(value: Any) -> str:
         text = text[4:]
     path = PureWindowsPath(text) if "\\" in text or re.match(r"^[A-Za-z]:", text) else Path(text)
     root = path
-    while _GROUP_SALES_RUN_DIR.fullmatch(root.name):
+    while _GROUP_SALES_RUN_DIR.fullmatch(root.name) or _INCOME_EXPENSE_RUN_DIR.fullmatch(root.name):
         root = root.parent
     if root != path:
         return str(root) if str(root) != "." else DEFAULT_OUTPUT_DIR

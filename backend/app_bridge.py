@@ -208,7 +208,7 @@ from backend.update_service import (
 )
 
 
-APP_VERSION = "1.0.48"
+APP_VERSION = "1.0.49"
 APP_NAME = "寰球云联自动化平台"
 
 
@@ -1658,10 +1658,12 @@ class AppBridge:
     def start_mabang_income_expense_report(self, payload: dict[str, Any]) -> dict[str, Any]:
         try:
             request_payload = self._payload_with_account(payload, "mabang")
+            if "output_dir" not in request_payload:
+                request_payload["output_dir"] = self.config_store.load().output_dir
             job = validate_income_expense_payload(request_payload)
+            # This page uses the platform root and has no directory picker.
             self.config_store.save(
                 {
-                    "output_dir": str(job.output_dir),
                     "income_expense_category_ids": [category.id for category in job.categories],
                     "income_expense_warehouse_keys": [warehouse.key for warehouse in job.warehouses],
                 }
@@ -1679,6 +1681,7 @@ class AppBridge:
                 "category_count": result.category_count,
                 "warehouse_count": result.warehouse_count,
                 "csv_file_count": result.csv_file_count,
+                "output_root": str(job.output_dir),
                 "output_dir": str(result.output_dir),
                 "output_files": [str(path) for path in result.files],
                 "targets": list(result.targets),
@@ -1689,6 +1692,7 @@ class AppBridge:
             runner,
             tool="mabang_income_expense_report",
             context={
+                "output_root": str(job.output_dir),
                 "account_id": str(request_payload.get("account_id") or ""),
                 "category_ids": [category.id for category in job.categories],
                 "warehouse_keys": [warehouse.key for warehouse in job.warehouses],

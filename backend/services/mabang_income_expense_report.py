@@ -16,6 +16,7 @@ import httpx
 import pandas as pd
 from bs4 import BeautifulSoup
 
+from backend.config_store import ensure_output_directory
 from backend.core.mabang_client import MabangApiError, MabangClient
 from backend.core.mabang_income_pages import (
     fetch_checked_income_pages,
@@ -530,7 +531,7 @@ def validate_income_expense_payload(payload: dict[str, Any] | None) -> IncomeExp
         warehouses=warehouses,
         start_date=start_date.isoformat(),
         end_date=end_date.isoformat(),
-        output_dir=Path(output_text).expanduser(),
+        output_dir=ensure_output_directory(output_text),
         base_url=_safe_text(data.get("base_url")) or MABANG_BASE_URL,
         page_size=max(100, min(int(data.get("page_size") or DEFAULT_PAGE_SIZE), DEFAULT_PAGE_SIZE)),
         concurrency=max(1, min(int(data.get("concurrency") or DEFAULT_CONCURRENCY), 8)),

@@ -1,7 +1,8 @@
 (() => {
   const $ = HQYL.$;
   const YACANG_WAREHOUSE_KEYS = new Set(["1100204", "1100500", "1096191"]);
-  let outputDir = "";
+  let outputRoot = "";
+  let resultDir = "";
   let outputFiles = [];
 
   function selectedCategoryIds() {
@@ -78,7 +79,7 @@
         account_id: account.id,
         start_date: $("incomeExpenseStartDate").value,
         end_date: $("incomeExpenseEndDate").value,
-        output_dir: outputDir,
+        output_dir: outputRoot,
         category_ids: categoryIds,
         warehouse_keys: warehouseKeys,
       });
@@ -93,7 +94,7 @@
       const settings = info.settings || {};
       const reportInfo = info.mabang_income_expense_report || {};
       const dates = reportInfo.date_range || info.date_range || {};
-      outputDir = settings.output_dir || "";
+      outputRoot = settings.output_dir || "";
       $("incomeExpenseStartDate").value = dates.start_date || "";
       $("incomeExpenseEndDate").value = dates.end_date || "";
       renderCategories(reportInfo.categories || [], settings.income_expense_category_ids || []);
@@ -115,7 +116,7 @@
         selectOptions("incomeExpenseCategorySelect", () => false);
         selectOptions("incomeExpenseWarehouseSelect", () => false);
       });
-      $("incomeExpenseOpenOutputBtn").addEventListener("click", () => HQYL.openOutput(outputDir));
+      $("incomeExpenseOpenOutputBtn").addEventListener("click", () => HQYL.openOutput(resultDir));
     },
     setRunning(running) {
       [
@@ -131,6 +132,7 @@
       ].forEach((id) => { $(id).disabled = running; });
     },
     resetResult() {
+      resultDir = "";
       outputFiles = [];
       $("recordCount").textContent = "0";
       $("fileCount").textContent = "0 个";
@@ -139,13 +141,14 @@
     },
     applyResult(result) {
       outputFiles = Array.isArray(result.output_files) ? result.output_files : [];
-      outputDir = result.output_dir || outputDir;
+      // An earlier task may be restored after the user changes the export root.
+      resultDir = result.output_dir || "";
       $("selectionCount").textContent = String(
         result.target_count ?? selectedCategoryIds().length + selectedWarehouseKeys().length,
       );
       $("recordCount").textContent = String(result.record_count ?? 0);
       $("fileCount").textContent = `${result.csv_file_count ?? outputFiles.length} 个`;
-      $("incomeExpenseOpenOutputBtn").disabled = !outputDir;
+      $("incomeExpenseOpenOutputBtn").disabled = !resultDir;
     },
   };
 

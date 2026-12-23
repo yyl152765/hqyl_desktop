@@ -63,13 +63,13 @@ class ClaimAndWarehouseFrontendTests(unittest.TestCase):
         self.errors = []
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
 
-    def open_page(self, module="bigseller-claim-query") -> None:
+    def open_page(self, module="bigseller-claim-query", *, latest_task=None) -> None:
         html = (FRONTEND / "pages" / f"{module}.html").read_text(encoding="utf-8")
         html = re.sub(r'<script src="[^"]+"></script>', "", html)
         html = re.sub(r"<link[^>]+>", "", html)
         self.page.set_content(html)
         self.page.add_style_tag(path=str(FRONTEND / "assets/app.css"))
-        self.page.evaluate("""() => {
+        self.page.evaluate("""restoredTask => {
           window.submitted = [];
           window.taskSequence = 0;
           window.opened = [];
@@ -87,7 +87,9 @@ class ClaimAndWarehouseFrontendTests(unittest.TestCase):
               },
             }; },
             async get_sidebar_preferences() { return {ok: true, preferences: {}}; },
-            async get_latest_task_status() { return {ok: true, empty: true}; },
+            async get_latest_task_status(tool) {
+              return restoredTask && restoredTask.tool === tool ? restoredTask : {ok: true, empty: true};
+            },
             async inspect_bigseller_claim_file() { return {ok: true, sheets: ['新sku上架', '另一个工作表'], sheet_name: '新sku上架'}; },
             async choose_bigseller_claim_file() { return {ok: true, path: 'C:/Source/新品认领表.xlsx', sheets: ['新sku上架', '另一个工作表'], sheet_name: '新sku上架'}; },
             async choose_bigseller_claim_checkpoint() { return {ok: true, path: 'C:/Exports/BigSeller认领进度/progress.json'}; },
@@ -99,9 +101,10 @@ class ClaimAndWarehouseFrontendTests(unittest.TestCase):
             },
             async get_task_status() { return latestTask; },
             async open_path(path) { opened.push(path); return {ok: true}; },
+            async reveal_path(path) { opened.push(path); return {ok: true}; },
             async start_mabang_income_expense_report(payload) { submitted.push(payload); return {ok: false, error: '仅验证参数'}; },
           }};
-        }""")
+        }""", latest_task)
         self.page.add_script_tag(path=str(FRONTEND / "assets/common.js"))
         self.page.add_script_tag(path=str(FRONTEND / "assets/pages" / f"{module}.js"))
         self.page.wait_for_function("HQYL.state.page && HQYL.state.accounts.length === 2")
@@ -175,6 +178,39 @@ class ClaimAndWarehouseFrontendTests(unittest.TestCase):
         self.page.locator("#chooseCheckpointBtn").click()
         self.page.locator("#sourceFile").fill("C:/Another.xlsx")
         expect(self.page.locator("#resumeCheckpoint")).to_have_value("")
+        self.assertEqual(self.errors, [])
+
+    def test_income_expense_restores_and_opens_batches_without_reusing_them_as_export_roots(self) -> None:
+        previous_dir = "D:/旧报表/马帮收支报表_20260801_20260831_20260901_120000_123456"
+        self.open_page("mabang-income-expense-report", latest_task={
+            "ok": True, "id": "old-run", "tool": "mabang_income_expense_report", "status": "success",
+            "result": {"output_dir": previous_dir, "record_count": 3, "output_files": [f"{previous_dir}/上月.csv"]},
+        })
+        open_button = self.page.locator("#incomeExpenseOpenOutputBtn")
+        open_button.click()
+        self.assertEqual(self.page.evaluate("opened"), [previous_dir])
+        self.page.evaluate("""() => {
+          pywebview.api.start_mabang_income_expense_report = async payload => {
+            const count = submitted.push(payload);
+            const runDir = `${payload.output_dir}/马帮收支报表_20260901_20260930_20261001_120000_00000${count}`;
+            latestTask = {
+              ok: true, id: `run-${count}`, tool: 'mabang_income_expense_report', status: 'success',
+              result: {
+                output_root: payload.output_dir, output_dir: runDir, record_count: count,
+                csv_file_count: 1, output_files: [`${runDir}/分类A_收支报表_20260901_20260930.csv`],
+              },
+            };
+            return latestTask;
+          };
+        }""")
+        expected_dirs = [previous_dir]
+        for count in (1, 2):
+            self.page.locator("#incomeExpenseRunBtn").click()
+            expect(self.page.locator("#recordCount")).to_have_text(str(count))
+            self.assertEqual(self.page.evaluate("submitted.map(p => p.output_dir)"), ["C:/Exports"] * count)
+            open_button.click()
+            expected_dirs.append(f"C:/Exports/马帮收支报表_20260901_20260930_20261001_120000_{count:06d}")
+            self.assertEqual(self.page.evaluate("opened"), expected_dirs)
         self.assertEqual(self.errors, [])
 
     def test_warehouse_defaults_ignore_previous_settings_but_manual_selection_works(self) -> None:

@@ -76,7 +76,10 @@ class OutputDirectorySettingsTests(unittest.TestCase):
         self.assertFalse(original_root.exists())
 
     def test_similar_custom_directory_names_are_preserved(self):
-        for name in ("自定义报表", "菲律宾各组商品销量报表", "菲律宾各组商品销量报表_20261001_20261009_备注"):
+        for name in (
+            "自定义报表", "菲律宾各组商品销量报表", "菲律宾各组商品销量报表_20261001_20261009_备注",
+            "马帮收支报表", "马帮收支报表_20261101_20261130_20261201_110000_123456_备份",
+        ):
             with self.subTest(name=name):
                 chosen = str(self.root / name)
                 self.store.save({"output_dir": chosen})
@@ -86,6 +89,41 @@ class OutputDirectorySettingsTests(unittest.TestCase):
         run = "菲律宾各组商品销量报表_20261001_20261009_120000"
         self.assertEqual(normalize_output_directory(f"\\\\?\\D:\\报表\\{run}\\{run}_2\\"), "D:\\报表")
         self.assertEqual(normalize_output_directory(f"\\\\?\\UNC\\server\\share\\{run}\\"), "\\\\server\\share\\")
+        income = "马帮收支报表_20261101_20261130_20261201_110000_123456"
+        self.assertEqual(normalize_output_directory(f"\\\\?\\UNC\\server\\share\\{run}\\{income}"), "\\\\server\\share\\")
+
+    def test_income_expense_runs_under_sales_report_are_removed_on_load_and_save(self):
+        root = self.root / "财务"
+        sales = root / "菲律宾各组商品销量报表_20260901_20260930_110000"
+        run = "马帮收支报表_20261001_20261031_20261101_120000_123456"
+        payload = {"output_dir": str(sales / run / run / run), "income_expense_category_ids": ["1059368"]}
+        self.store.config_path.write_text(json.dumps(payload), encoding="utf-8")
+        self.assertEqual(self.store.load().output_dir, str(root))
+        saved = json.loads(self.store.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["output_dir"], str(root))
+        self.assertEqual(saved["income_expense_category_ids"], ["1059368"])
+        self.assertEqual(self.store.save({"output_dir": str(root / run)}).output_dir, str(root))
+        self.assertFalse(root.exists())
+
+    def test_income_expense_uses_root_for_old_payload_without_overwriting_platform_settings(self):
+        platform_root = self.root / "平台目录"
+        self.store.save({"output_dir": str(platform_root)})
+        old_root = self.root / "旧目录"
+        old_run = old_root / "马帮收支报表_20261001_20261031_20261101_120000_123456"
+        payload = {"category_ids": ["1059368"], "start_date": "2026-12-20", "end_date": "2026-12-22"}
+        self.bridge.tasks = Mock()
+        self.bridge.tasks.start.return_value = {"ok": True}
+        with patch.object(self.bridge, "_payload_with_account", side_effect=lambda p, _: {
+            **p, "username": "test", "password": "test",
+        }):
+            for request, expected in (({**payload, "output_dir": str(old_run)}, old_root), (payload, platform_root)):
+                task = self.bridge.start_mabang_income_expense_report(request)
+                self.assertTrue(task["ok"], task)
+                self.assertEqual(self.bridge.tasks.start.call_args.kwargs["context"]["output_root"], str(expected))
+                self.assertTrue(expected.is_dir())
+                self.assertFalse(old_run.exists())
+                self.assertEqual(self.store.load().output_dir, str(platform_root))
+                self.assertEqual(self.store.load().income_expense_category_ids, ["1059368"])
 
     def test_bad_directory_does_not_replace_saved_settings(self):
         self.store.save({"output_dir": str(self.root / "keep")})
