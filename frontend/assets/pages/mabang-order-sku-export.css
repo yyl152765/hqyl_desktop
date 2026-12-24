@@ -86,15 +86,15 @@
 }
 
 .field-option.is-checked {
-  border-color: var(--green);
-  background: color-mix(in srgb, var(--green) 10%, #ffffff);
+  border-color: var(--green-border);
+  background: var(--green-soft);
 }
 
 .field-option.is-locked {
   cursor: default;
-  color: var(--muted-strong);
-  background: #f1f5f9;
-  border-color: var(--border);
+  color: var(--label-2);
+  background: var(--bg-2);
+  border-color: var(--separator);
 }
 
 .field-option input {

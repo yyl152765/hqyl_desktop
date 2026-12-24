@@ -8,157 +8,158 @@
     <link rel="stylesheet" href="../assets/app.css?v=20260623-log-panel-vn-final-reconciliation" />
     <style>
       :root {
-        --primary-gradient: linear-gradient(135deg, #10b981 0%, #059669 100%);
-        --primary-glow: rgba(16, 185, 129, 0.15);
-        --bg-glass: rgba(30, 41, 59, 0.7);
-        --border-glass: rgba(255, 255, 255, 0.08);
+        --border-glass: var(--separator);
       }
-      
+
       .tab-nav {
-        display: flex;
-        gap: 0.5rem;
-        margin-bottom: 1.5rem;
-        border-bottom: 1px solid var(--border-glass);
-        padding-bottom: 0.5rem;
+        display: inline-flex;
+        flex-wrap: wrap;
+        gap: 2px;
+        margin-bottom: 18px;
+        padding: 3px;
+        border-radius: var(--radius-md);
+        background: var(--segment-track);
       }
-      
+
       .tab-btn {
         background: transparent;
         border: none;
-        color: #94a3b8;
-        padding: 0.6rem 1.25rem;
-        font-size: 0.95rem;
+        color: var(--label-2);
+        min-height: 32px;
+        padding: 0 14px;
+        font-size: 0.8125rem;
         cursor: pointer;
-        transition: all 0.3s ease;
-        border-radius: 6px;
-        font-weight: 600;
-        display: flex;
+        transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
+        border-radius: 7px;
+        font-weight: 500;
+        display: inline-flex;
         align-items: center;
-        gap: 0.4rem;
+        gap: 6px;
       }
-      
+
       .tab-btn:hover {
-        color: #f1f5f9;
-        background: rgba(255, 255, 255, 0.03);
+        color: var(--label);
       }
-      
+
       .tab-btn.active {
-        color: #10b981;
-        background: rgba(16, 185, 129, 0.08);
-        box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.2);
+        color: var(--label);
+        background: var(--segment-selected);
+        font-weight: 600;
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.10), 0 1px 1px rgba(0, 0, 0, 0.05);
       }
 
       .tab-btn .badge {
-        background: rgba(239, 68, 68, 0.2);
-        color: #ef4444;
-        font-size: 0.75rem;
-        padding: 0.05rem 0.35rem;
-        border-radius: 10px;
+        background: var(--red-soft);
+        color: var(--red);
+        font-size: 0.6875rem;
+        font-weight: 600;
+        padding: 1px 6px;
+        border-radius: var(--radius-pill);
         display: none;
       }
-      
+
       .tab-content {
         display: none;
-        animation: fadeIn 0.4s ease;
       }
-      
+
       .tab-content.active {
         display: block;
       }
 
-      @keyframes fadeIn {
-        from { opacity: 0; transform: translateY(5px); }
-        to { opacity: 1; transform: translateY(0); }
-      }
-      
       /* KPI Dashboard Grid */
       .kpi-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-        gap: 1rem;
-        margin-bottom: 1.5rem;
+        grid-template-columns: repeat(auto-fit, minmax(168px, 1fr));
+        gap: 12px;
+        margin-bottom: 18px;
       }
-      
+
       .kpi-card {
-        background: #1e293b;
-        border: 1px solid var(--border-glass);
-        border-radius: 12px;
-        padding: 1.25rem;
+        background: var(--bg-cell);
+        border: 1px solid var(--separator);
+        border-radius: var(--radius-lg);
+        padding: 15px 16px;
         display: flex;
         flex-direction: column;
-        gap: 0.4rem;
+        gap: 4px;
         position: relative;
         overflow: hidden;
+        box-shadow: var(--shadow);
       }
 
       .kpi-card::before {
-        content: '';
+        content: "";
         position: absolute;
         top: 0;
         left: 0;
-        width: 3px;
-        height: 100%;
-        background: #475569;
+        right: 0;
+        height: 2px;
+        background: transparent;
       }
 
-      .kpi-card.receivable::before { background: #10b981; }
-      .kpi-card.expense::before { background: #ef4444; }
-      .kpi-card.profit::before { background: #10b981; }
-      
+      .kpi-card.receivable::before,
+      .kpi-card.profit::before,
+      .kpi-card.profit-rate-card::before { background: var(--green); }
+      .kpi-card.expense::before { background: var(--red); }
+
       .kpi-title {
-        font-size: 0.8rem;
-        color: #94a3b8;
+        font-size: 0.75rem;
+        color: var(--label-2);
         font-weight: 500;
       }
-      
-      .kpi-value {
-        font-size: 1.5rem;
+
+      .kpi-value,
+      .kpi-card strong {
+        font-size: 1.375rem;
         font-weight: 700;
-        color: #f8fafc;
+        color: var(--label);
+        letter-spacing: -0.02em;
+        font-variant-numeric: tabular-nums;
       }
 
-      .kpi-card strong,
       #collectionTableBody td {
         font-variant-numeric: tabular-nums;
       }
 
       .is-negative {
-        color: #ef4444 !important;
+        color: var(--red) !important;
       }
-      
-      .kpi-sub {
+
+      .kpi-sub,
+      .kpi-unit,
+      .text-muted {
         font-size: 0.75rem;
-        color: #64748b;
+        color: var(--label-2);
       }
-      
+
       .kpi-card.profit-rate-card {
-        background: linear-gradient(135deg, rgba(16, 185, 129, 0.08) 0%, rgba(5, 150, 105, 0.03) 100%);
-        border-color: rgba(16, 185, 129, 0.2);
+        border-color: var(--green-border);
       }
-      
+
       /* Wizard Step Bar */
       .wizard-steps {
         display: flex;
         justify-content: space-between;
-        margin-bottom: 2rem;
+        margin-bottom: 18px;
         position: relative;
-        background: #1e293b;
-        padding: 1.25rem;
-        border-radius: 12px;
-        border: 1px solid var(--border-glass);
+        background: var(--bg-cell);
+        padding: 16px 20px;
+        border-radius: var(--radius-lg);
+        border: 1px solid var(--separator);
+        box-shadow: var(--shadow);
       }
-      
+
       .wizard-steps::before {
-        content: '';
+        content: "";
         position: absolute;
-        top: 36px;
-        left: 10%;
-        width: 80%;
-        height: 2px;
-        background: #334155;
+        top: 33px;
+        left: 12%;
+        width: 76%;
+        height: 1px;
+        background: var(--separator);
         z-index: 1;
       }
-      
+
       .wizard-step {
         display: flex;
         flex-direction: column;
@@ -167,88 +168,99 @@
         cursor: pointer;
         width: 23%;
       }
-      
+
       .step-icon {
-        width: 36px;
-        height: 36px;
+        width: 34px;
+        height: 34px;
         border-radius: 50%;
-        background: #0f172a;
-        border: 2px solid #334155;
+        background: var(--bg-2);
+        border: 1px solid var(--separator-strong);
         display: flex;
         align-items: center;
         justify-content: center;
-        font-size: 0.9rem;
-        font-weight: bold;
-        color: #64748b;
-        margin-bottom: 0.5rem;
-        transition: all 0.3s ease;
-      }
-      
-      .wizard-step.active .step-icon {
-        background: #10b981;
-        border-color: #10b981;
-        color: #0f172a;
-        box-shadow: 0 0 10px rgba(16, 185, 129, 0.4);
-      }
-      
-      .wizard-step.completed .step-icon {
-        background: #047857;
-        border-color: #047857;
-        color: #f8fafc;
-      }
-      
-      .step-title {
-        font-size: 0.85rem;
+        font-size: 0.8125rem;
         font-weight: 600;
-        color: #64748b;
+        color: var(--label-2);
+        margin-bottom: 6px;
+        transition: background-color var(--dur-fast) ease, border-color var(--dur-fast) ease, color var(--dur-fast) ease;
+      }
+
+      .wizard-step.active .step-icon {
+        background: var(--accent-fill);
+        border-color: var(--accent-fill);
+        color: #ffffff;
+      }
+
+      .wizard-step.completed .step-icon {
+        background: var(--green);
+        border-color: var(--green);
+        color: #ffffff;
+      }
+
+      .step-title {
+        font-size: 0.75rem;
+        font-weight: 600;
+        color: var(--label-2);
         text-align: center;
       }
-      
+
       .wizard-step.active .step-title {
-        color: #10b981;
+        color: var(--accent-text);
       }
-      
+
       .wizard-step.completed .step-title {
-        color: #e2e8f0;
+        color: var(--label);
       }
-      
-      /* Log Drawer */
+
+      .step-sub {
+        margin-top: 2px;
+        font-size: 0.6875rem;
+        color: var(--label-2);
+        text-align: center;
+      }
+
+      /* Log Drawer (Functional Layer Liquid Glass) */
       #logDrawer {
         position: fixed;
         bottom: 0;
         right: 0;
-        width: calc(100% - 240px);
+        width: calc(100% - 280px);
         height: 42px;
-        background: #0f172a;
-        border-top: 1px solid var(--border-glass);
+        background: var(--glass-bg);
+        -webkit-backdrop-filter: blur(24px) saturate(180%);
+        backdrop-filter: blur(24px) saturate(180%);
+        border-top: 1px solid var(--separator);
         z-index: 1000;
-        transition: height 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+        transition: height var(--dur-base) var(--ease-sheet);
         display: flex;
         flex-direction: column;
       }
-      
+
+      @media (max-width: 900px) {
+        #logDrawer { width: 100%; }
+      }
+
       #logDrawer.expanded {
         height: 320px;
       }
-      
+
       .log-drawer-header {
         height: 42px;
-        padding: 0 1.5rem;
+        padding: 0 20px;
         display: flex;
         align-items: center;
         justify-content: space-between;
         cursor: pointer;
-        background: #1e293b;
         user-select: none;
       }
-      
+
       .log-drawer-title {
-        font-size: 0.85rem;
+        font-size: 0.8125rem;
         font-weight: 600;
-        color: #e2e8f0;
+        color: var(--label);
         display: flex;
         align-items: center;
-        gap: 0.5rem;
+        gap: 8px;
       }
 
       .log-drawer-title i {
@@ -256,83 +268,87 @@
         width: 8px;
         height: 8px;
         border-radius: 50%;
-        background: #10b981;
+        background: var(--green);
       }
-      
+
       .log-drawer-actions {
         display: flex;
         align-items: center;
-        gap: 0.5rem;
+        gap: 8px;
       }
 
       .log-toggle-btn {
         background: transparent;
         border: none;
-        color: #94a3b8;
+        color: var(--accent-text);
         cursor: pointer;
-        font-size: 0.8rem;
-        padding: 0.2rem 0.5rem;
-        border-radius: 4px;
+        font-size: 0.75rem;
+        font-weight: 600;
+        padding: 4px 8px;
+        border-radius: 6px;
       }
-      
+
+      .log-toggle-btn:hover {
+        background: var(--blue-soft);
+      }
+
       .log-drawer-content {
         flex: 1;
         overflow: hidden;
         display: none;
-        padding: 0.5rem 1rem;
+        padding: 0 16px 12px;
       }
-      
+
       #logDrawer.expanded .log-drawer-content {
         display: block;
       }
 
       .log-drawer-content pre {
-        height: 250px;
-        background: #020617;
-        border: 1px solid var(--border-glass);
-        border-radius: 6px;
-        padding: 0.75rem;
+        height: 256px;
+        background: var(--console-bg);
+        border: 1px solid var(--console-border);
+        border-radius: var(--radius-md);
+        padding: 12px 14px;
         margin: 0;
         overflow-y: auto;
-        font-family: Consolas, monospace;
-        font-size: 0.8rem;
-        color: #34d399;
+        font-family: var(--font-mono);
+        font-size: 0.75rem;
+        color: var(--console-text);
       }
-      
+
       /* Anomaly item styling */
       .anomaly-card {
-        background: rgba(239, 68, 68, 0.03);
-        border: 1px solid rgba(239, 68, 68, 0.12);
-        border-radius: 8px;
-        padding: 1rem;
-        margin-bottom: 0.75rem;
+        background: var(--red-soft);
+        border: 1px solid var(--red-border);
+        border-radius: var(--radius-md);
+        padding: 14px 16px;
+        margin-bottom: 10px;
         display: flex;
         flex-direction: column;
-        gap: 0.5rem;
+        gap: 6px;
       }
-      
+
       .anomaly-card.severity-attention {
-        background: rgba(245, 158, 11, 0.03);
-        border-color: rgba(245, 158, 11, 0.12);
+        background: var(--amber-soft);
+        border-color: var(--amber-border);
       }
-      
+
       .anomaly-header {
         display: flex;
         justify-content: space-between;
         align-items: center;
       }
-      
-      .anomaly-tag {
-        font-size: 0.7rem;
-        padding: 0.15rem 0.45rem;
-        border-radius: 4px;
-        font-weight: bold;
-      }
-      
-      .anomaly-tag.blocking { background: rgba(239,68,68,0.2); color: #ef4444; }
-      .anomaly-tag.attention { background: rgba(245,158,11,0.2); color: #f59e0b; }
 
-      /* Step Content wrapper */
+      .anomaly-tag {
+        font-size: 0.6875rem;
+        padding: 2px 8px;
+        border-radius: var(--radius-pill);
+        font-weight: 600;
+      }
+
+      .anomaly-tag.blocking { background: var(--red-soft); color: var(--red); }
+      .anomaly-tag.attention { background: var(--amber-soft); color: var(--amber); }
+
       .step-pane {
         display: none;
       }
@@ -344,14 +360,13 @@
       .wizard-actions {
         display: flex;
         justify-content: space-between;
-        margin-top: 1.5rem;
-        padding-top: 1rem;
-        border-top: 1px solid var(--border-glass);
+        margin-top: 18px;
+        padding-top: 14px;
+        border-top: 1px solid var(--separator);
       }
 
-      /* Sidebar overlay config */
       .vietnam-reconciliation-main {
-        padding-bottom: 60px; /* Space for log drawer */
+        padding-bottom: 64px;
       }
     </style>
   </head>
@@ -643,9 +658,9 @@
                 <article><span>阻断校验</span><strong id="mabangValidationStatus">待运行</strong><small>核对订单数和应收</small></article>
               </div>
 
-              <div class="mabang-validation-grid" style="margin: 1rem 0; display: flex; gap: 2rem; background: #0f172a; padding: 1rem; border-radius: 8px;">
-                <div><span class="text-muted">订单数差异：</span><strong id="mabangOrderMetric" style="color: #e2e8f0;">—</strong></div>
-                <div><span class="text-muted">应收货款差异：</span><strong id="mabangReceivableMetric" style="color: #e2e8f0;">—</strong></div>
+              <div class="mabang-validation-grid">
+                <div><span class="text-muted">订单数差异：</span><strong id="mabangOrderMetric">—</strong></div>
+                <div><span class="text-muted">应收货款差异：</span><strong id="mabangReceivableMetric">—</strong></div>
               </div>
 
               <div class="actions" style="margin-top: 1.5rem;">
@@ -675,7 +690,7 @@
 
               <div style="margin: 1.5rem 0;">
                 <label style="display: flex; flex-direction: column; gap: 0.5rem;">
-                  <span style="font-weight: 600;">上月店铺利润率配置 <small style="color: #64748b;">(格式: 店铺名称=12.5% 或 店铺名称=0.125，每行一个)</small></span>
+                  <span style="font-weight: 600;">上月店铺利润率配置 <small class="text-muted">(格式: 店铺名称=12.5% 或 店铺名称=0.125，每行一个)</small></span>
                   <textarea id="profitRateInput" rows="4" spellcheck="false" placeholder="张三-越南001=12.5%&#10;李四-越南002仓发店=8.0%" style="font-family: monospace;"></textarea>
                 </label>
               </div>

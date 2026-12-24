@@ -6,12 +6,12 @@
 .weight-fields legend, .weight-label strong, .weight-fields label[for] { font-size: 13px; font-weight: 700; }
 .weight-fields fieldset { margin: 0; padding: 0; border: 0; }
 .weight-fields legend, .weight-fields label[for] { margin-bottom: 7px; }
-.weight-fields details { border: 1px solid var(--border); border-radius: 7px; background: white; }
-.weight-fields summary { padding: 10px 12px; cursor: pointer; font-size: 14px; }
+.weight-fields details { border: 1px solid var(--separator); border-radius: var(--radius-md); background: var(--bg-cell); }
+.weight-fields summary { padding: 10px 12px; cursor: pointer; font-size: 0.8125rem; font-weight: 500; }
 .weight-fields details .weight-options { padding: 6px 12px 12px; }
 .weight-options { display: flex; flex-wrap: wrap; gap: 7px; }
-.weight-options label { display: inline-flex; align-items: center; gap: 7px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; cursor: pointer; }
-.weight-options label:has(:checked) { color: var(--blue); border-color: #aac8f5; background: var(--blue-soft); }
+.weight-options label { display: inline-flex; align-items: center; gap: 7px; padding: 7px 10px; border: 1px solid var(--separator); border-radius: var(--radius-sm); font-size: 0.8125rem; cursor: pointer; }
+.weight-options label:has(:checked) { color: var(--accent-text); border-color: var(--blue-border); background: var(--blue-soft); }
 #platformStatus { margin: 5px 0 0; }
 #weightResult { text-wrap: balance; }
 .weight-layout .right-stack .actions { padding-top: 8px; }

@@ -32,9 +32,9 @@
 }
 
 .form-note.is-over-limit {
-  color: #b91c1c;
-  background: #fef2f2;
-  border-color: #fecaca;
+  color: var(--red);
+  background: var(--red-soft);
+  border-color: var(--red-border);
 }
 
 .inline-switches {
