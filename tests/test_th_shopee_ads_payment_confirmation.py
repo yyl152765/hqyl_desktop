@@ -372,6 +372,7 @@ ConvertTo-Json -InputObject $matches -Compress
             for name, kwargs in (
                 ("close_alert", {}),
                 ("_wait_for_visible_element_by_xpaths", {"return_value": Button()}),
+                ("_fill_custom_amount", {}),
                 ("wait_for_recharge_principal", {"return_value": Decimal("500.00")}),
                 ("_wait_for_visible_text_by_xpaths", {"return_value": "฿535.00"}),
                 ("_get_optional_currency_text", {"return_value": "35"}),

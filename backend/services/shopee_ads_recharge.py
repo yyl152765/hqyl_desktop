@@ -498,7 +498,7 @@ def run_shopee_ads_recharge(
     else:
         result = module.run_ads_recharge(settings=settings, log_callback=lambda msg: _emit(progress, str(msg)))
 
-    return {
+    response = {
         "success": result.success,
         "stopped": bool(getattr(result, "stopped", False)),
         "message": result.message,
@@ -509,6 +509,10 @@ def run_shopee_ads_recharge(
         "matched_store_count": result.matched_store_count,
         "processed_store_count": result.processed_store_count,
     }
+    if job.site_code == "th" and not response["stopped"]:
+        # TaskManager uses is_complete, not business success, to set the desktop task state.
+        response.update(is_complete=result.success, completion_message=result.message)
+    return response
 
 
 # ---------------------------------------------------------------------------

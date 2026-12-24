@@ -383,6 +383,7 @@ class ImplementPrePaymentStopTests(unittest.TestCase):
                 else:
                     stack.enter_context(patch.object(module, "_select_first_payoneer_card", return_value=(True, "")))
                 if module is th_impl:
+                    stack.enter_context(patch.object(module, "_fill_custom_amount"))
                     stack.enter_context(
                         patch.object(module, "_new_payment_confirmation_context", return_value={"existing_handles": ["w1"]})
                     )

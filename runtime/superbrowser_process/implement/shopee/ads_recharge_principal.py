@@ -25,28 +25,66 @@ _CHECKOUT_PRINCIPAL = (
 )
 
 
+# Thai settlement renders the detail row and a separate side summary.
+# Require one value per visible location. Never read a total, tax or discount.
+_TH_LABELS = _PRODUCT_LABELS + ("ราคาสินค้า", "จำนวนเงินเติม", "จำนวนเงินที่เติม", "ยอดเติมเงิน")
+_TH_LABEL = " or ".join(f"normalize-space(translate(., ':：', ''))='{label}'" for label in _TH_LABELS)
+
+
+def _class_token(token):
+    return f"contains(concat(' ', normalize-space(@class), ' '), ' {token} ')"
+
+
+_TH_CHARGE = " or ".join(_class_token(name) for name in ("final-price", "tax-rate", "discount", "total-price"))
+_TH_DETAIL = (
+    f"//*[{_VALUE}][not(ancestor-or-self::*[{_TH_CHARGE}])]"
+    f"[ancestor::*[{_PRODUCT_ROW} or {_PRICE_ROW}][1][{_PRODUCT_ROW} or *[{_TH_LABEL}]]]"
+)
+_TH_SIDE = (
+    f"//*[{_class_token('side-price-wrapper')}]"
+    f"[*[{_class_token('label-column')}]/*[{_PRODUCT_ROW} and ({_TH_LABEL})]]"
+    f"/*[{_class_token('value-column')}]/*[{_PRODUCT_ROW} and {_VALUE}]"
+    f"[not(ancestor-or-self::*[{_TH_CHARGE}])]"
+)
+
+
 class RechargePrincipalError(ValueError):
     """The displayed principal could not be matched to the amount entered."""
 
 
 def wait_for_recharge_principal(
-    driver, site_code: str, expected_amount: int, *, checkout: bool = False, timeout: float = 20
+    driver, site_code: str, expected_amount: int, *, checkout: bool = False, timeout: float = 20,
+    check_stop=None,
 ) -> Decimal:
-    """Wait for exactly one visible principal to reflect the entered amount."""
+    """Require a unique principal per location and agreement across locations."""
     expected = parse_shopee_money(expected_amount, site_code)
-    xpath = _CHECKOUT_PRINCIPAL if checkout else _PREVIEW_PRINCIPAL
+    selectors = (_CHECKOUT_PRINCIPAL,) if checkout else (_PREVIEW_PRINCIPAL,)
+    if checkout and site_code == "th":
+        selectors = (_TH_DETAIL, _TH_SIDE)
     stage = "付款确认页" if checkout else "充值预览页"
     field = "商品价格" if checkout else "topup-product-price"
     last_read = "未找到可见本金字段"
 
     def matches(browser):
         nonlocal last_read
+        if check_stop is not None:
+            check_stop()
         try:
-            elements = [e for e in browser.find_elements(By.XPATH, xpath) if e.is_displayed()]
-            if len(elements) != 1:
-                last_read = f"可见本金字段有 {len(elements)} 个" if elements else "未找到可见本金字段"
+            amounts = []
+            for xpath in selectors:
+                elements = [e for e in browser.find_elements(By.XPATH, xpath) if e.is_displayed()]
+                if len(elements) > 1:
+                    last_read = f"同一区域可见本金字段有 {len(elements)} 个"
+                    return False
+                if elements:
+                    amounts.append(parse_shopee_money(elements[0].text, site_code))
+            if not amounts:
+                last_read = "未找到可见本金字段"
                 return False
-            actual = parse_shopee_money(elements[0].text, site_code)
+            if len(set(amounts)) > 1:
+                last_read = "付款明细与侧栏本金不一致"
+                return False
+            actual = amounts[0]
         except StaleElementReferenceException:
             last_read = "页面正在刷新本金字段"
             return False

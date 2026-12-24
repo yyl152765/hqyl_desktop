@@ -328,21 +328,9 @@ TOP_UP_BUTTON_FALLBACKS = [
     "//*[self::button or @role='button'][contains(normalize-space(.), '充值') or contains(normalize-space(.), 'เติมเงิน')]",
 ]
 """Enter the Top-up Amount"""
-ENTER_THE_TOP_UP_AMOUNT = "//div[@data-testid='topup-custom-amount']//button"
-ENTER_THE_TOP_UP_AMOUNT_FALLBACKS = [
-    ENTER_THE_TOP_UP_AMOUNT,
-    "//*[contains(@data-testid, 'topup-custom')]//*[self::button or @role='button']",
-    "//*[self::button or @role='button'][contains(translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'enter')]",
-    "//*[self::button or @role='button'][contains(normalize-space(.), '确定') or contains(normalize-space(.), 'ยืนยัน')]",
-]
-
-"""输入金额"""
-RECHARGE_INPUT = "//div[@data-testid='topup-custom-amount']//input[@type='text']"
-RECHARGE_INPUT_FALLBACKS = [
-    RECHARGE_INPUT,
-    "//*[contains(@data-testid, 'topup-custom')]//input",
-    "//input[@type='text' or @type='number']",
-]
+_CUSTOM_AMOUNT = "//*[@data-testid='topup-custom-amount']"
+ENTER_THE_TOP_UP_AMOUNT = _CUSTOM_AMOUNT + "//*[self::button or @role='button']"
+RECHARGE_INPUT = _CUSTOM_AMOUNT + "//input[@type='text' or @type='number' or not(@type)]"
 """Confirm"""
 CONFIRM_BTN = "//div[contains(@class, 'button-wrap')]//button[contains(@class, 'eds-button--primary')]"
 
@@ -2152,6 +2140,70 @@ def _wait_for_payment_result(driver, timeout=180, payment_context=None):
 
 import math
 """充值操作"""
+class _BeforePaymentFailure(str):
+    """Keep the legacy (False, message) API while reporting the submit boundary."""
+
+    pre_payment_blocked = True
+
+
+def _blocked(message):
+    return False, _BeforePaymentFailure(message)
+
+
+def _custom_amount_field(driver):
+    fields = _find_visible_elements(driver, RECHARGE_INPUT)
+    if len(fields) != 1 or not fields[0].is_enabled():
+        return None
+    return fields[0]
+
+
+def _input_matches(field, amount):
+    # Compare the live value, never the initial HTML attribute or placeholder.
+    # A dot in this input is decimal, not a thousands separator.
+    raw = str(field.get_property("value") or "").strip()
+    return any(raw in (str(amount) + suffix, f"{amount:,}" + suffix) for suffix in ("", ".0", ".00"))
+
+
+def _fill_custom_amount(driver, store_name, amount):
+    """Replace the default in one edit and require stable reads after blur."""
+    _check_stop(store_name, driver)
+    if _wait_for_visible_element_by_xpaths(driver, [RECHARGE_INPUT], timeout=15) is None:
+        raise RechargePrincipalError("未找到自定义充值金额输入框")
+    for attempt in range(2):
+        _check_stop(store_name, driver)
+        field = _custom_amount_field(driver)
+        if field is None:
+            raise RechargePrincipalError("未找到唯一可用的自定义充值金额输入框")
+        try:
+            if attempt == 0:
+                # Clearing and pausing lets the control reinsert its minimum (200).
+                modifier = Keys.COMMAND if sys.platform == "darwin" else Keys.CONTROL
+                field.send_keys(modifier, "a", Keys.NULL, str(amount), Keys.TAB)
+            else:
+                # A controlled input may reformat on each keypress. Replace the
+                # entire value through its native setter before firing input.
+                driver.execute_script("""
+                    const [el, value] = arguments;
+                    if (el.disabled || el.readOnly || !el.isConnected) return;
+                    el.focus();
+                    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+                    setter.call(el, value);
+                    el.dispatchEvent(new Event('input', {bubbles: true}));
+                    el.dispatchEvent(new Event('change', {bubbles: true}));
+                    el.blur();
+                """, field, str(amount))
+            for delay in (0.25, 0.5):
+                _sleep_stop(delay, store_name, driver)
+                current = _custom_amount_field(driver)
+                if current is None or not _input_matches(current, amount):
+                    break
+            else:
+                return
+        except WebDriverException:
+            _check_stop(store_name, driver)
+    raise RechargePrincipalError(f"输入框回读金额未稳定匹配 THB {amount}，未进入结算")
+
+
 def recharge_ads(webdriver_util:WebdriverUtil,store_name,recharge_amount):
     """点击top_up"""
     _check_stop(store_name, webdriver_util.driver)
@@ -2160,43 +2212,37 @@ def recharge_ads(webdriver_util:WebdriverUtil,store_name,recharge_amount):
     top_up_btn_element = _wait_for_visible_element_by_xpaths(webdriver_util.driver, TOP_UP_BUTTON_FALLBACKS, timeout=30)
     if top_up_btn_element is None:
         page_context = _short_page_context(webdriver_util.driver)
-        return False, f"{store_name}:未找到广告充值 Top Up 入口，可能页面未进入 Ads 钱包页、店铺无广告余额入口或页面结构变化。{page_context}"
+        return _blocked(f"{store_name}:未找到广告充值 Top Up 入口，可能页面未进入 Ads 钱包页、店铺无广告余额入口或页面结构变化。{page_context}")
     _check_stop(store_name, webdriver_util.driver)
     webdriver_util.move_to_click(top_up_btn_element)
-    recharge_amount = round(float(recharge_amount))
+    try:
+        # Match the quota reservation exactly. Do not round a fractional baht
+        # or interpret a decimal point in a raw input as a grouping separator.
+        principal = parse_shopee_money(recharge_amount, SITE_CODE)
+        reserved = Decimal(str(recharge_amount).replace(",", ""))
+        if principal != principal.to_integral_value() or principal != reserved:
+            raise ShopeeMoneyParseError("Whole baht required")
+        recharge_amount = int(principal)
+    except (ShopeeMoneyParseError, InvalidOperation):
+        return _blocked(f"{store_name}: 充值本金必须是可核对的整泰铢金额，未提交支付。")
     if is_recharge_amount_below_minimum(recharge_amount, SITE_CODE):
-        return False, format_minimum_recharge_skip_message(SITE_CODE, store_name, recharge_amount)
+        return _blocked(format_minimum_recharge_skip_message(SITE_CODE, store_name, recharge_amount))
     """点击 Enter the Top-up Amount"""
-    enter_the_top_up = _wait_for_visible_element_by_xpaths(webdriver_util.driver, ENTER_THE_TOP_UP_AMOUNT_FALLBACKS, timeout=20)
+    enter_the_top_up = _wait_for_visible_element_by_xpaths(webdriver_util.driver, [ENTER_THE_TOP_UP_AMOUNT], timeout=20)
     if enter_the_top_up is None:
         page_context = _short_page_context(webdriver_util.driver)
-        return False, f"{store_name}:未找到自定义充值金额入口。{page_context}"
+        return _blocked(f"{store_name}:未找到自定义充值金额入口。{page_context}")
     _check_stop(store_name, webdriver_util.driver)
     webdriver_util.move_to_click(enter_the_top_up)
     _sleep_stop(1, store_name, webdriver_util.driver)
-    """输入金额 键盘操作"""
-    recharge_input = _wait_for_visible_element_by_xpaths(webdriver_util.driver, RECHARGE_INPUT_FALLBACKS, timeout=15)
-    if recharge_input is None:
-        page_context = _short_page_context(webdriver_util.driver)
-        return False, f"{store_name}:未找到充值金额输入框。{page_context}"
-    _check_stop(store_name, webdriver_util.driver)
-    ctrl_cmd = Keys.COMMAND if sys.platform == 'darwin' else Keys.CONTROL
-    recharge_input.send_keys(ctrl_cmd, "a")  # 全选
-    recharge_input.send_keys(Keys.BACKSPACE)  # 删除
-    webdriver_util.move_to_send_key(recharge_input,str(recharge_amount))
-    _sleep_stop(2, store_name, webdriver_util.driver)
-    """点击 Enter the Top-up Amount"""
-    enter_the_top_up = _wait_for_visible_element_by_xpaths(webdriver_util.driver, ENTER_THE_TOP_UP_AMOUNT_FALLBACKS, timeout=15)
-    if enter_the_top_up is None:
-        page_context = _short_page_context(webdriver_util.driver)
-        return False, f"{store_name}:输入金额后未找到确认金额按钮。{page_context}"
-    _check_stop(store_name, webdriver_util.driver)
-    webdriver_util.move_to_click(enter_the_top_up)
-    _sleep_stop(2, store_name, webdriver_util.driver)
     try:
-        wait_for_recharge_principal(webdriver_util.driver, SITE_CODE, recharge_amount)
+        _fill_custom_amount(webdriver_util.driver, store_name, recharge_amount)
+        wait_for_recharge_principal(
+            webdriver_util.driver, SITE_CODE, recharge_amount,
+            check_stop=lambda: _check_stop(store_name, webdriver_util.driver),
+        )
     except RechargePrincipalError as exc:
-        return False, f"{store_name}: 充值广告费用一次校验异常。{exc}"
+        return _blocked(f"{store_name}: 充值广告费用一次校验异常。{exc}")
     _check_stop(store_name, webdriver_util.driver)
     gst_content = _get_optional_currency_text(webdriver_util.driver, GST, default="-")
     submit_btn = webdriver_util.find_element(By.XPATH, RECHARGE_SUBMIT)
@@ -2205,10 +2251,11 @@ def recharge_ads(webdriver_util:WebdriverUtil,store_name,recharge_amount):
     _sleep_stop(2, store_name, webdriver_util.driver)
     try:
         verify_amount2 = wait_for_recharge_principal(
-            webdriver_util.driver, SITE_CODE, recharge_amount, checkout=True, timeout=25,
+            webdriver_util.driver, SITE_CODE, recharge_amount, checkout=True, timeout=60,
+            check_stop=lambda: _check_stop(store_name, webdriver_util.driver),
         )
     except RechargePrincipalError as exc:
-        return False, f"{store_name}: 充值广告费用二次校验异常。{exc}"
+        return _blocked(f"{store_name}: 充值广告费用二次校验异常。{exc}")
     _check_stop(store_name, webdriver_util.driver)
     payment_total_content = _wait_for_visible_text_by_xpaths(webdriver_util.driver, PAYMENT_TOTAL_FALLBACKS, timeout=10)
     card_type = str(payment_card_type or "payoneer").strip().lower()
@@ -2216,9 +2263,9 @@ def recharge_ads(webdriver_util:WebdriverUtil,store_name,recharge_amount):
         try:
             total = parse_shopee_money(payment_total_content, SITE_CODE)
         except ShopeeMoneyParseError:
-            return False, f"{store_name}: WORLD 支付总额缺失或无法识别为单个 THB 金额，已停止提交支付。"
+            return _blocked(f"{store_name}: WORLD 支付总额缺失或无法识别为单个 THB 金额，已停止提交支付。")
         if total <= 0:
-            return False, f"{store_name}: WORLD 支付总额必须大于零，已停止提交支付。"
+            return _blocked(f"{store_name}: WORLD 支付总额必须大于零，已停止提交支付。")
         payment_total_content = format(total, "f")
     elif payment_total_content:
         payment_total_content = _clean_currency_text(payment_total_content).strip()
@@ -2232,27 +2279,37 @@ def recharge_ads(webdriver_util:WebdriverUtil,store_name,recharge_amount):
         card_xpaths=target_card_xpaths,
     )
     if not payment_method_ok:
-        return False, payment_method_msg
+        return _blocked(payment_method_msg)
 
     _check_stop(store_name, webdriver_util.driver)
     log.info(f"{store_name}: 付款卡配置为 {card_type.upper()}，开始精确选择并校验银行卡")
     card_ok, card_msg = _select_payment_card(webdriver_util, store_name, card_type)
     if not card_ok:
-        return False, card_msg
+        return _blocked(card_msg)
 
+    _check_stop(store_name, webdriver_util.driver)
+    payment_context = _new_payment_confirmation_context(
+        webdriver_util.driver, payment_total_content, warehouse_store="仓发" in store_name,
+    )
+    if payment_context["existing_handles"] is None:
+        return _blocked(f"{store_name}: 无法记录本次支付窗口，已停止提交支付，请重新检查浏览器连接。")
+    # Selecting a card can redraw the settlement. Re-read both visible
+    # principals immediately before the single, non-retriable payment click.
+    _check_stop(store_name, webdriver_util.driver)
+    try:
+        wait_for_recharge_principal(
+            webdriver_util.driver, SITE_CODE, recharge_amount, checkout=True, timeout=3,
+            check_stop=lambda: _check_stop(store_name, webdriver_util.driver),
+        )
+    except RechargePrincipalError as exc:
+        return _blocked(f"{store_name}: 付款提交前复核未通过。{exc}")
     _check_stop(store_name, webdriver_util.driver)
     log.info(f"{store_name}: 开始提交 WORLD 支付" if card_type == "world" else f"{store_name}: 开始提交支付")
     try:
         with _TemporaryRemoteTimeout(15 if card_type == "world" else 30):
             submit_btn = webdriver_util.find_element(By.XPATH, CONFIRM_BTN)
     except Exception as exc:
-        return False, f"{store_name}: 未能读取支付提交按钮，已停止支付：{exc}"
-
-    payment_context = _new_payment_confirmation_context(
-        webdriver_util.driver, payment_total_content, warehouse_store="仓发" in store_name,
-    )
-    if payment_context["existing_handles"] is None:
-        return False, f"{store_name}: 无法记录本次支付窗口，已停止提交支付，请重新检查浏览器连接。"
+        return _blocked(f"{store_name}: 未能读取支付提交按钮，已停止支付：{exc}")
     _check_stop(store_name, webdriver_util.driver)
     try:
         with _TemporaryRemoteTimeout(20):
@@ -2310,8 +2367,9 @@ def th_shopee_ads_recharge(driver, store_name: str, output_path: str = ""):
     webdriver_util = WebdriverUtil(driver)
 
     if not _ensure_login(webdriver_util, store_name):
-        _write_error(store_name, f"{store_name}: Shopee 登录异常")
-        return
+        message = f"{store_name}: Shopee 登录异常"
+        _write_error(store_name, message)
+        return {"status": "failed", "message": message, "pre_payment_blocked": True}
     _check_stop(store_name, driver)
     if '仓发' not in store_name:
         # 跳转到 Shopee Ads
@@ -2323,7 +2381,7 @@ def th_shopee_ads_recharge(driver, store_name: str, output_path: str = ""):
         ads_credit_element, ads_credit, ads_credit_error = _wait_for_ads_credit(webdriver_util, store_name, timeout=30)
         if ads_credit_error:
             _write_error(store_name, ads_credit_error)
-            return {"status": "failed", "message": ads_credit_error}
+            return {"status": "failed", "message": ads_credit_error, "pre_payment_blocked": True}
 
         _check_stop(store_name, driver)
         """选择时间"""
@@ -2353,7 +2411,7 @@ def th_shopee_ads_recharge(driver, store_name: str, output_path: str = ""):
             if is_recharge:
                 return {"status": "success", "message": msg}
             _write_error(store_name, msg)
-            return {"status": "failed", "message": msg}
+            return {"status": "failed", "message": msg, "pre_payment_blocked": isinstance(msg, _BeforePaymentFailure)}
 
         else:
             message = f"{store_name}: 不需要充值"
@@ -2370,7 +2428,7 @@ def th_shopee_ads_recharge(driver, store_name: str, output_path: str = ""):
         ads_credit_element, ads_credit, ads_credit_error = _wait_for_ads_credit(webdriver_util, store_name, timeout=30)
         if ads_credit_error:
             _write_error(store_name, ads_credit_error)
-            return {"status": "failed", "message": ads_credit_error}
+            return {"status": "failed", "message": ads_credit_error, "pre_payment_blocked": True}
 
         _check_stop(store_name, driver)
         """选择时间"""
@@ -2400,7 +2458,7 @@ def th_shopee_ads_recharge(driver, store_name: str, output_path: str = ""):
             if is_recharge:
                 return {"status": "success", "message": msg}
             _write_error(store_name, msg)
-            return {"status": "failed", "message": msg}
+            return {"status": "failed", "message": msg, "pre_payment_blocked": isinstance(msg, _BeforePaymentFailure)}
 
         else:
             message = f"{store_name}: 不需要充值"

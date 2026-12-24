@@ -163,6 +163,7 @@ class ShopeeAdsRechargeWorldRuntimeTests(unittest.TestCase):
                     stack.enter_context(patch.object(module, "_select_payment_card", return_value=(True, "")))
                     stack.enter_context(patch.object(module, "_TemporaryRemoteTimeout", side_effect=lambda _: nullcontext()))
                     if module is th_recharge:
+                        stack.enter_context(patch.object(module, "_fill_custom_amount"))
                         stack.enter_context(patch.object(module, "_new_payment_confirmation_context",
                                                          return_value={"existing_handles": ["checkout"]}))
                     verification = stack.enter_context(patch.object(module, "_handle_worldfirst_id_check",

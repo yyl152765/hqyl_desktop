@@ -1409,6 +1409,28 @@ def _run_with_timeout(
     return box.get("result")
 
 
+def _summarize_run_outcome(records: list[dict], target_count: int) -> tuple[bool, str, str]:
+    statuses = [str(record.get("status") or "") for record in records]
+    confirmed = sum(is_success_status(status) for status in statuses)
+    processing = statuses.count("processing")
+    skipped = sum(status.startswith("skipped") for status in statuses)
+    failed = max(target_count, len(records)) - confirmed - processing - skipped
+    blocked = sum(record.get("pre_payment_blocked") is True for record in records)
+    # A normal skip means no top-up was due. Quota or stop skips leave work undone.
+    complete = (
+        len(records) == target_count and target_count > 0
+        and confirmed + statuses.count("skipped") == target_count
+    )
+    message = (
+        f"共 {target_count} 家，成功 {confirmed}，处理中 {processing}，跳过 {skipped}，失败 {failed}"
+    )
+    if blocked:
+        message += f"（其中付款前拦截 {blocked}）"
+    if not complete:
+        message += "。请核对未确认店铺的交易流水，勿整批重复充值。"
+    return complete, "success" if complete else "failed", message
+
+
 def _build_record_text(records: list[dict], start_time_mark: datetime, username: str, store_names: list[str]) -> str:
     lines = [
         f"任务: {PROCESS_NAME}",
@@ -1442,7 +1464,7 @@ def _run_custom_ads_recharge(driver, store_name: str, recharge_amount: str | flo
     if not recharge_module._ensure_login(webdriver_util, store_name):
         message = f"{store_name}: Shopee login failed"
         recharge_module._write_error(store_name, message)
-        return {"status": "failed", "message": message, "recharge_amount": recharge_amount}
+        return {"status": "failed", "message": message, "recharge_amount": recharge_amount, "pre_payment_blocked": True}
     raise_if_stopped(driver=driver, module=recharge_module, message=stop_message)
 
     target_url = recharge_module.ads_wallet_url or DEFAULT_ADS_WALLET_URL
@@ -1473,7 +1495,10 @@ def _run_custom_ads_recharge(driver, store_name: str, recharge_amount: str | flo
         return {"status": "success", "message": message, "recharge_amount": recharge_amount}
 
     recharge_module._write_error(store_name, message)
-    return {"status": "failed", "message": message, "recharge_amount": recharge_amount}
+    return {
+        "status": "failed", "message": message, "recharge_amount": recharge_amount,
+        "pre_payment_blocked": getattr(message, "pre_payment_blocked", False) is True,
+    }
 
 
 def _find_custom_recharge_amount(store_name: str, custom_items: list[dict]) -> str:
@@ -1540,7 +1565,8 @@ def run_ads_recharge(
     pcfg["thread_num"] = max_concurrent_stores
     pcfg.setdefault("operator", {})["max_concurrent_stores"] = max_concurrent_stores
     enable_quota_limit = bool(pcfg.get("operator", {}).get("enable_quota_limit", True))
-    store_task_timeout_seconds = max(int(payment_wait_seconds) + 180, 240)
+    # Preserve the payment wait when the settlement shell takes longer to render.
+    store_task_timeout_seconds = max(int(payment_wait_seconds) + 220, 280)
     if payment_card_type == "world" and sms_verification_required:
         sms_timeout = normalize_payment_wait_seconds(
             pcfg.get("shopee", {}).get("world_card_sms", {}).get("timeout", 180)
@@ -1665,8 +1691,9 @@ def run_ads_recharge(
 
             guard_info = guard_context.pop(store_name) if guard_context else {}
             reservation = guard_info.get("reservation")
-            status = str(result.get("status") or "completed")
-            message = str(result.get("message") or "任务执行完成")
+            status = str(result.get("status") or "")
+            message = str(result.get("message") or "单店任务未返回有效结果，请核对交易流水")
+            pre_payment_blocked = result.get("pre_payment_blocked") is True
             recharge_amount = result.get("recharge_amount") or guard_info.get("recharge_amount") or 0
             if not recharge_amount and recharge_mode != "custom":
                 if selected_stores is None:
@@ -1678,28 +1705,36 @@ def run_ads_recharge(
                 balance_before = guard_info.get("balance_before")
             balance_after = result.get("balance_after")
 
-            if status == "processing":
-                log.info(f"{store_name}: 支付处理中，不做失败复查，避免重复支付")
-
-            verification = ads_recharge_guard.verify_recharge_status_with_balance_check(
-                status=status,
-                message=message,
-                recharge_amount=recharge_amount,
-                balance_before=balance_before,
-                balance_after=balance_after,
-                site_code=SITE_CODE,
-                store_name=store_name,
-                recharge_module=recharge_module,
-                driver=driver,
-                default_ads_wallet_url=DEFAULT_ADS_WALLET_URL,
-                log=log,
-                run_with_timeout=_run_with_timeout,
-            )
-            status = verification["status"]
-            message = verification["message"]
-            balance_after = verification["balance_after"]
-            retry_balance_check = bool(verification["retry_balance_check"])
-            corrected_to_success = bool(verification["corrected_to_success"])
+            retry_balance_check = corrected_to_success = False
+            if pre_payment_blocked:
+                # A quota reservation and a balance change alone cannot prove a payment.
+                status = "failed"
+                balance_after = None
+                log.warning(f"{store_name}: 付款前已拦截，跳过付款后余额复查")
+            elif status in {"success", "failed", "processing"}:
+                if status == "processing":
+                    log.info(f"{store_name}: 支付处理中，仅复查余额，勿重复支付")
+                verification = ads_recharge_guard.verify_recharge_status_with_balance_check(
+                    status=status,
+                    message=message,
+                    recharge_amount=recharge_amount,
+                    balance_before=balance_before,
+                    balance_after=balance_after,
+                    site_code=SITE_CODE,
+                    store_name=store_name,
+                    recharge_module=recharge_module,
+                    driver=driver,
+                    default_ads_wallet_url=DEFAULT_ADS_WALLET_URL,
+                    log=log,
+                    run_with_timeout=_run_with_timeout,
+                )
+                status = verification["status"]
+                message = verification["message"]
+                balance_after = verification["balance_after"]
+                retry_balance_check = bool(verification["retry_balance_check"])
+                corrected_to_success = bool(verification["corrected_to_success"])
+            elif not status.startswith("skipped"):
+                status = "failed"
             if corrected_to_success:
                 if selected_stores is None or recharge_mode == "sheet":
                     _write_sheet_corrected_success(
@@ -1724,6 +1759,7 @@ def run_ads_recharge(
                 "balance_after": str(balance_after) if balance_after is not None else None,
                 "retry_balance_check": retry_balance_check,
                 "corrected_to_success": corrected_to_success,
+                "pre_payment_blocked": pre_payment_blocked,
                 "quota_reserved": bool(guard_info.get("quota_reserved")),
                 "started_at": start_at,
                 "ended_at": datetime.now(),
@@ -1986,6 +2022,10 @@ def run_ads_recharge(
                     processed_store_count=len(records),
                     records=records,
                 )
+            task_success, run_status, completion_message = _summarize_run_outcome(records, len(target_store_list))
+            log.info(completion_message)
+            if not task_success:
+                summary = f"结果不完整。{completion_message}\n{summary}"
             _safe_send_result_files(log, recipient_names, log_directory, effective_settings.send_notifications)
             completion_targets = completion_recipients(doc_config, recipient_names)
             send_completion_text(log, completion_targets, summary)
@@ -2001,15 +2041,15 @@ def run_ads_recharge(
             )
             _safe_send_message(
                 log,
-                f"{ip} {PROCESS_NAME} 执行完成，共 {len(target_store_list)} 个店铺",
+                f"{ip} {PROCESS_NAME} {completion_message}",
                 message_token,
                 message_secret,
                 effective_settings.send_notifications,
             )
-            ads_recharge_guard.finish_run_log(run_id, "success", records, "执行完成")
+            ads_recharge_guard.finish_run_log(run_id, run_status, records, completion_message)
             return AdsRechargeResult(
-                success=True,
-                message="执行完成",
+                success=task_success,
+                message=completion_message,
                 summary=summary,
                 record_file=record_file_path,
                 log_file=log_file,

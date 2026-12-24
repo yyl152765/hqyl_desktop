@@ -171,6 +171,8 @@ class RechargeSubmissionTests(unittest.TestCase):
             stack.enter_context(patch.object(recharge, optional_text, return_value="-"))
             stack.enter_context(patch.object(recharge, "_wait_for_visible_element_by_xpaths",
                                             side_effect=lambda driver, xpaths, **kw: controls.get(xpaths[0], control)))
+            if site == "th":
+                stack.enter_context(patch.object(recharge, "_fill_custom_amount"))
             stack.enter_context(patch.object(recharge, "wait_for_recharge_principal", side_effect=check_amount))
             select_card = stack.enter_context(patch.object(recharge, "_ensure_credit_card_payment_selected"))
             success, message = recharge.recharge_ads(browser, "test shop", 500000)
