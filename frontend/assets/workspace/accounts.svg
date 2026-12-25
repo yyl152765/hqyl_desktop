@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 74" fill="none">
+  <defs>
+    <linearGradient id="side" x1=".72" x2=".87" y2=".93">
+      <stop stop-color="#8AF1D7"/>
+      <stop offset=".5" stop-color="#20BEA9"/>
+      <stop offset="1" stop-color="#079A94"/>
+    </linearGradient>
+    <radialGradient id="head" cx=".22" cy=".12" r=".91">
+      <stop stop-color="#BDFFF1"/>
+      <stop offset=".55" stop-color="#63E6CB"/>
+      <stop offset="1" stop-color="#24C2B1"/>
+    </radialGradient>
+    <linearGradient id="torso" x1=".18" x2=".75" y2="1">
+      <stop stop-color="#8FF8DB"/>
+      <stop offset=".6" stop-color="#41DAC3"/>
+      <stop offset="1" stop-color="#14BCAA"/>
+    </linearGradient>
+    <linearGradient id="mint" x1=".13" x2=".6" y2="1">
+      <stop stop-color="#DAFFEB"/>
+      <stop offset="1" stop-color="#65DDB8"/>
+    </linearGradient>
+    <linearGradient id="edge" x2=".23" y2="1">
+      <stop stop-color="#E3FFFF"/>
+      <stop offset="1" stop-color="#84FFE6" stop-opacity=".2"/>
+    </linearGradient>
+    <radialGradient id="shade">
+      <stop stop-color="#13AD93" stop-opacity=".3"/>
+      <stop offset="1" stop-color="#21C8B6" stop-opacity="0"/>
+    </radialGradient>
+    <path id="shoulders" d="M-19 0c0-10 8-17 19-17S19-10 19 0c0 5-8 7-19 7S-19 5-19 0Z"/>
+    <g id="depth" fill="url(#side)">
+      <use href="#shoulders" x="6" y="4"/>
+      <use href="#shoulders" x="3" y="2"/>
+      <circle cx="5" cy="-31" r="12.5"/>
+      <circle cx="2.5" cy="-32.5" r="12.5"/>
+    </g>
+  </defs>
+  <ellipse cx="42" cy="60" rx="37" ry="10" fill="url(#shade)" transform="rotate(-9 42 60)"/>
+  <g transform="matrix(.73 -.14 0 .8 51 46)">
+    <use href="#depth"/>
+    <use href="#shoulders" fill="url(#mint)" stroke="url(#edge)" stroke-width="1.4"/>
+    <circle cy="-34" r="12.5" fill="url(#mint)" stroke="url(#edge)" stroke-width="1.3"/>
+  </g>
+  <g transform="matrix(.98 -.17 0 1 28 55)">
+    <use href="#depth"/>
+    <use href="#shoulders" fill="url(#torso)" stroke="url(#edge)" stroke-width="1.3"/>
+    <circle cy="-34" r="12.5" fill="url(#head)" stroke="url(#edge)" stroke-width="1.2"/>
+  </g>
+  <path stroke="#6EE4C9" stroke-width="1.8" stroke-linecap="round" d="M64 9h6m-3-3v6"/>
+  <circle cx="11" cy="33" r="1.9" fill="#78E4CB"/>
+</svg>

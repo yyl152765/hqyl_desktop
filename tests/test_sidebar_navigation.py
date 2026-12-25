@@ -408,6 +408,96 @@ class SidebarNavigationTests(unittest.TestCase):
             "sample_registration", "group_sales"
         ])
 
+    def test_dashboard_fits_desktop_windows_and_search_reopens_sidebar(self) -> None:
+        toggle = self.page.locator("#sidebarToggle")
+        for width, height in ((980, 640), (1180, 760)):
+            with self.subTest(viewport=(width, height)):
+                self.page.set_viewport_size({"width": width, "height": height})
+                self.open_page("dashboard.html?preview=1")
+                expect(self.page.locator(".dashboard-tool").first).to_be_visible()
+                self.assertTrue(self.page.evaluate("""() =>
+                    [document.documentElement, document.querySelector('main')].every(
+                        el => el.scrollWidth <= el.clientWidth + 1)
+                """))
+        for open_with_shortcut in (False, True):
+            toggle.click()
+            self.page.wait_for_function("document.querySelector('.sidebar').offsetWidth < 90")
+            if open_with_shortcut:
+                self.page.keyboard.press("Control+k")
+                expect(self.page.locator("#navSearch")).to_be_focused()
+            else:
+                toggle.click()
+            self.page.wait_for_function("document.querySelector('.sidebar').offsetWidth > 90")
+
+    def test_dashboard_and_sidebar_share_favorites_in_both_views(self) -> None:
+        self.open_page("dashboard.html?preview=1")
+        sales = self.page.locator('.dashboard-tool[href="group-sales.html"]')
+        cards = self.page.locator(".dashboard-tool:visible")
+        self.page.locator('[data-tool-favorite="group_sales"]').click()
+        self.assertEqual(self.favorite_ids(), ["group_sales"])
+        self.page.locator('[data-scope="favorites"]').click()
+        expect(cards).to_have_count(1)
+        expect(sales).to_be_visible()
+        list_view = self.page.locator('[data-view="list"]')
+        list_view.click()
+        expect(list_view).to_have_attribute("aria-pressed", "true")
+        self.page.locator('#navFavoriteList [data-nav-favorite="group_sales"]').click()
+        expect(cards).to_have_count(0)
+        self.page.locator('[data-scope="all"]').click()
+        expect(sales).to_be_visible()
+        expect(self.page.locator('.dashboard-tool[href="purchase-log.html"]')).to_be_visible()
+
+    def test_closing_workspace_tab_keeps_tool_in_recent_history(self) -> None:
+        self.open_page("dashboard.html?preview=1")
+        sales = self.page.locator('.dashboard-tool[href="group-sales.html"]')
+        sales.click()
+        expect(self.page).to_have_url(self.base_url + "group-sales.html?preview=1")
+        self.page.locator('.workspace-tabs a[href="dashboard.html"]').click()
+        expect(self.page).to_have_url(self.base_url + "dashboard.html?preview=1")
+        close_sales = self.page.locator('[data-close-tab="group_sales"]')
+        close_sales.click()
+        expect(close_sales).to_have_count(0)
+        self.page.locator('[data-scope="recent"]').click()
+        expect(self.page.locator(".dashboard-tool:visible")).to_have_count(1)
+        expect(sales).to_be_visible()
+
+    def test_collapsed_group_reopens_after_a_search_and_dashboard_covers_all_routes(self) -> None:
+        self.open_page("dashboard.html?preview=1")
+        menu = self.page.locator("#navGroups a").evaluate_all("links => links.map(a => a.href)")
+        tools = self.page.locator(".dashboard-tool").evaluate_all("links => links.map(a => a.href)")
+        self.assertCountEqual(menu, tools)
+        self.page.locator("#navSearch").fill("Lazada")
+        self.page.locator("#sidebarToggle").click()
+        self.page.locator('[data-nav-group="finance"]').click()
+        expect(self.page.locator("#navSearch")).to_have_value("")
+        expect(self.page.locator('#navGroups [data-page="vietnam_income_reconciliation"]')).to_be_visible()
+        self.page.locator("#toolSearch").fill("越南 收支")
+        expect(self.page.locator('.dashboard-tool[href="vietnam-income-reconciliation.html"]')).to_be_visible()
+        self.page.locator("#toolSearch").fill("missing987654")
+        expect(self.page.locator("#toolEmpty")).to_be_visible()
+        self.page.locator("#resetTools").click()
+        expect(self.page.locator(".dashboard-tool")).to_have_count(len(menu))
+
+    def test_settings_tabs_deep_links_and_help(self) -> None:
+        self.open_page("lazada-withdrawal-statistics.html?preview=1")
+        self.page.locator('a[href="settings.html?focus=dingtalk"]').click()
+        expect(self.page.locator("#dingtalkPanel")).to_be_visible()
+        self.page.locator("#workspaceHelp").click()
+        expect(self.page.locator(".workspace-help")).to_be_visible()
+        self.page.keyboard.press("Escape")
+        expect(self.page.locator(".workspace-help")).to_be_hidden()
+        for tab, control in (("captcha", "saveCaptchaSettingsBtn"), ("general", "checkUpdateBtn"),
+                             ("accounts", "addZiniaoAccountBtn"), ("dingtalk", "saveDingtalkSettingsBtn")):
+            self.page.locator(f"#{tab}Tab").click()
+            expect(self.page.locator(f"#{control}")).to_be_visible()
+            expect(self.page.locator(".standalone-settings > :visible")).to_have_count(1)
+        self.open_page("settings.html?preview=1&focus=ziniao")
+        expect(self.page.locator("#ziniaoProviderCard.highlighted")).to_be_visible()
+        self.page.locator("#addZiniaoAccountBtn").click()
+        expect(self.page.locator("#quickAccountModal")).to_be_visible()
+        self.page.locator("#cancelQuickAccountBtn").click()
+        expect(self.page.locator("#quickAccountModal")).to_be_hidden()
+
     def test_short_window_keeps_search_and_footer_fixed_while_modules_scroll(self) -> None:
         self.open_page()
         self.page.evaluate("""([key, groups]) => localStorage.setItem(key, JSON.stringify({

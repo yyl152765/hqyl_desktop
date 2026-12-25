@@ -165,6 +165,7 @@ const HQYL = (() => {
         sidebarPendingOperations = [];
         cacheSidebarPreferences();
         sidebarController?.update();
+        state.page?.onFavoritesChanged?.();
         if (!pending.length) sidebarController?.scrollToCurrent();
         if (pending.length) queueNativeSidebarSave();
         if (outcomes.includes(false)) showToast("已恢复原有常用模块，最多固定 5 个，请先取消一个再添加");
@@ -185,6 +186,191 @@ const HQYL = (() => {
     if (sidebarNativeReady) queueNativeSidebarSave(); else loadSidebarPreferences();
   }
 
+  // Local outline icons keep the desktop client independent of icon fonts and CDNs.
+  const ICONS = {
+    dashboard: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
+    finance: "M4 6h15a2 2 0 0 1 2 2v11a1 1 0 0 1-1 1H5a3 3 0 0 1-3-3V6a2 2 0 0 1 2-2l13-2v4 M21 11h-5a2 2 0 0 0 0 4h5 M17 13h.1",
+    mabang: "m3 7 9-5 9 5v10l-9 5-9-5z M3 7l9 5 9-5 M12 12v10 M7.5 4.5l9 5",
+    ziniao: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M2 12h20 M12 2a16 16 0 0 0 0 20 16 16 0 0 0 0-20",
+    tools: "M14.7 6.3a5 5 0 0 0-6.4 6.4l-5.5 5.5a2 2 0 0 0 3 3l5.5-5.5a5 5 0 0 0 6.4-6.4l-3 3-3-3Z",
+    echotik: "M3 16l6-6 4 4 8-9 M15 5h6v6 M4 21h16",
+    bigseller: "M4 8h16l1 13H3z M8 10V6a4 4 0 0 1 8 0v4",
+    erp: "M20 5.5a8 3.5 0 1 1-16 0 8 3.5 0 1 1 16 0 M4 5.5v13a8 3.5 0 0 0 16 0v-13 M4 12a8 3.5 0 0 0 16 0",
+    settings: "m10 2-.6 2.6-2 .9-2.3-1.2-2.4 4.1L5 10v4l-2.3 1.6 2.4 4.1 2.3-1.2 2 .9L10 22h4l.6-2.6 2-.9 2.3 1.2 2.4-4.1L19 14v-4l2.3-1.6-2.4-4.1-2.3 1.2-2-.9L14 2z M15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0",
+    search: "M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0 M16 16l5 5",
+    star: "m12 2 3.1 6.4 7 1-5.1 5 1.2 7-6.2-3.3-6.2 3.3 1.2-7-5.1-5 7-1z",
+    fold: "m11 6-6 6 6 6 M19 6l-6 6 6 6",
+    next: "m9 6 6 6-6 6",
+    close: "m6 6 12 12 M18 6 6 18",
+    help: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M9 9a3 3 0 1 1 5 2.2c-1 .8-2 1.1-2 2.6 M12 17h.1",
+    folder: "M3 18V5a2 2 0 0 1 2-2h4l3 3h7a2 2 0 0 1 2 2v2 M3 19l2.5-8A1.5 1.5 0 0 1 7 10h14a1 1 0 0 1 1 1.3l-2.3 7.4A2 2 0 0 1 17.8 20H4a1 1 0 0 1-1-1z",
+    account: "M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0 M4.5 20a7.5 6 0 0 1 15 0",
+    list: "M4 5h.2 M4 12h.2 M4 19h.2 M9 5h12 M9 12h12 M9 19h12",
+    sheet: "M4 3h16v18H4z M4 9h16 M4 15h16 M10 9v12",
+    chart: "M3 3v18h18 M8 16v-5 M13 16V5 M18 16V8",
+    price: "M3 3h9l10 10-9 9L3 12z M9 7.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 1 1 3 0",
+    truck: "M3 17H2V5h13v12H8 M15 8h4l3 5v4h-2 M15 13h7 M8 17.5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0 M20 17.5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0",
+    link: "M10 13a4.5 4.5 0 0 0 6.8.4l3.5-3.5a4.5 4.5 0 0 0-6.4-6.4l-2 2 M14 11a4.5 4.5 0 0 0-6.8-.4l-3.5 3.5a4.5 4.5 0 0 0 6.4 6.4l2-2",
+    invoice: "M5 2h10l4 4v16H5z M14 2v5h5 M9 11h6 M9 15h6 M9 19h3",
+    scale: "M3 20 6 9h12l3 11z M15 6a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
+    sync: "M3 10a9 9 0 0 1 15-5l3 3 M21 3v5h-5 M21 14a9 9 0 0 1-15 5l-3-3 M3 21v-5h5",
+    shield: "M12 2 4 5v6q0 7 8 11 8-4 8-11V5z M8.5 11.5l2.5 2.5 5-5",
+    download: "M12 3v12 M7 10l5 5 5-5 M3 15v5h18v-5",
+    gift: "M4 11v10h16V11 M2 7h20v4H2z M12 7v14 M12 7C4 7 4 2 7 2c2 0 4 2 5 5 1-3 3-5 5-5 3 0 3 5-5 5",
+    store: "M4 12v9h16v-9 M5 3h14l3 6a3.3 3.3 0 0 1-6.6 0 3.4 3.4 0 0 1-6.8 0A3.3 3.3 0 0 1 2 9Z M9 21v-6h6v6",
+    bolt: "m14 2-11 12h8l-1 8 11-12h-8z",
+  };
+
+  function icon(name, size = 18) {
+    return `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="${ICONS[name] || ICONS.dashboard}"/></svg>`;
+  }
+
+  const WORKSPACE_PAGES = [
+    { id: "dashboard", name: "工作台", href: "dashboard.html" },
+    { id: "settings", name: "系统设置", href: "settings.html" },
+    ...SIDEBAR_MODULES,
+  ];
+  const pageById = (id) => WORKSPACE_PAGES.find((page) => page.id === id);
+  const isPreview = () => location.hostname === "127.0.0.1" && new URLSearchParams(location.search).has("preview");
+
+  // Only known module ids and display preferences belong in browser storage.
+  function readPreference(key, fallback, session = false) {
+    try {
+      const storage = session ? window.sessionStorage : window.localStorage;
+      return JSON.parse(storage.getItem("hqyl.workspace." + key)) ?? fallback;
+    } catch { return fallback; }
+  }
+
+  function writePreference(key, value, session = false) {
+    try {
+      const storage = session ? window.sessionStorage : window.localStorage;
+      storage.setItem("hqyl.workspace." + key, JSON.stringify(value));
+    } catch { /* Keep navigation usable with disabled storage. */ }
+  }
+
+  function workspaceIds(key, session = false) {
+    const values = readPreference(key, [], session);
+    return Array.isArray(values) ? [...new Set(values.filter((id) => pageById(id)))] : [];
+  }
+
+  async function navigateTo(href) {
+    // Include preferences added while a previous save was in flight.
+    await sidebarNativeLoad;
+    let pendingSave;
+    do {
+      pendingSave = sidebarSaveQueue;
+      await pendingSave;
+    } while (pendingSave !== sidebarSaveQueue);
+    const target = new URL(href, location.href);
+    if (isPreview()) {
+      target.searchParams.set("preview", "1");
+      const account = new URLSearchParams(location.search).get("account");
+      if (Object.hasOwn(VENDOR_META, account)) target.searchParams.set("account", account);
+    }
+    window.location.href = target.href;
+  }
+
+  function initWorkspace(activePage) {
+    const main = document.querySelector(".app-shell > main");
+    if (!main || !pageById(activePage)) return;
+    const bar = document.createElement("div");
+    bar.className = "workspace-bar";
+    bar.innerHTML = `
+      <nav class="workspace-tabs" aria-label="已打开页面"></nav>
+      <div class="workspace-actions">
+        <button type="button" id="workspaceFolder" title="打开默认输出目录" aria-label="打开默认输出目录">${icon("folder")}<span>输出目录</span></button>
+        <button type="button" id="workspaceHelp" title="使用帮助" aria-label="使用帮助">${icon("help")}<span>使用帮助</span></button>
+        <a class="workspace-account" href="settings.html" aria-label="账号管理" title="账号管理"><i>${icon("account", 20)}</i><span>账号管理</span></a>
+      </div>
+      <dialog class="workspace-help" aria-labelledby="workspaceHelpTitle">
+        <div><h2 id="workspaceHelpTitle">使用帮助</h2><form method="dialog"><button type="submit" aria-label="关闭使用帮助">${icon("close")}</button></form></div>
+        <dl>
+          <dt>查找工具</dt><dd>按 Ctrl + K 搜索模块、平台或用途，Enter 打开首个结果，Esc 清空搜索。</dd>
+          <dt>我的常用</dt><dd>点击工具旁的星标，最多固定 ${SIDEBAR_FAVORITE_LIMIT} 个。再次点击即可取消。</dd>
+          <dt>切换页面</dt><dd>顶部页签可返回已打开的工具。切换时页面会重新加载，请先保存填写的内容。关闭页签不会停止后台任务。</dd>
+          <dt>账号与文件</dt><dd>在账号管理中添加或切换业务账号。顶部文件夹打开默认输出目录，单独指定的目录请在对应工具中打开。</dd>
+        </dl>
+      </dialog>`;
+    main.before(bar);
+    const strip = bar.querySelector(".workspace-tabs");
+    function openTabs() {
+      const ids = workspaceIds("tabs", true).filter((id) => id !== "dashboard");
+      if (activePage !== "dashboard" && !ids.includes(activePage)) ids.push(activePage);
+      return ids;
+    }
+    let tabs = openTabs();
+    function renderTabs() {
+      writePreference("tabs", tabs, true);
+      strip.innerHTML = ["dashboard", ...tabs].map((id) => {
+        const item = pageById(id);
+        const title = item.group?.id === "ziniao" && !item.name.includes(item.tag) ? item.tag + " " + item.name : item.name;
+        const current = activePage === id;
+        return `<div class="workspace-tab${current ? " current" : ""}">
+          <a href="${item.href}"${current ? ' aria-current="page"' : ""} title="${title}">${title}</a>
+          ${id === "dashboard" ? "" : `<button type="button" data-close-tab="${id}" aria-label="关闭 ${title}">${icon("close", 14)}</button>`}
+        </div>`;
+      }).join("");
+      const selected = strip.querySelector(".current");
+      if (selected) strip.scrollLeft = Math.max(0, selected.offsetLeft + selected.offsetWidth - strip.clientWidth);
+    }
+    renderTabs();
+    strip.addEventListener("click", (event) => {
+      const close = event.target.closest("[data-close-tab]");
+      if (!close) return;
+      const id = close.dataset.closeTab;
+      const index = tabs.indexOf(id);
+      tabs.splice(index, 1);
+      renderTabs();
+      if (id === activePage) navigateTo(pageById(tabs[index] || tabs[index - 1] || "dashboard").href);
+      else strip.querySelector('[aria-current="page"]')?.focus({ preventScroll: true });
+    });
+    strip.addEventListener("wheel", (event) => {
+      if (event.deltaY && strip.scrollWidth > strip.clientWidth) {
+        event.preventDefault();
+        strip.scrollLeft += event.deltaY;
+      }
+    }, { passive: false });
+    $("workspaceHelp").addEventListener("click", () => bar.querySelector("dialog").showModal());
+    $("workspaceFolder").addEventListener("click", async () => {
+      if (isPreview()) return showToast("界面预览不打开本地目录");
+      const dir = activePage === "settings" ? state.outputDir : state.info?.settings?.output_dir;
+      if (!dir) return showToast("请先在系统设置中配置默认输出目录");
+      try { await openOutput(dir); } catch (error) { showToast(error.message || "打开输出目录失败"); }
+    });
+    main.parentElement.addEventListener("click", (event) => {
+      const link = event.target.closest('.workspace-bar a[href], .dashboard-main a[href], main a[href^="settings.html"]');
+      if (!link || event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      if (activePage === "settings" && link.matches(".workspace-account")) {
+        $("accountsTab").click();
+        return;
+      }
+      if (!link.hasAttribute("aria-current")) navigateTo(link.href);
+    });
+    window.addEventListener("pageshow", (event) => {
+      if (event.persisted) {
+        tabs = openTabs();
+        renderTabs();
+      }
+    });
+  }
+
+  function toggleFavorite(id) {
+    if (!SIDEBAR_MODULES.some((item) => item.id === id)) return;
+    const operation = { type: "favorite", id, enabled: !sidebarPreferences.favorites.includes(id) };
+    if (!applySidebarOperation(operation)) {
+      const message = "最多固定 5 个常用模块，请先取消一个";
+      $("navAnnouncement").textContent = message;
+      showToast(message);
+      return;
+    }
+    saveSidebarPreferences(operation);
+    sidebarController.update();
+    $("navAnnouncement").textContent = operation.enabled ? "已添加到我的常用" : "已取消常用";
+    state.page?.onFavoritesChanged?.();
+  }
+
+
   function renderSidebar(activePage) {
     const sidebar = $("appSidebar");
     if (!sidebar || sidebarController?.element === sidebar) return;
@@ -198,16 +384,19 @@ const HQYL = (() => {
     }
     const escape = (value) => String(value ?? "").replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]);
     const current = SIDEBAR_MODULES.find((item) => item.id === activePage);
-    const currentPath = current ? `${current.group.name} / ${current.name}` : activePage === "settings" ? "设置" : "工作台";
     sidebar.classList.add("sidebar-compact");
     sidebar.innerHTML = `
-      <a class="brand" href="dashboard.html" aria-label="返回工作台">
-        <div class="brand-mark"><img src="../assets/logo.png" alt="寰球云联" /></div>
-        <div class="brand-copy"><div class="brand-title">寰球云联</div><div class="brand-subtitle">自动化工作台</div></div>
-      </a>
+      <div class="brand-row">
+        <a class="brand" href="dashboard.html" aria-label="返回工作台">
+          <img src="../assets/logo.png" width="46" height="46" alt="" />
+          <div class="brand-copy"><div class="brand-title">寰球云联</div><div class="brand-subtitle">自动化平台</div></div>
+        </a>
+        <button id="sidebarToggle" type="button" aria-controls="navGroups">${icon("fold", 17)}</button>
+      </div>
       <div class="nav-toolbar">
-        <label class="nav-search" for="navSearch"><span class="nav-search-icon" aria-hidden="true">⌕</span><input id="navSearch" type="text" role="searchbox" enterkeyhint="search" placeholder="搜索模块 / 平台" aria-label="搜索模块、平台或用途" aria-keyshortcuts="Control+K Meta+K" autocomplete="off" /><kbd class="nav-search-shortcut">Ctrl K</kbd><button class="nav-search-clear" type="button" aria-label="清空模块搜索" hidden>×</button></label>
-        <a class="nav-settings nav-home${activePage === "dashboard" ? " active" : ""}" data-page="dashboard" href="dashboard.html"${activePage === "dashboard" ? ' aria-current="page"' : ""}><span class="nav-leaf-icon" aria-hidden="true">首</span><span class="nav-leaf-copy"><strong>工作台</strong></span></a>
+        <div class="nav-search">${icon("search", 17)}<input id="navSearch" type="text" role="searchbox" enterkeyhint="search" placeholder="搜索模块 / 平台" aria-label="搜索模块、平台或用途" aria-keyshortcuts="Control+K Meta+K" autocomplete="off" /><kbd class="nav-search-shortcut">Ctrl K</kbd><button class="nav-search-clear" type="button" aria-label="清空模块搜索" hidden>${icon("close", 15)}</button></div>
+        <button class="nav-expand-search" type="button" title="搜索模块 (Ctrl K)" aria-label="搜索模块">${icon("search")}</button>
+        <a class="nav-settings nav-home${activePage === "dashboard" ? " active" : ""}" data-page="dashboard" title="工作台" href="dashboard.html"${activePage === "dashboard" ? ' aria-current="page"' : ""}>${icon("dashboard")}<span>工作台</span></a>
       </div>
       <nav class="nav-tree" aria-label="流程导航">
         <section class="nav-favorites" id="navFavorites" aria-label="我的常用" hidden><div class="nav-list-heading"><span>我的常用</span><span class="nav-list-count" id="navFavoriteCount"></span></div><div id="navFavoriteList"></div></section>
@@ -217,13 +406,41 @@ const HQYL = (() => {
         <div class="nav-empty-state" id="navSearchEmpty" hidden>没有找到模块，试试名称、平台或用途。</div>
       </nav>
       <div class="nav-footer">
-        <div class="nav-location" title="${escape(currentPath)}" aria-label="当前位置：${escape(currentPath)}">${escape(currentPath)}</div>
-        <a class="nav-settings${activePage === "settings" ? " active" : ""}" data-page="settings" href="settings.html"${activePage === "settings" ? ' aria-current="page"' : ""}><span class="nav-leaf-icon" aria-hidden="true">⚙</span><span class="nav-leaf-copy"><strong>设置</strong></span></a>
-        <div class="side-status"><div class="side-status-head"><div class="side-label">当前版本</div><span class="side-channel">稳定版</span></div><div class="side-version-row"><span class="side-version-prefix">v</span><div id="appVersion" class="side-version">—</div></div><div id="updateSummary" class="side-hint">模块按需加载</div></div>
+        <a class="nav-settings${activePage === "settings" ? " active" : ""}" data-page="settings" title="系统设置" href="settings.html"${activePage === "settings" ? ' aria-current="page"' : ""}>${icon("settings")}<span>系统设置</span></a>
+        <div class="side-status">
+          <div class="side-version-row">${icon("bolt", 17)}<span>当前版本</span><strong>v<span id="appVersion">—</span></strong><span class="side-channel">稳定版</span></div>
+          <div id="updateSummary" class="side-hint">模块按需加载</div>
+        </div>
       </div>
       <div class="sr-only" id="navAnnouncement" role="status" aria-live="polite"></div>`;
     const search = $("navSearch");
     const tree = sidebar.querySelector(".nav-tree");
+    const toggle = $("sidebarToggle");
+    const narrow = window.matchMedia("(max-width: 900px)");
+    function setCollapsed(collapsed) {
+      sidebar.classList.toggle("folded", collapsed);
+      toggle.title = collapsed ? "展开菜单" : "收起菜单";
+      toggle.setAttribute("aria-label", toggle.title);
+      toggle.setAttribute("aria-expanded", String(!collapsed));
+    }
+    function expandSearch() {
+      setCollapsed(false);
+      search.focus();
+      search.select();
+    }
+    function restoreCollapsed() {
+      setCollapsed(narrow.matches || readPreference("folded", false) === true);
+    }
+    restoreCollapsed();
+    narrow.addEventListener("change", restoreCollapsed);
+    toggle.addEventListener("click", () => {
+      const collapsed = !sidebar.classList.contains("folded");
+      setCollapsed(collapsed);
+      if (!narrow.matches) writePreference("folded", collapsed);
+      if (!collapsed) scrollToCurrent();
+    });
+    sidebar.querySelector(".nav-expand-search").addEventListener("click", expandSearch);
+    search.addEventListener("focus", () => { if (narrow.matches) setCollapsed(false); });
     let composing = false;
     let browseScrollTop = 0;
     let wasSearching = false;
@@ -241,7 +458,7 @@ const HQYL = (() => {
       const path = `${item.group.name} / ${item.category}`;
       const title = `${item.name}\n${path}\n${item.description}`;
       const unavailable = unavailableTool(item.id);
-      return `<div class="nav-row${selected ? " active" : ""}${searchResult ? " nav-search-result" : ""}"><a class="nav-leaf${selected ? " active" : ""}" data-page="${item.id}" ${unavailable ? 'aria-disabled="true" tabindex="-1"' : `href="${item.href}"`} title="${escape(unavailable?.unavailable_reason || title)}" aria-label="${escape(`${item.name}，${path}，${unavailable ? '精简版不可用' : item.description}`)}"${selected ? ' aria-current="page"' : ""}><span class="nav-leaf-icon" aria-hidden="true">${escape(item.icon)}</span><span class="nav-leaf-copy"><strong>${escape(item.name)}</strong>${searchResult ? `<small class="nav-result-path">${escape(unavailable ? '精简版不可用' : path)}</small>` : ""}</span>${searchResult ? "" : `<span class="nav-item-tag">${escape(unavailable ? '不可用' : item.tag)}</span>`}</a><button type="button" class="nav-favorite-toggle" data-nav-favorite="${item.id}" aria-pressed="${favorite}" aria-label="${favorite ? "取消常用" : "设为常用"}：${escape(item.name)}" title="${favorite ? "取消常用" : "设为常用（最多 5 个）"}">${favorite ? "★" : "☆"}</button></div>`;
+      return `<div class="nav-row${selected ? " active" : ""}${searchResult ? " nav-search-result" : ""}"><a class="nav-leaf${selected ? " active" : ""}" data-page="${item.id}" ${unavailable ? 'aria-disabled="true" tabindex="-1"' : `href="${item.href}"`} title="${escape(unavailable?.unavailable_reason || title)}" aria-label="${escape(`${item.name}，${path}，${unavailable ? '精简版不可用' : item.description}`)}"${selected ? ' aria-current="page"' : ""}><span class="nav-leaf-icon" aria-hidden="true"></span><span class="nav-leaf-copy"><strong>${escape(item.name)}</strong>${searchResult ? `<small class="nav-result-path">${escape(unavailable ? '精简版不可用' : path)}</small>` : ""}</span>${searchResult ? "" : `<span class="nav-item-tag">${escape(unavailable ? '不可用' : item.tag)}</span>`}</a><button type="button" class="nav-favorite-toggle" data-nav-favorite="${item.id}" aria-pressed="${favorite}" aria-label="${favorite ? "取消常用" : "设为常用"}：${escape(item.name)}" title="${favorite ? "取消常用" : "设为常用（最多 5 个）"}">${icon("star", 15)}</button></div>`;
     }
     function update() {
       const focused = document.activeElement;
@@ -254,7 +471,7 @@ const HQYL = (() => {
       $("navGroups").innerHTML = SIDEBAR_GROUPS.map((group) => {
         const expanded = sidebarPreferences.expandedGroups.includes(group.id);
         const groupItems = SIDEBAR_MODULES.filter((item) => item.group.id === group.id);
-        return `<section class="nav-section"><button type="button" class="nav-group-title${current?.group.id === group.id ? " has-current" : ""}" data-nav-group="${group.id}" aria-expanded="${expanded}" aria-controls="navGroup-${group.id}"><span class="nav-icon" aria-hidden="true">${escape(group.icon)}</span><span class="nav-group-copy"><strong>${escape(group.name)}</strong></span><span class="nav-group-count" aria-label="${group.items.length} 个模块">${group.items.length}</span><span class="nav-chevron" aria-hidden="true">›</span></button><div class="nav-group-items" id="navGroup-${group.id}"${expanded ? "" : " hidden"}>${groupItems.map((item) => renderRow(item)).join("")}</div></section>`;
+        return `<section class="nav-section"><button type="button" class="nav-group-title${current?.group.id === group.id ? " has-current" : ""}" data-nav-group="${group.id}" title="${escape(group.name)}" aria-expanded="${expanded}" aria-controls="navGroup-${group.id}">${icon(group.id)}<span class="nav-group-copy"><strong>${escape(group.name)}</strong></span><span class="nav-group-count" aria-label="${group.items.length} 个模块">${group.items.length}</span><span class="nav-chevron">${icon("next", 15)}</span></button><div class="nav-group-items" id="navGroup-${group.id}"${expanded ? "" : " hidden"}>${groupItems.map((item) => renderRow(item)).join("")}</div></section>`;
       }).join("");
       $("navFavoriteList").innerHTML = sidebarPreferences.favorites.map((id) => renderRow(SIDEBAR_MODULES.find((item) => item.id === id))).join("");
       $("navFavoriteCount").textContent = `${sidebarPreferences.favorites.length} / ${SIDEBAR_FAVORITE_LIMIT}`;
@@ -319,7 +536,7 @@ const HQYL = (() => {
     });
     document.addEventListener("keydown", (event) => {
       if (!composing && !event.isComposing && event.keyCode !== 229 && !event.altKey && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
-        event.preventDefault(); search.focus(); search.select();
+        event.preventDefault(); expandSearch();
       }
     });
     sidebar.addEventListener("click", async (event) => {
@@ -327,28 +544,29 @@ const HQYL = (() => {
       if (favorite) {
         const id = favorite.dataset.navFavorite;
         const containerId = favorite.closest("#navFavoriteList, #navSearchResults, #navGroups").id;
-        const index = sidebarPreferences.favorites.indexOf(id);
-        if (index >= 0) sidebarPreferences.favorites.splice(index, 1);
-        else if (sidebarPreferences.favorites.length < SIDEBAR_FAVORITE_LIMIT) sidebarPreferences.favorites.push(id);
-        else {
-          const message = "最多固定 5 个常用模块，请先取消一个";
-          $("navAnnouncement").textContent = message; showToast(message); return;
-        }
-        saveSidebarPreferences({ type: "favorite", id, enabled: index < 0 });
-        update();
+        toggleFavorite(id);
         const nextFocus = $(containerId).querySelector(`[data-nav-favorite="${id}"]`);
         if (nextFocus?.getClientRects().length) nextFocus.focus({ preventScroll: true }); else search.focus();
-        $("navAnnouncement").textContent = index >= 0 ? "已取消常用" : "已添加到我的常用";
         return;
       }
       const group = event.target.closest("[data-nav-group]");
       if (group) {
         const id = group.dataset.navGroup;
+        const folded = sidebar.classList.contains("folded");
+        if (folded && search.value) {
+          search.value = "";
+          update();
+        }
+        setCollapsed(false);
         const index = sidebarPreferences.expandedGroups.indexOf(id);
+        if (folded && index >= 0) {
+          sidebar.querySelector(`[data-nav-group="${id}"]`).focus();
+          return;
+        }
         if (index >= 0) sidebarPreferences.expandedGroups.splice(index, 1); else sidebarPreferences.expandedGroups.push(id);
         saveSidebarPreferences({ type: "group", id, enabled: index < 0 });
         update();
-        sidebar.querySelector(`[data-nav-group="${id}"]`).focus({ preventScroll: true });
+        sidebar.querySelector(`[data-nav-group="${id}"]`).focus({ preventScroll: !folded });
         return;
       }
       if (event.target.closest(".nav-search-clear")) { clearSearch(); return; }
@@ -367,14 +585,7 @@ const HQYL = (() => {
           sidebarPreferences.expandedGroups.push(destination.group.id);
           saveSidebarPreferences({ type: "group", id: destination.group.id, enabled: true });
         }
-        // Finish native preference writes before unloading the document.
-        await sidebarNativeLoad;
-        let pendingSave;
-        do {
-          pendingSave = sidebarSaveQueue;
-          await pendingSave;
-        } while (pendingSave !== sidebarSaveQueue);
-        window.location.href = link.href;
+        await navigateTo(link.href);
       }
     });
   }
@@ -811,6 +1022,10 @@ const HQYL = (() => {
         document.querySelector("main")?.replaceChildren(notice);
         return;
       }
+      if (SIDEBAR_MODULES.some((item) => item.id === page.key)) {
+        const recent = workspaceIds("recent", true).filter((id) => id !== page.key);
+        writePreference("recent", [page.key, ...recent].slice(0, 12), true);
+      }
       if (typeof page.init === "function") await page.init(info);
       if (typeof api().get_latest_task_status === "function") {
         const latestGlobalTask = await api().get_latest_task_status();
@@ -835,10 +1050,15 @@ const HQYL = (() => {
     };
     const domReady = () => {
       renderSidebar(page.key);
+      initWorkspace(page.key);
       void renderFeatureOwner(page.key);
       initializeLogControls();
-      const preview = location.hostname === "127.0.0.1" && new URLSearchParams(location.search).has("preview");
-      if (preview && (!window.pywebview || !window.pywebview.api)) window.pywebview = { api: createPreviewApi() };
+      const preview = isPreview();
+      if (preview && (!window.pywebview || !window.pywebview.api)) {
+        window.pywebview = { api: createPreviewApi() };
+        document.querySelector(".side-channel").textContent = "预览";
+        $("updateSummary").textContent = "界面预览 · 不执行真实任务";
+      }
       start();
       if (!started) {
         window.addEventListener("pywebviewready", start, { once: true });
@@ -904,7 +1124,7 @@ const HQYL = (() => {
       const code = country || (tool === "lazada_ads_data" || tool === "lazada_bill_detail" ? "TH" : "");
       const name = { TH: "泰国", PH: "菲律宾", MY: "马来西亚", ID: "印尼", VN: "越南" }[code] || "泰国";
       const root = "C:\\Users\\Demo\\Desktop\\log";
-      const folder = { mabang_order_weight_export: "马帮出库订单重量核查", mabang_order_sku_export: "马帮订单SKU汇总", ph_cancel_refund_sync: "菲律宾取消订单同步退款", lazada_ads_data: "lz泰国广告数据", temu_activity_export: "TEMU活动报名导出", temu_financial_export: "TEMU财务报表导出", lz_warehouse_inventory: "lz各仓库存", warehouse_sales_export: "商品仓库报表导出", shopee_id_monthly_invoice: "Shopee印尼月度税票" }[tool] || "lz各仓库存";
+      const folder = { mabang_order_weight_export: "马帮出库订单重量核查", mabang_order_sku_export: "马帮订单SKU汇总", ph_cancel_refund_sync: "菲律宾取消订单同步退款", lazada_ads_data: "lz泰国广告数据", temu_fee_refund_export: "TEMU面单费与退货退款", temu_activity_export: "TEMU活动报名导出", temu_financial_export: "TEMU财务报表导出", lz_warehouse_inventory: "lz各仓库存", warehouse_sales_export: "商品仓库报表导出", shopee_id_monthly_invoice: "Shopee印尼月度税票" }[tool] || "lz各仓库存";
       const defaults = tool === "lazada_bill_detail"
         ? { output_dir: `${root}\\Lazada${name}账单明细`, screenshot_root: `${root}\\Lazada${name}账单明细截图` }
         : { output_dir: `${root}\\${folder}` };
@@ -913,7 +1133,7 @@ const HQYL = (() => {
       return { ...defaults, ...saved };
     };
     return {
-      async get_app_info() { return { ok: true, app: { name: "寰球云联自动化平台", version: "1.0.52" }, date_range: { start_date: "2026-06-01", end_date: "2026-06-23" }, settings: { output_dir: "C:\\Users\\Demo\\Desktop", vietnam_last_manifest_path: previewVietnamManifest ? previewManifestPath : "", rows_per_page: 500, update_manifest_url: "", captcha_username: "preview-user", captcha_password_configured: true, dingtalk: { app_key_configured: true, app_key_masked: "din****key", app_secret_configured: true, user_count: 1, operator_names: ["王小妹"] }, sales_group_ids: ["preview-group"], income_expense_category_ids: [], income_expense_warehouse_keys: [] }, account_state: accountState(), mabang_order_weight_export: { start_time: previousMonthEnd.slice(0, 7) + "-01 00:00:00", end_time: previousMonthEnd + " 23:59:59", output_dir: previewScopedDirs("mabang_order_weight_export").output_dir }, group_sales_report: { groups: [{ id: "preview-group", name: "示例小组" }] }, warehouse_sales_export: { month_range: { start_month: "2026-06", end_month: "2026-11" }, categories: [], warehouses: [], output_dir: previewScopedDirs("warehouse_sales_export").output_dir }, mabang_income_expense_report: { date_range: { start_date: "2026-07-01", end_date: "2026-07-31" }, categories: [{ id: "1038955", name: "lazada菲律宾", mabang_name: "lazada菲律宾" }], warehouses: [{ key: "1091307", name: "实速通", warehouse_ids: ["1091307"], mabang_names: ["莫斯科五号仓-实速通"], note: "" }, { key: "1100204", name: "印尼雅仓海外仓", warehouse_ids: ["1100204"], mabang_names: ["ID8803-雅仓海外仓"], note: "" }, { key: "1100500", name: "菲律宾雅仓海外仓", warehouse_ids: ["1100500"], mabang_names: ["PH8807-雅仓海外仓"], note: "" }, { key: "1096191", name: "马来雅仓海外仓", warehouse_ids: ["1096191"], mabang_names: ["MY8805-雅仓海外仓"], note: "" }] } }; },
+      async get_app_info() { return { ok: true, app: { name: "寰球云联自动化平台", version: "1.0.53" }, date_range: { start_date: "2026-06-01", end_date: "2026-06-23" }, settings: { output_dir: "C:\\Users\\Demo\\Desktop", vietnam_last_manifest_path: previewVietnamManifest ? previewManifestPath : "", rows_per_page: 500, update_manifest_url: "", captcha_username: "preview-user", captcha_password_configured: true, dingtalk: { app_key_configured: true, app_key_masked: "din****key", app_secret_configured: true, user_count: 1, operator_names: ["王小妹"] }, sales_group_ids: ["preview-group"], income_expense_category_ids: [], income_expense_warehouse_keys: [] }, account_state: accountState(), mabang_order_weight_export: { start_time: previousMonthEnd.slice(0, 7) + "-01 00:00:00", end_time: previousMonthEnd + " 23:59:59", output_dir: previewScopedDirs("mabang_order_weight_export").output_dir }, group_sales_report: { groups: [{ id: "preview-group", name: "示例小组" }] }, warehouse_sales_export: { month_range: { start_month: "2026-06", end_month: "2026-11" }, categories: [], warehouses: [], output_dir: previewScopedDirs("warehouse_sales_export").output_dir }, mabang_income_expense_report: { date_range: { start_date: "2026-07-01", end_date: "2026-07-31" }, categories: [{ id: "1038955", name: "lazada菲律宾", mabang_name: "lazada菲律宾" }], warehouses: [{ key: "1091307", name: "实速通", warehouse_ids: ["1091307"], mabang_names: ["莫斯科五号仓-实速通"], note: "" }, { key: "1100204", name: "印尼雅仓海外仓", warehouse_ids: ["1100204"], mabang_names: ["ID8803-雅仓海外仓"], note: "" }, { key: "1100500", name: "菲律宾雅仓海外仓", warehouse_ids: ["1100500"], mabang_names: ["PH8807-雅仓海外仓"], note: "" }, { key: "1096191", name: "马来雅仓海外仓", warehouse_ids: ["1096191"], mabang_names: ["MY8805-雅仓海外仓"], note: "" }] } }; },
       async get_latest_task_status(tool) { return tasks[tool] || { ok: false, empty: true }; },
       async get_task_status(id) { return Object.values(tasks).find((task) => task.id === id) || { ok: false, error: "任务不存在" }; },
       async get_lazada_campaign_download_info() {
@@ -939,6 +1159,27 @@ const HQYL = (() => {
         task.logs = ["[界面演示] 仅展示表格筛选流程。", "[界面演示] 未读取真实 Excel，未生成结果文件。"];
         task.created_at = new Date().toISOString();
         return task;
+      },
+      async get_balance_statistics_info() {
+        return { ok: true, preview: true };
+      },
+      async start_balance_statistics() {
+        return { ok: false, error: "界面预览不连接店铺，请在桌面端执行统计" };
+      },
+      async open_ziniao_download() {
+        return { ok: false, error: "界面预览不打开外部下载页" };
+      },
+      async get_temu_fee_refund_info() {
+        return { ok: true, output_dir: previewScopedDirs("temu_fee_refund_export").output_dir };
+      },
+      async start_temu_fee_refund_export() {
+        return { ok: false, error: "界面预览不连接店铺，请在桌面端执行导出" };
+      },
+      async get_temu_on_sale_export_info() {
+        return { ok: true, client_path: "C:\\Program Files\\Ziniao\\ziniao.exe", webdriver_path: "C:\\ziniaodriver", latest: null };
+      },
+      async start_temu_on_sale_export() {
+        return { ok: false, error: "界面预览不连接店铺，请在桌面端执行导出" };
       },
       async get_temu_activity_export_info() {
         return { ok: true, output_dir: previewScopedDirs("temu_activity_export").output_dir, business_date: "2026-11-03",
@@ -1843,6 +2084,15 @@ const HQYL = (() => {
     api,
     state,
     boot,
+    icon,
+    workspace: {
+      byHref: (href) => SIDEBAR_MODULES.find((item) => item.href === href),
+      favorites: () => [...sidebarPreferences.favorites],
+      recent: () => workspaceIds("recent", true),
+      toggleFavorite,
+      readPreference,
+      writePreference,
+    },
     activeAccount,
     vendorAccounts,
     applyAccountState,

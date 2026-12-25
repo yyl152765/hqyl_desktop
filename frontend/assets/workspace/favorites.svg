@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 74" fill="none">
+  <defs>
+    <linearGradient id="amber" x1=".25" x2=".78" y2=".96">
+      <stop stop-color="#FFF29C"/>
+      <stop offset=".46" stop-color="#FFD456"/>
+      <stop offset="1" stop-color="#FF9E13"/>
+    </linearGradient>
+    <linearGradient id="side" x1="0" y1=".4" x2=".95" y2=".67">
+      <stop stop-color="#FFAF2B"/>
+      <stop offset=".28" stop-color="#F78B0A"/>
+      <stop offset=".64" stop-color="#FFAE19"/>
+      <stop offset=".9" stop-color="#ED7408"/>
+      <stop offset="1" stop-color="#FFBC39"/>
+    </linearGradient>
+    <linearGradient id="rim" x2=".27" y2=".95">
+      <stop stop-color="#FFFFEA"/>
+      <stop offset=".65" stop-color="#FFF192"/>
+      <stop offset="1" stop-color="#FFB22B"/>
+    </linearGradient>
+    <radialGradient id="shade">
+      <stop stop-color="#EC820C" stop-opacity=".32"/>
+      <stop offset="1" stop-color="#FFAE1D" stop-opacity="0"/>
+    </radialGradient>
+    <path id="star" d="M26 4Q30-3 34 4L41 18 56 20Q64 21 58 28L47 39 50 54Q52 62 44 58L30 51 16 58Q8 62 10 54L13 39 2 28Q-4 21 4 20L19 18Z"/>
+  </defs>
+  <ellipse cx="41" cy="63" rx="34" ry="8" fill="url(#shade)" transform="rotate(-5 41 63)"/>
+  <g transform="matrix(.93 -.16 0 .94 9 11)">
+    <use href="#star" x="6" y="4" fill="url(#side)"/>
+    <use href="#star" x="3" y="2" fill="url(#side)"/>
+    <use href="#star" fill="url(#amber)" stroke="url(#rim)" stroke-width="1.5"/>
+    <path d="m7 23 13-1.9q1.6-.2 2.4-2L29 6" stroke="#FFFCEC" stroke-width="2" stroke-linecap="round" opacity=".84"/>
+    <path d="m30 26 17 13 3 15q2 8-6 4l-14-7Z" fill="#FF9C0D" opacity=".17"/>
+  </g>
+  <path fill="#FFC53F" d="m58 5 1.5 4.5L64 11l-4.5 1.5L58 17l-1.5-4.5L52 11l4.5-1.5Z"/>
+  <circle cx="10" cy="48" r="2" fill="#FFD75C"/>
+</svg>

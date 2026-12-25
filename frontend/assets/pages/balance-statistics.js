@@ -170,7 +170,8 @@
       const info = await HQYL.api().get_balance_statistics_info({ platform, ...(clientPath ? {client_path: clientPath} : {}) });
       if (!info.ok) throw new Error(info.error || "统计默认值加载失败");
       clientReady = info.client_installed !== false;
-      $("clientStatus").textContent = clientReady ? "已检测到紫鸟 V6，驱动会按店铺内核自动检查。" : "未检测到紫鸟 V6。请先下载安装，再点击重新检测；已安装可手动选择 ziniao.exe。";
+      $("clientStatus").textContent = info.preview ? "界面预览不检测紫鸟客户端。"
+        : clientReady ? "已检测到紫鸟 V6，驱动会按店铺内核自动检查。" : "未检测到紫鸟 V6。请先下载安装，再点击重新检测；已安装可手动选择 ziniao.exe。";
       $("clientStatus").title = info.client_path || "";
       $("clientSetup").classList.toggle("balance-warning", !clientReady);
       if (isTemu && (resetMonth || $("balanceMonth").value === monthBeforeRequest)) {

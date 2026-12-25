@@ -332,6 +332,27 @@
     }
   }
 
+  function initSettingsTabs() {
+    const panels = { accounts: "accountSettingsCard", dingtalk: "dingtalkPanel", captcha: "captchaPanel", general: "generalPanel" };
+    function selectPanel(name) {
+      Object.entries(panels).forEach(([key, panel]) => {
+        const selected = name === key;
+        $(panel).hidden = !selected;
+        const tab = $(key + "Tab");
+        tab.classList.toggle("active", selected);
+        tab.ariaPressed = String(selected);
+      });
+    }
+    Object.keys(panels).forEach((name) => $(name + "Tab").addEventListener("click", () => selectPanel(name)));
+    const focus = new URLSearchParams(location.search).get("focus");
+    selectPanel(Object.hasOwn(panels, focus) ? focus : "accounts");
+    if (Object.hasOwn(ACCOUNT_MANAGERS, focus)) {
+      const card = $(ACCOUNT_MANAGERS[focus].card);
+      card.classList.add("highlighted");
+      card.scrollIntoView({ block: "nearest" });
+    }
+  }
+
   const page = {
     key: "settings",
     title: "设置",
@@ -369,8 +390,7 @@
       $("chooseDirBtn").addEventListener("click", chooseOutputDir);
       $("checkUpdateBtn").addEventListener("click", checkForUpdates);
       $("downloadUpdateBtn").addEventListener("click", startUpdateDownload);
-      const focus = new URLSearchParams(location.search).get("focus");
-      if (ACCOUNT_MANAGERS[focus]) window.setTimeout(() => $(ACCOUNT_MANAGERS[focus].card).scrollIntoView({ behavior: "smooth", block: "center" }), 100);
+      initSettingsTabs();
     },
   };
 

@@ -5,35 +5,62 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>工作台</title>
     <link rel="icon" type="image/png" href="../assets/logo.png" />
-    <link rel="stylesheet" href="../assets/app.css?v=20260728-dashboard" />
+    <link rel="stylesheet" href="../assets/app.css?v=20261225" />
+    <link rel="stylesheet" href="../assets/pages/dashboard.css?v=20261225" />
   </head>
   <body>
     <div class="app-shell">
       <aside id="appSidebar" class="sidebar"></aside>
       <main class="main dashboard-main">
-        <header class="page-header dashboard-header">
-          <div><div class="page-kicker">寰球云联 / 自动化工作台</div><h1>业务工具</h1><p>选择需要运行的流程。</p></div>
-          <div class="dashboard-account-summary"><span>已绑定账号</span><strong id="boundAccountCount">0</strong></div>
-        </header>
+        <section class="workspace-summary" aria-label="工作台概览">
+          <button class="summary-card" type="button" data-scope="all" aria-pressed="true">
+            <span>全部工具</span><strong id="toolCount">—</strong>
+            <img src="../assets/workspace/tools.svg" alt="" />
+          </button>
+          <button class="summary-card" type="button" data-scope="favorites" aria-pressed="false">
+            <span>我的常用</span><strong><span id="favoriteCount">—</span><small> / 5</small></strong>
+            <img src="../assets/workspace/favorites.svg" alt="" />
+          </button>
+          <button class="summary-card" type="button" data-scope="recent" aria-pressed="false">
+            <span>最近打开</span><strong id="recentCount">—</strong>
+            <img src="../assets/workspace/recent.svg" alt="" />
+          </button>
+          <a class="summary-card" href="settings.html" title="管理绑定账号">
+            <span>已绑定账号</span><strong id="boundAccountCount">—</strong>
+            <img src="../assets/workspace/accounts.svg" alt="" />
+          </a>
+        </section>
 
+        <header class="page-header dashboard-header">
+          <h1 id="toolHeading">工具中心</h1>
+          <div class="dashboard-actions">
+            <label class="dashboard-search"><span class="sr-only">搜索工具</span><input id="toolSearch" type="search" placeholder="搜索工具名称或用途" autocomplete="off" /></label>
+            <div class="dashboard-views" role="group" aria-label="显示方式">
+              <button type="button" data-view="grid" aria-label="卡片视图" title="卡片视图" aria-pressed="true"></button>
+              <button type="button" data-view="list" aria-label="列表视图" title="列表视图" aria-pressed="false"></button>
+            </div>
+          </div>
+        </header>
         <section class="dashboard-toolbar" aria-label="工具筛选">
           <div class="dashboard-tabs" id="vendorTabs">
-            <button class="dashboard-tab active" type="button" data-vendor="all">全部</button>
+            <button class="dashboard-tab" type="button" data-vendor="all" aria-pressed="true">全部</button>
             <button class="dashboard-tab" type="button" data-vendor="local">通用工具</button>
-            <button class="dashboard-tab" type="button" data-vendor="mabang">马帮</button>
-            <button class="dashboard-tab" type="button" data-vendor="ziniao">紫鸟</button>
+            <button class="dashboard-tab" type="button" data-vendor="mabang">马帮 ERP</button>
+            <button class="dashboard-tab" type="button" data-vendor="ziniao">紫鸟浏览器</button>
             <button class="dashboard-tab" type="button" data-vendor="bigseller">BigSeller</button>
             <button class="dashboard-tab" type="button" data-vendor="echotik">EchoTik</button>
           </div>
-          <label class="dashboard-search"><span class="sr-only">搜索工具</span><input id="toolSearch" type="search" placeholder="搜索工具" autocomplete="off" /></label>
+          <span id="resultCount" role="status"></span>
         </section>
-
-        <section id="toolGroups" class="dashboard-groups" aria-live="polite"></section>
-        <div id="toolEmpty" class="dashboard-empty" hidden>没有找到匹配的工具</div>
+        <section id="toolGroups" class="dashboard-groups" aria-labelledby="toolHeading"></section>
+        <div id="toolEmpty" class="dashboard-empty" hidden>
+          <h2 id="emptyTitle"></h2><p id="emptyHint"></p>
+          <button id="resetTools" type="button" class="secondary">查看全部工具</button>
+        </div>
       </main>
     </div>
     <div id="toast" class="toast hidden"></div>
-    <script src="../assets/common.js?v=20261015-local-excel"></script>
-    <script src="../assets/pages/dashboard.js?v=20261015-local-excel"></script>
+    <script src="../assets/common.js?v=20261225"></script>
+    <script src="../assets/pages/dashboard.js?v=20261225"></script>
   </body>
 </html>
