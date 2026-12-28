@@ -11,6 +11,107 @@
   let loadSequence = 0;
   let loadError = "";
 
+  function updatePeriodSummary() {
+    const monthly = !$("groupMonthPicker").hidden;
+    const count = monthly ? $("groupMonths").querySelectorAll(":checked").length : $("groupDateRanges").childElementCount;
+    const label = monthly ? `已选 ${count} 个月` : `${count} 个时段`;
+    const groupCount = selectedGroupIds().length;
+    $("groupPeriodSummary").textContent = count && groupCount
+      ? `${label} × ${groupCount} 个分类，预计导出 ${count * groupCount} 份 CSV 和 1 份 Excel。`
+      : monthly ? `${label}，每月按自然月单独统计。` : "包含开始和结束日期。添加多个时段时，日期不能重叠。";
+  }
+
+  function setMonthly(monthly) {
+    $("groupDateRanges").hidden = $("groupDateRanges").disabled = monthly;
+    $("groupMonthPicker").hidden = $("groupMonthPicker").disabled = !monthly;
+    $("groupAddPeriod").hidden = monthly;
+    for (const [button, active] of [[$("groupDateMode"), !monthly], [$("groupMonthMode"), monthly]]) {
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-pressed", String(active));
+    }
+    updatePeriodSummary();
+  }
+
+  function setupPeriods(dates) {
+    const ranges = $("groupDateRanges");
+    $("groupStartDate").value = dates.start_date || "";
+    $("groupEndDate").value = dates.end_date || "";
+    $("groupYear").value = dates.start_date?.slice(0, 4) || new Date().getFullYear();
+    $("groupDateMode").addEventListener("click", () => setMonthly(false));
+    $("groupMonthMode").addEventListener("click", () => setMonthly(true));
+    $("groupAddPeriod").addEventListener("click", () => {
+      const row = ranges.firstElementChild.cloneNode(true);
+      row.querySelectorAll("input").forEach((input) => {
+        input.removeAttribute("id");
+        input.value = "";
+      });
+      ranges.append(row);
+      row.querySelector("input").focus();
+      updatePeriodSummary();
+    });
+    ranges.addEventListener("click", (event) => {
+      if (!event.target.matches("button") || ranges.childElementCount === 1) return;
+      event.target.closest(".period-row").remove();
+      const [start, end] = ranges.firstElementChild.querySelectorAll("input");
+      start.id = "groupStartDate";
+      end.id = "groupEndDate";
+      updatePeriodSummary();
+    });
+    const months = $("groupMonths");
+    for (let month = 1; month <= 12; month++) {
+      const label = document.createElement("label");
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.value = String(month).padStart(2, "0");
+      label.append(input, `${month}月`);
+      months.append(label);
+    }
+    months.addEventListener("change", updatePeriodSummary);
+    for (const [button, checked] of [[$("groupFullYear"), true], [$("groupClearMonths"), false]]) {
+      button.addEventListener("click", () => {
+        months.querySelectorAll("input").forEach((input) => { input.checked = checked; });
+        updatePeriodSummary();
+      });
+    }
+  }
+
+  function periodPayload() {
+    if (!$("groupMonthPicker").hidden) {
+      const year = $("groupYear").value;
+      if (!/^[1-9]\d{3}$/.test(year)) {
+        $("groupYear").focus();
+        throw new Error("请输入四位年份");
+      }
+      const periods = Array.from($("groupMonths").querySelectorAll(":checked"), ({ value: month }) => ({
+        start_date: `${year}-${month}-01`,
+        end_date: new Date(Date.UTC(Number(year), Number(month), 0)).toISOString().slice(0, 10),
+      }));
+      if (!periods.length) {
+        $("groupFullYear").focus();
+        throw new Error("请至少选择一个月份");
+      }
+      return { periods };
+    }
+    const periods = Array.from($("groupDateRanges").children, (row, index) => {
+      const [start, end] = row.querySelectorAll("input");
+      if (!start.value || !end.value) {
+        (!start.value ? start : end).focus();
+        throw new Error(`请填写第 ${index + 1} 个时段的开始和结束日期`);
+      }
+      if (start.value > end.value) {
+        end.focus();
+        throw new Error(`第 ${index + 1} 个时段的开始日期不能晚于结束日期`);
+      }
+      return { start_date: start.value, end_date: end.value };
+    });
+    periods.sort((a, b) => a.start_date.localeCompare(b.start_date));
+    if (periods.some((item, index) => index && item.start_date <= periods[index - 1].end_date)) {
+      $("groupStartDate").focus();
+      throw new Error("付款时段不能重叠，请检查起止日期");
+    }
+    return periods.length === 1 ? periods[0] : { periods };
+  }
+
   function selectedGroupIds() {
     return groups.filter((group) => selectedIds.has(group.id)).map((group) => group.id);
   }
@@ -25,11 +126,13 @@
     $("skuCount").textContent = String(count);
     $("groupSelectionSummary").textContent = `共 ${groups.length} 个分类 · 当前显示 ${visibleGroups().length} 个 · 已选 ${count} 个`;
     $("clearGroupsBtn").disabled = running || loading || !count;
+    updatePeriodSummary();
   }
 
   function updateControls() {
     const unavailable = running || loading || !groups.length;
     $("groupRunBtn").disabled = unavailable;
+    $("groupPeriods").disabled = running;
     $("groupOutputDir").disabled = running;
     $("groupChooseOutputBtn").disabled = running;
     $("reloadGroupsBtn").disabled = running || loading;
@@ -108,6 +211,13 @@
       HQYL.showToast("请选择至少一个自定义分类");
       return;
     }
+    let periodSelection;
+    try {
+      periodSelection = periodPayload();
+    } catch (error) {
+      HQYL.showToast(error.message);
+      return;
+    }
     const outputRoot = $("groupOutputDir").value.trim();
     if (!outputRoot) {
       HQYL.showToast("请输入输出目录");
@@ -118,8 +228,7 @@
       HQYL.appendLog("准备启动菲律宾各组商品销量报表导出");
       const task = await HQYL.api().start_group_sales_report({
         account_id: account.id,
-        start_date: $("groupStartDate").value,
-        end_date: $("groupEndDate").value,
+        ...periodSelection,
         output_dir: outputRoot,
         group_ids: selectedGroupIds(),
       });
@@ -146,8 +255,7 @@
       const settings = info.settings || {};
       const dates = info.date_range || {};
       $("groupOutputDir").value = settings.output_dir || "D:\\报表\\";
-      $("groupStartDate").value = dates.start_date || "";
-      $("groupEndDate").value = dates.end_date || "";
+      setupPeriods(dates);
       // 每次进入报表都从空选择开始，不沿用配置文件里上一次运行保存的分类。
       selectedIds = new Set();
       accountId = HQYL.activeAccount("mabang")?.id || "";
@@ -189,6 +297,7 @@
     },
     resetResult() {
       updateGroupCount();
+      $("groupSalesWarning").hidden = true;
       $("groupOpenOutputBtn").disabled = true;
       outputFile = "";
       resultOutputDir = "";
@@ -200,6 +309,18 @@
       // Restored results must never replace the user's next export root.
       resultOutputDir = result.output_dir || "";
       $("outputFile").textContent = outputFile || "未生成";
+      const notices = [];
+      if (result.is_complete === false) {
+        notices.push(result.completion_message || `有 ${result.failed_count} 项导出失败。`);
+        if (outputFile) notices.push("请查看 Excel 中的「时段汇总」。");
+      } else if (outputFile && result.period_count && result.csv_file_count) {
+        $("statusText").textContent = `已导出 ${result.period_count} 个时段 · ${result.csv_file_count} 份 CSV · 1 份 Excel`;
+      }
+      if (result.warning_count > 0) {
+        notices.push(`有 ${result.warning_count} 行商品未匹配到 NCM，销量明细已保留。请查看「商品资料待核对」。`);
+      }
+      $("groupSalesWarning").hidden = !notices.length;
+      $("groupSalesWarning").textContent = notices.join(" ");
       $("groupOpenOutputBtn").disabled = !outputFile && !resultOutputDir;
     },
   };

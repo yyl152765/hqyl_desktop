@@ -69,6 +69,28 @@ class GroupSalesBridgeTests(unittest.TestCase):
         self.assertEqual(output["output_root"], str(self.output_root))
         self.assertEqual(self.bridge.tasks.start.call_args.kwargs["context"]["output_root"], str(self.output_root))
 
+    def test_batch_keeps_ordered_periods_and_reports_partial_delivery(self) -> None:
+        periods = [
+            {"start_date": "2026-12-01", "end_date": "2026-12-31"},
+            {"start_date": "2026-01-01", "end_date": "2026-01-31"},
+        ]
+        with patch("backend.services.group_sales_report.get_group_options", return_value=self.options):
+            task = self.bridge.start_group_sales_report({
+                "account_id": "a", "group_ids": ["new-category"], "periods": periods,
+            })
+        self.assertTrue(task["ok"], task)
+        partial = GroupSalesReportResult(
+            12, 1, 1, self.output_root / "partial.xlsx", self.output_root,
+            period_count=2, warning_count=3, failed_count=1,
+        )
+        with patch("backend.app_bridge.run_group_sales_report", return_value=partial) as run:
+            result = self.bridge.tasks.start.call_args.args[1](Mock())
+        self.assertEqual([period.start.month for period in run.call_args.args[0].periods], [1, 12])
+        self.assertFalse(result["is_complete"])
+        self.assertEqual((result["period_count"], result["csv_file_count"], result["warning_count"]), (2, 1, 3))
+        self.assertIn("1 项失败", result["completion_message"])
+        self.assertEqual(result["output_file"], str(partial.output_file))
+
     def test_missing_directory_uses_saved_root_and_invalid_directory_is_not_saved(self) -> None:
         payload = {
             "account_id": "a", "group_ids": ["new-category"],

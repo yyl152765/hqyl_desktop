@@ -253,6 +253,7 @@ def modern_download_product_sales_report_csv(
     report_type: str | None = None,
     platform_or_shop: str | None = None,
     fields: Sequence[str] | None = None,
+    allow_deleted_ncm_gap: bool = False,
 ) -> MabangExportFile:
     session = _session(client)
     filters = modern_filters_from_legacy_form(form_data, report_type=report_type, platform_or_shop=platform_or_shop)
@@ -260,10 +261,11 @@ def modern_download_product_sales_report_csv(
     rows, total, snapshot = _fetch_report_rows(
         session, filters, context="新版商品销量报表导出", sort_by_quantity=not income_only,
     )
+    ncm_gaps = []
     if rows and not income_only:
         from backend.core.mabang_sales_metadata import enrich_ncm
 
-        enrich_ncm(client, rows)
+        ncm_gaps = enrich_ncm(client, rows, allow_deleted=allow_deleted_ncm_gap and filters["reportType"] == "countryReports")
     if income_only:
         stream = StringIO(newline="")
         writer = csv.writer(stream, lineterminator="\n")
@@ -289,6 +291,7 @@ def modern_download_product_sales_report_csv(
             "updateDateStr": _safe_text(snapshot[0]) if snapshot else "",
             "total": total,
             "source": "modern-product-sale-reports",
+            "ncm_gaps": ncm_gaps,
         },
     )
 

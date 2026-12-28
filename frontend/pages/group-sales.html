@@ -6,6 +6,7 @@
     <title>菲律宾各组销量报表</title>
     <link rel="icon" type="image/png" href="../assets/logo.png" />
     <link rel="stylesheet" href="../assets/app.css?v=20260623-log-panel" />
+    <link rel="stylesheet" href="../assets/pages/group-sales.css?v=20261228-periods" />
   </head>
   <body>
     <div class="app-shell">
@@ -21,18 +22,43 @@
           <article class="overview-card"><span>商品行数</span><strong id="recordCount">0</strong><small>任务完成后更新</small></article>
           <article class="overview-card file-card"><span>输出文件</span><strong id="outputFile">未生成</strong><small id="statusText">等待任务启动</small></article>
         </section>
+        <div id="groupSalesWarning" role="alert" hidden></div>
         <section class="layout-grid">
           <form id="groupSalesForm" class="surface form-surface">
-            <div class="section-head"><div><h2>菲律宾各组销量报表</h2><p>选择自定义分类和付款时间范围后，导出 CSV 明细并生成汇总 Excel。</p></div><span class="section-badge">菲律宾 Shopee</span></div>
+            <div class="section-head"><div><h2>菲律宾各组销量报表</h2><p>按付款时段和分类分别导出 CSV，所有明细汇入一份 Excel。</p></div><span class="section-badge">菲律宾 Shopee</span></div>
             <div class="flow-account-bar">
               <span class="flow-account-icon">M</span><span class="flow-account-copy"><small>本次运行账号</small><strong data-active-account-name data-vendor="mabang">尚未绑定马帮账号</strong></span>
               <a class="account-link-button" href="settings.html?focus=mabang">管理账号</a>
             </div>
             <div class="form-grid">
-              <label><span>开始日期</span><input id="groupStartDate" type="date" /></label>
-              <label><span>结束日期</span><input id="groupEndDate" type="date" /></label>
+              <fieldset id="groupPeriods" class="group-field" aria-label="付款时段">
+                <div class="period-bar">
+                  <div class="task-tabs" role="group" aria-label="选择付款时段方式">
+                    <button id="groupDateMode" type="button" class="task-tab active" aria-pressed="true" aria-controls="groupDateRanges">自定义日期</button>
+                    <button id="groupMonthMode" type="button" class="task-tab" aria-pressed="false" aria-controls="groupMonthPicker">按月批量</button>
+                  </div>
+                  <button id="groupAddPeriod" type="button" class="secondary compact-btn">＋ 添加时段</button>
+                </div>
+                <fieldset id="groupDateRanges" aria-label="日期范围">
+                  <div class="period-row">
+                    <label><span>开始日期</span><input id="groupStartDate" type="date" /></label>
+                    <label><span>结束日期</span><input id="groupEndDate" type="date" /></label>
+                    <button type="button" class="secondary compact-btn">删除</button>
+                  </div>
+                </fieldset>
+                <fieldset id="groupMonthPicker" aria-label="按月选择" hidden disabled>
+                  <div class="period-bar">
+                    <label for="groupYear">年份</label>
+                    <input id="groupYear" type="number" min="1000" max="9999" />
+                    <button id="groupFullYear" type="button" class="secondary compact-btn">选择全年</button>
+                    <button id="groupClearMonths" type="button" class="secondary compact-btn">清空月份</button>
+                  </div>
+                  <div id="groupMonths" role="group" aria-label="月份"></div>
+                </fieldset>
+                <small id="groupPeriodSummary" class="form-note" role="status"></small>
+              </fieldset>
               <label class="group-field"><span>输出目录</span><div class="input-action"><input id="groupOutputDir" type="text" placeholder="D:\报表\" autocomplete="off" /><button id="groupChooseOutputBtn" class="secondary" type="button">选择</button></div></label>
-              <small class="group-field form-note">支持手动输入，目录不存在时自动创建。每次导出会在此目录下创建独立的报表文件夹。</small>
+              <small class="group-field form-note">可输入或选择目录。每次导出会自动创建一个独立文件夹。</small>
               <div class="group-field developer-panel">
                 <div class="developer-panel-head">
                   <div><strong id="salesGroupLabel">自定义分类</strong><small id="groupSelectionSummary" role="status" aria-live="polite">准备加载分类</small></div>
@@ -45,7 +71,7 @@
                 </div>
                 <div id="salesGroupSelect" class="developer-checklist" role="group" aria-labelledby="salesGroupLabel"></div>
               </div>
-              <small class="group-field form-note">显示当前马帮账号可见的全部自定义分类，可直接勾选多个；搜索不会清除已选项。进入页面默认不勾选任何分类，也不会恢复上次运行的选择，请手动勾选后再导出。</small>
+              <small class="group-field form-note">分类可多选，搜索会保留勾选项。每次进入页面需重新选择分类。</small>
             </div>
             <div class="actions">
               <button id="groupRunBtn" class="primary" type="submit">导出销量报表</button>
@@ -66,6 +92,6 @@
     </div>
     <div id="toast" class="toast hidden"></div>
     <script src="../assets/common.js?v=20261109-group-default-none"></script>
-    <script src="../assets/pages/group-sales.js?v=20261110-output-root"></script>
+    <script src="../assets/pages/group-sales.js?v=20261228-periods"></script>
   </body>
 </html>

@@ -144,6 +144,7 @@ class MabangClient:
         self._modern_sales_report_available = None
         self._modern_report_session = None
         self._sales_stock_referer = None
+        self._sales_ncm_cache = {}
         login_page = self.client.get(self._url(LOGIN_PAGE_PATH))
         if login_page.status_code == 403:
             raise MabangLoginError("entry_forbidden")
@@ -240,6 +241,7 @@ class MabangClient:
         referer: str | None = None,
         fields: Sequence[str] | None = None,
         init_rows_per_page: int = DEFAULT_SALES_REPORT_EXPORT_INIT_ROWS_PER_PAGE,
+        allow_deleted_ncm_gap: bool = False,
     ) -> MabangExportFile:
         """Download Mabang sales report CSV.
 
@@ -259,6 +261,7 @@ class MabangClient:
                     report_type=normalized_report_type,
                     platform_or_shop=platform_or_shop,
                     fields=fields,
+                    allow_deleted_ncm_gap=allow_deleted_ncm_gap,
                 )
             except MabangApiError:
                 raise

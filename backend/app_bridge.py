@@ -208,7 +208,7 @@ from backend.update_service import (
 )
 
 
-APP_VERSION = "1.0.53"
+APP_VERSION = "1.0.54"
 APP_NAME = "寰球云联自动化平台"
 
 
@@ -1531,6 +1531,14 @@ class AppBridge:
                 "record_count": result.record_count,
                 "group_count": result.group_count,
                 "csv_file_count": result.csv_file_count,
+                "period_count": result.period_count,
+                "warning_count": result.warning_count,
+                "failed_count": result.failed_count,
+                "is_complete": result.failed_count == 0,
+                "completion_message": (
+                    f"已导出 {result.csv_file_count} 份 CSV，{result.failed_count} 项失败。"
+                    if result.failed_count else ""
+                ),
                 "output_file": str(result.output_file),
                 "output_dir": str(result.output_dir),
                 "output_root": str(job.output_dir),

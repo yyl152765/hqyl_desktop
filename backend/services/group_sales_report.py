@@ -3,15 +3,19 @@ from __future__ import annotations
 import copy
 import csv
 import re
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal, DecimalException, InvalidOperation
 from io import StringIO
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+import httpx
 from bs4 import BeautifulSoup
 from openpyxl import Workbook
+from openpyxl.cell import WriteOnlyCell
+from openpyxl.styles import Font, PatternFill
+from openpyxl.utils import get_column_letter
 
 from backend.config_store import ensure_output_directory
 from backend.core.mabang_client import MabangApiError, MabangClient
@@ -117,6 +121,16 @@ class SalesGroup:
 
 
 @dataclass(frozen=True)
+class SalesPeriod:
+    start: date
+    end: date
+
+    @property
+    def label(self) -> str:
+        return f"{self.start:%Y%m%d}_{self.end:%Y%m%d}"
+
+
+@dataclass(frozen=True)
 class GroupSalesReportQuery:
     username: str
     password: str
@@ -124,6 +138,7 @@ class GroupSalesReportQuery:
     start_date: str
     end_date: str
     output_dir: Path
+    periods: tuple[SalesPeriod, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -133,6 +148,25 @@ class GroupSalesReportResult:
     csv_file_count: int
     output_file: Path
     output_dir: Path
+    period_count: int = 1
+    warning_count: int = 0
+    failed_count: int = 0
+
+
+TOTAL_FIELDS = ("销售数量", "收入-订单金额", "退款金额", "毛利")
+EXCEL_DATA_ROWS = 1_048_575
+
+
+@dataclass
+class GroupExport:
+    period: SalesPeriod
+    group: SalesGroup
+    path: Path | None = None
+    error: str = ""
+    modern: bool = False
+    gaps: list[tuple[str, int, str]] = field(default_factory=list)
+    row_count: int = 0
+    totals: dict[str, Decimal] = field(default_factory=lambda: dict.fromkeys(TOTAL_FIELDS, Decimal(0)))
 
 
 def safe_text(value: object) -> str:
@@ -176,25 +210,45 @@ def get_group_options(username: str | None = None, password: str | None = None) 
     return [{"id": group.id, "name": group.name, "shop_label_id": group.shop_label_id} for group in groups]
 
 
+def _parse_periods(payload: dict[str, Any]) -> tuple[SalesPeriod, ...]:
+    if "periods" in payload and ("start_date" in payload or "end_date" in payload):
+        raise ValueError("单个日期范围与多时段不能同时提交")
+    items = payload.get("periods", [payload])
+    if not isinstance(items, list) or not items:
+        raise ValueError("请至少选择一个付款时段")
+    periods = []
+    for index, item in enumerate(items, 1):
+        if not isinstance(item, dict):
+            raise ValueError(f"第 {index} 个时段格式无效")
+        dates = []
+        for key, name in (("start_date", "开始日期"), ("end_date", "结束日期")):
+            text = safe_text(item.get(key))
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+                raise ValueError(f"第 {index} 个时段的{name}格式必须是 YYYY-MM-DD")
+            try:
+                dates.append(date.fromisoformat(text))
+            except ValueError:
+                raise ValueError(f"第 {index} 个时段的{name}无效") from None
+        start, end = dates
+        if start > end:
+            raise ValueError(f"第 {index} 个时段的开始日期不能晚于结束日期")
+        periods.append(SalesPeriod(start, end))
+    periods.sort(key=lambda period: period.start)
+    if any(left.end >= right.start for left, right in zip(periods, periods[1:])):
+        raise ValueError("付款时段不能重叠，请检查起止日期")
+    return tuple(periods)
+
+
 def validate_group_sales_payload(payload: dict[str, Any]) -> GroupSalesReportQuery:
     username = safe_text(payload.get("username"))
     password = safe_text(payload.get("password"))
-    start_date = safe_text(payload.get("start_date"))
-    end_date = safe_text(payload.get("end_date"))
     output_dir_text = safe_text(payload.get("output_dir"))
 
     if not username:
         raise ValueError("请输入马帮账号")
     if not password:
         raise ValueError("请输入马帮密码")
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", start_date):
-        raise ValueError("开始日期格式必须是 YYYY-MM-DD")
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", end_date):
-        raise ValueError("结束日期格式必须是 YYYY-MM-DD")
-    start_at = datetime.strptime(start_date, "%Y-%m-%d")
-    end_at = datetime.strptime(end_date, "%Y-%m-%d")
-    if start_at > end_at:
-        raise ValueError("开始日期不能晚于结束日期")
+    periods = _parse_periods(payload)
     if not output_dir_text:
         raise ValueError("请输入输出目录")
 
@@ -217,9 +271,10 @@ def validate_group_sales_payload(payload: dict[str, Any]) -> GroupSalesReportQue
         username=username,
         password=password,
         groups=selected_groups,
-        start_date=start_date,
-        end_date=end_date,
+        start_date=periods[0].start.isoformat(),
+        end_date=periods[-1].end.isoformat(),
         output_dir=output_dir,
+        periods=periods,
     )
 
 
@@ -227,9 +282,8 @@ def run_group_sales_report(
     job: GroupSalesReportQuery,
     progress: ProgressCallback | None = None,
 ) -> GroupSalesReportResult:
-    start_date = datetime.strptime(job.start_date, "%Y-%m-%d").date()
-    end_date = datetime.strptime(job.end_date, "%Y-%m-%d").date()
-    period_label = f"{start_date:%Y%m%d}_{end_date:%Y%m%d}"
+    periods = job.periods or _parse_periods({"start_date": job.start_date, "end_date": job.end_date})
+    period_label = f"{periods[0].start:%Y%m%d}_{periods[-1].end:%Y%m%d}"
     run_name = f"菲律宾各组商品销量报表_{period_label}_{datetime.now():%H%M%S}"
     run_dir = job.output_dir / run_name
     suffix = 1
@@ -242,23 +296,42 @@ def run_group_sales_report(
             run_dir = job.output_dir / f"{run_name}_{suffix}"
 
     _emit(progress, f"输出目录: {run_dir}")
-    _emit(progress, "正在登录马帮...")
+    groups = _distinct_groups(job.groups)
+    parts = [GroupExport(period, group) for period in periods for group in groups]
+    _emit(progress, f"正在登录马帮，共 {len(periods)} 个付款时段 × {len(groups)} 个分类")
     with MabangClient(BASE_URL, timeout_seconds=300, verify_ssl=False) as client:
         client.login(job.username, job.password)
-        for index, group in enumerate(job.groups, start=1):
-            _emit(progress, f"[{index}/{len(job.groups)}] 开始导出 {group.name}")
-            export_group_csv(client, run_dir, group, period_label, start_date, end_date, progress)
+        for index, part in enumerate(parts, 1):
+            period = part.period
+            label = f"[{index}/{len(parts)}] {period.start} 至 {period.end} · {part.group.name}"
+            _emit(progress, f"{label} 开始导出")
+            try:
+                part.path = export_group_csv(client, run_dir, part.group, period.label, period.start, period.end,
+                                             progress, part=part)
+            except (MabangApiError, httpx.HTTPError) as exc:
+                # A classic download error may contain a signed URL. Keep it out of the log and workbook.
+                message = str(exc) if isinstance(exc, MabangApiError) else f"马帮请求失败（{type(exc).__name__}）"
+                if len(periods) == 1:
+                    raise MabangApiError(f"{label} {message}") from None
+                part.error = message
+                _emit(progress, f"{label} 失败，{message}")
 
-    _emit(progress, "正在生成汇总工作簿...")
-    summary_path = build_summary_workbook(run_dir, job.groups, period_label, start_date, end_date)
-    record_count = count_csv_data_rows(run_dir, job.groups, period_label)
-    _emit(progress, f"汇总完成: {summary_path}")
+    failed = sum(part.path is None for part in parts)
+    warnings = sum(len(part.gaps) for part in parts)
+    _emit(progress, "正在生成汇总工作簿…")
+    summary_path = build_summary_workbook(run_dir, parts, period_label, multiple=len(periods) > 1)
+    if warnings:
+        _emit(progress, f"已保留 {warnings} 行已删除商品的销量明细，NCM 留空，详见「商品资料待核对」。")
+    _emit(progress, f"工作簿已生成，成功 {len(parts) - failed} 项，失败 {failed} 项。文件保存在 {summary_path}")
     return GroupSalesReportResult(
-        record_count=record_count,
-        group_count=len(job.groups),
-        csv_file_count=len(job.groups),
+        record_count=sum(part.row_count for part in parts),
+        group_count=len(groups),
+        csv_file_count=len(parts) - failed,
         output_file=summary_path,
         output_dir=run_dir,
+        period_count=len(periods),
+        warning_count=warnings,
+        failed_count=failed,
     )
 
 
@@ -339,7 +412,9 @@ def row_dict_from_csv(header: list[str], row: list[str]) -> dict[str, str]:
     return {name: row[index] if index < len(row) else "" for index, name in enumerate(adjusted)}
 
 
-def read_complete_sales_csv(content: bytes, context: str, *, allow_missing: tuple[str, ...] = ()) -> list[dict[str, str]]:
+def read_complete_sales_csv(
+    content: bytes, context: str, *, allow_missing: tuple[str, ...] = (), classic_footer: bool = True,
+) -> list[dict[str, str]]:
     """Validate the source schema before normalization can fill derived columns."""
     from backend.core.mabang_sales_report_classic import decimal_cell
 
@@ -354,7 +429,7 @@ def read_complete_sales_csv(content: bytes, context: str, *, allow_missing: tupl
     for index, raw in enumerate(reader, start=2):
         if not raw or not any(cell.strip() for cell in raw):
             continue
-        if raw[0].strip() in {"合计", "总计", "total"}:
+        if classic_footer and raw[0].strip() in {"合计", "总计", "total"}:
             continue
         adjusted = adjusted_header_for_row(header, raw)
         if len(adjusted) != len(raw):
@@ -449,6 +524,8 @@ def export_group_csv(
     start_date,
     end_date,
     progress: ProgressCallback | None = None,
+    *,
+    part: GroupExport | None = None,
 ) -> Path:
     output_path = output_dir / f"{safe_filename(group.name)}_{period_label}.csv"
     context = f"{group.name}_{period_label}"
@@ -459,11 +536,15 @@ def export_group_csv(
         form_data=form_data,
         report_type="countryReports",
         platform_or_shop="country",
+        allow_deleted_ncm_gap=part is not None,
     )
     content = export_file.content
     validate_sales_csv(content, context)
-    rows = read_complete_sales_csv(content, context)
-    if export_file.metadata.get("source") != "modern-product-sale-reports":
+    modern = export_file.metadata.get("source") == "modern-product-sale-reports"
+    rows = read_complete_sales_csv(content, context, classic_footer=not modern)
+    if modern and len(rows) != export_file.metadata.get("total", len(rows)):
+        raise MabangApiError(f"{context} 销量明细行数与马帮返回总数不一致")
+    if not modern:
         from backend.core.mabang_sales_report_classic import verify_csv_rows
 
         note = verify_csv_rows(client, rows, url=REPORT_URL, params=REPORT_PARAMS,
@@ -475,6 +556,16 @@ def export_group_csv(
     expected_days = (end_date - start_date).days + 1
     content = normalize_sales_csv(content, expected_days)
     validate_sales_csv(content, f"{context}_normalized")
+    if part is not None:
+        part.modern = modern
+        part.totals = {
+            col: sum((parse_required_decimal(row[col], col, context) for row in rows), Decimal(0))
+            for col in TOTAL_FIELDS
+        }
+        part.gaps = export_file.metadata.get("ncm_gaps", [])
+        part.row_count = len(rows)
+        if part.gaps:
+            _emit(progress, f"{group.name} 有 {len(part.gaps)} 行已删除商品未匹配到 NCM，保留销量和金额。")
     output_path.write_bytes(content)
     _emit(progress, f"{group.name} CSV 已生成: {output_path.name}")
     return output_path
@@ -495,7 +586,7 @@ def convert_cell(value: str, column_name: str):
         return None
     if column_name in TEXT_COLUMNS:
         return value
-    normalized = value.replace(",", "")
+    normalized = value.strip().replace(",", "")
     if re.fullmatch(r"-?\d+", normalized):
         try:
             return int(normalized)
@@ -509,73 +600,145 @@ def convert_cell(value: str, column_name: str):
     return value
 
 
+def _distinct_groups(groups: Iterable[SalesGroup]) -> list[SalesGroup]:
+    """Keep different category IDs separate even on a case-insensitive filesystem."""
+    used = set()
+    result = []
+    for group in groups:
+        name = group.name
+        suffix = 1
+        while safe_filename(name).casefold() in used:
+            suffix += 1
+            name = f"{group.name} ({group.id})" if suffix == 2 else f"{group.name} ({group.id}-{suffix})"
+        used.add(safe_filename(name).casefold())
+        result.append(SalesGroup(name, group.id))
+    return result
+
+
 def safe_sheet_name(name: str, used_names: set[str]) -> str:
-    cleaned = re.sub(r"[\[\]:*?/\\]", "_", name).strip() or "Sheet"
-    base = cleaned[:31]
+    cleaned = re.sub(r"[\[\]:*?/\\]", "_", name).strip(" '") or "Sheet"
+    base = cleaned[:31].rstrip("'")
     candidate = base
     index = 1
-    while candidate in used_names:
+    while candidate.casefold() in used_names:
         suffix = f"_{index}"
         candidate = f"{base[:31 - len(suffix)]}{suffix}"
         index += 1
-    used_names.add(candidate)
+    used_names.add(candidate.casefold())
     return candidate
 
 
+def _sheet(workbook, name, used_names, header, freeze="B2"):
+    sheet = workbook.create_sheet(safe_sheet_name(name, used_names))
+    sheet.freeze_panes = freeze
+    widths = {"开始日期": 14, "结束日期": 14, "分类": 26, "SKU": 24, "主SKU": 24, "商品中文名": 34,
+              "商品英文名": 34, "item_id": 24, "创建时间": 22, "原因": 42, "失败原因": 56, "分类 ID": 16}
+    cells = []
+    for index, title in enumerate(header, 1):
+        sheet.column_dimensions[get_column_letter(index)].width = widths.get(title, 18)
+        cell = WriteOnlyCell(sheet, value=title)
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="20557D")
+        cells.append(cell)
+    sheet.append(cells)
+    return sheet
+
+
+def _append_row(sheet, values):
+    # Literal names and identifiers from ERP must not turn into formulas.
+    for index, value in enumerate(values):
+        if isinstance(value, str) and value.startswith("="):
+            cell = WriteOnlyCell(sheet, value=value)
+            cell.data_type = "s"
+            values[index] = cell
+    sheet.append(values)
+
+
 def append_csv_sheet(workbook: Workbook, path: Path, sheet_name: str, used_names: set[str]) -> None:
-    worksheet = workbook.create_sheet(safe_sheet_name(sheet_name, used_names))
-    text = csv_text_for_workbook(path)
-    reader = csv.reader(StringIO(text))
-    try:
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream)
         header = next(reader)
-    except StopIteration:
-        return
-    header = [cell.lstrip("\ufeff") if index == 0 else cell for index, cell in enumerate(header)]
-    worksheet.append(header)
-    for row in reader:
-        values = [convert_cell(cell, header[index] if index < len(header) else "") for index, cell in enumerate(row)]
-        worksheet.append(values)
+        sheet = _sheet(workbook, sheet_name, used_names, header)
+        for row in reader:
+            _append_row(sheet, [convert_cell(cell, title) for title, cell in zip(header, row, strict=True)])
+
+
+def _append_group_periods(workbook, group, parts, used_names):
+    header = ["开始日期", "结束日期", *TARGET_SALES_HEADERS]
+    last_column = get_column_letter(len(header))
+    sheet = _sheet(workbook, group.name, used_names, header, "D2")
+    written = 0
+    for part in parts:
+        prefix = [part.period.start.isoformat(), part.period.end.isoformat()]
+        count = 0
+        with part.path.open(encoding="utf-8-sig", newline="") as stream:
+            reader = csv.reader(stream)
+            if next(reader) != TARGET_SALES_HEADERS:
+                raise MabangApiError(f"{part.path.name} 汇总时表头不一致")
+            for row in reader:
+                if not part.modern and row[0].strip() in {"合计", "总计", "total"}:
+                    continue
+                if written == EXCEL_DATA_ROWS:
+                    sheet.auto_filter.ref = f"A1:{last_column}{written + 1}"
+                    sheet = _sheet(workbook, group.name, used_names, header, "D2")
+                    written = 0
+                values = [convert_cell(value, title) for title, value in zip(TARGET_SALES_HEADERS, row, strict=True)]
+                _append_row(sheet, prefix + values)
+                written += 1
+                count += 1
+        if count != part.row_count:
+            raise MabangApiError(f"{part.path.name} 汇总时明细行数不一致")
+    sheet.auto_filter.ref = f"A1:{last_column}{written + 1}"
 
 
 def build_summary_workbook(
-    output_dir: Path,
-    groups: Iterable[SalesGroup],
-    period_label: str,
-    start_date,
-    end_date,
+    output_dir: Path, parts: list[GroupExport], period_label: str, *, multiple: bool,
 ) -> Path:
-    summary_path = output_dir / f"菲律宾各组销量汇总_{start_date:%Y%m%d}_{end_date:%Y%m%d}.xlsx"
-    workbook = Workbook(write_only=False)
-    default_sheet = workbook.active
-    workbook.remove(default_sheet)
-    used_names: set[str] = set()
+    failed = sum(part.path is None for part in parts)
+    suffix = "_未完整" if failed else ""
+    summary_path = output_dir / f"菲律宾各组销量汇总_{period_label}{suffix}.xlsx"
+    workbook = Workbook(write_only=True)
+    used: set[str] = set()
+    review = "商品资料待核对"
+    needs_review = any(part.gaps for part in parts)
+    if needs_review:
+        used.add(review.casefold())
+    if multiple:
+        header = ["开始日期", "结束日期", "分类", "分类 ID", "导出状态", "商品行数", *TOTAL_FIELDS, "NCM 待核对", "失败原因"]
+        summary = _sheet(workbook, "时段汇总", used, header, "D2")
+        for part in parts:
+            status = "失败" if part.path is None else ("已导出" if part.row_count else "无数据")
+            # Blank failed amounts are deliberately distinct from verified zero sales.
+            metrics = [part.row_count, *part.totals.values(), len(part.gaps)] if part.path else [None] * (len(TOTAL_FIELDS) + 2)
+            _append_row(summary, [part.period.start.isoformat(), part.period.end.isoformat(), part.group.name,
+                                  part.group.id, status, *metrics, part.error])
+        summary.auto_filter.ref = f"A1:{get_column_letter(len(header))}{len(parts) + 1}"
 
-    for group in groups:
-        csv_path = output_dir / f"{safe_filename(group.name)}_{period_label}.csv"
-        if not csv_path.exists():
-            raise FileNotFoundError(f"汇总缺少 CSV 文件: {csv_path}")
-        append_csv_sheet(workbook, csv_path, group.name, used_names)
+    by_group: dict[SalesGroup, list[GroupExport]] = {}
+    for part in parts:
+        if part.path:
+            by_group.setdefault(part.group, []).append(part)
+    for group, exports in by_group.items():
+        if multiple:
+            _append_group_periods(workbook, group, exports, used)
+        else:
+            append_csv_sheet(workbook, exports[0].path, group.name, used)
 
-    workbook.save(summary_path)
-    workbook.close()
+    if needs_review:
+        used.remove(review.casefold())
+        sheet = _sheet(workbook, review, used, ["开始日期", "结束日期", "分类", "分类 ID", "SKU", "原商品 ID", "原因"], "D2")
+        for part in parts:
+            for sku, stock_id, reason in part.gaps:
+                _append_row(sheet, [part.period.start.isoformat(), part.period.end.isoformat(), part.group.name,
+                                    part.group.id, sku, str(stock_id), reason])
+    temporary = summary_path.with_suffix(".xlsx.tmp")
+    try:
+        workbook.save(temporary)
+        temporary.replace(summary_path)
+    finally:
+        workbook.close()
+        temporary.unlink(missing_ok=True)
     return summary_path
-
-
-def count_csv_data_rows(output_dir: Path, groups: Iterable[SalesGroup], period_label: str) -> int:
-    total = 0
-    for group in groups:
-        csv_path = output_dir / f"{safe_filename(group.name)}_{period_label}.csv"
-        text = csv_text_for_workbook(csv_path)
-        reader = csv.reader(StringIO(text))
-        try:
-            next(reader)
-        except StopIteration:
-            continue
-        for row in reader:
-            sku = (row[0] if row else "").lstrip("\ufeff").strip()
-            if sku and sku != "合计":
-                total += 1
-    return total
 
 
 def safe_filename(value: str) -> str:

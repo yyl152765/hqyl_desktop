@@ -1,4 +1,4 @@
-"""Category selection checks in a real browser, with an offline desktop bridge."""
+"""Period and category selection in a real browser, with an offline desktop bridge."""
 
 from __future__ import annotations
 
@@ -53,6 +53,7 @@ class GroupSalesFrontendTests(unittest.TestCase):
         html = re.sub(r'<link[^>]+>', "", html)
         self.page.set_content(html)
         self.page.add_style_tag(path=str(FRONTEND / "assets/app.css"))
+        self.page.add_style_tag(path=str(FRONTEND / "assets/pages/group-sales.css"))
         self.page.evaluate("""({groups, savedIds, outputDir, latestTask}) => {
           window.fixtureGroups = groups;
           window.submitted = [];
@@ -105,6 +106,119 @@ class GroupSalesFrontendTests(unittest.TestCase):
 
     def selected(self):
         return self.page.locator('#salesGroupSelect input:checked').evaluate_all("nodes => nodes.map(n => n.value)")
+
+    def test_full_year_leap_day_and_non_consecutive_months(self) -> None:
+        self.open_page()
+        self.page.locator("#salesGroupSelect input").first.check()
+        self.page.locator("#salesGroupSelect input").last.check()
+        self.page.locator("#groupMonthMode").click()
+        expect(self.page.locator("#groupStartDate")).to_be_hidden()
+        expect(self.page.locator("#groupYear")).to_have_value("2026")
+        self.page.locator("#groupRunBtn").click()
+        expect(self.page.locator("#toast")).to_have_text("请至少选择一个月份")
+        self.page.locator("#groupYear").fill("2024")
+        self.page.locator("#groupFullYear").click()
+        expect(self.page.locator("#groupMonths input:checked")).to_have_count(12)
+        expect(self.page.locator("#groupPeriodSummary")).to_contain_text("24 份 CSV")
+        self.page.locator("#groupRunBtn").click()
+        self.page.wait_for_function("submitted.length === 1")
+        payload = self.page.evaluate("submitted[0]")
+        self.assertNotIn("start_date", payload)
+        self.assertNotIn("end_date", payload)
+        self.assertEqual(payload["group_ids"], ["1057656", "new"])
+        self.assertEqual(payload["periods"], [
+            {"start_date": f"2024-{month:02d}-01", "end_date": f"2024-{month:02d}-{days}"}
+            for month, days in enumerate([31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31], 1)
+        ])
+        self.page.locator("#groupClearMonths").click()
+        expect(self.page.locator("#groupMonths input:checked")).to_have_count(0)
+        self.page.locator("#groupYear").fill("2026")
+        self.page.locator('#groupMonths input[value="12"]').check()
+        self.page.locator('#groupMonths input[value="02"]').check()
+        self.page.locator("#groupRunBtn").click()
+        self.page.wait_for_function("submitted.length === 2")
+        self.assertEqual(self.page.evaluate("submitted[1].periods"), [
+            {"start_date": "2026-02-01", "end_date": "2026-02-28"},
+            {"start_date": "2026-12-01", "end_date": "2026-12-31"},
+        ])
+        self.assertEqual(self.errors, [])
+
+    def test_custom_ranges_validate_inclusive_dates_and_keep_single_contract(self) -> None:
+        self.open_page()
+        self.page.locator("#salesGroupSelect input").first.check()
+        self.page.locator("#groupAddPeriod").click()
+        other = self.page.locator(".period-row").last
+        self.page.locator("#groupRunBtn").click()
+        expect(self.page.locator("#toast")).to_contain_text("请填写第 2 个时段")
+        other.locator("input").first.fill("2026-09-20")
+        other.locator("input").last.fill("2026-09-19")
+        self.page.locator("#groupRunBtn").click()
+        expect(self.page.locator("#toast")).to_contain_text("开始日期不能晚于结束日期")
+        other.locator("input").last.fill("2026-09-22")
+        self.page.locator("#groupRunBtn").click()
+        expect(self.page.locator("#toast")).to_contain_text("不能重叠")
+        self.assertEqual(self.page.evaluate("submitted.length"), 0)
+        other.locator("input").first.fill("2025-12-31")
+        other.locator("input").last.fill("2026-01-01")
+        self.page.locator("#groupMonthMode").click()
+        self.page.locator("#groupYear").fill("2")
+        self.page.locator("#groupDateMode").click()
+        self.page.locator("#groupRunBtn").click()
+        self.page.wait_for_function("submitted.length === 1")
+        self.assertEqual(self.page.evaluate("submitted[0].periods"), [
+            {"start_date": "2025-12-31", "end_date": "2026-01-01"},
+            {"start_date": "2026-09-01", "end_date": "2026-09-20"},
+        ])
+        self.page.locator(".period-row button").first.click()
+        expect(self.page.locator("#groupStartDate")).to_have_value("2025-12-31")
+        expect(self.page.locator(".period-row button")).to_be_hidden()
+        self.page.locator("#groupRunBtn").click()
+        self.page.wait_for_function("submitted.length === 2")
+        payload = self.page.evaluate("submitted[1]")
+        self.assertNotIn("periods", payload)
+        self.assertEqual(payload["start_date"], "2025-12-31")
+        self.assertEqual(payload["end_date"], "2026-01-01")
+        self.assertEqual(self.errors, [])
+
+    def test_start_and_running_lock_dates_and_results_show_warnings(self) -> None:
+        self.open_page()
+        self.page.locator("#salesGroupSelect input").first.check()
+        self.page.locator("#groupMonthMode").click()
+        self.page.locator("#groupFullYear").click()
+        self.page.evaluate("""() => {
+          pywebview.api.start_group_sales_report = () => new Promise(resolve => { window.finishStart = resolve; });
+          window.lastExportTask = {ok: true, id: 'r1', tool: 'group_sales', status: 'running', logs: []};
+        }""")
+        self.page.locator("#groupRunBtn").click()
+        expect(self.page.locator("#groupYear")).to_be_disabled()
+        expect(self.page.locator("#groupDateMode")).to_be_disabled()
+        self.page.evaluate("finishStart(lastExportTask)")
+        expect(self.page.locator("#taskBadge")).to_have_text("运行中")
+        expect(self.page.locator("#groupMonths input").first).to_be_disabled()
+        expect(self.page.locator("#groupFullYear")).to_be_disabled()
+        self.page.evaluate("""() => {
+          Object.assign(lastExportTask, {status: 'failed', result: {
+            is_complete: false, completion_message: '1 项导出失败', failed_count: 1, warning_count: 3,
+            output_file: 'D:/summary.xlsx', csv_file_count: 11, period_count: 12,
+          }});
+        }""")
+        expect(self.page.locator("#statusText")).to_have_text("1 项导出失败")
+        expect(self.page.locator("#groupSalesWarning")).to_contain_text("时段汇总")
+        expect(self.page.locator("#groupSalesWarning")).to_contain_text("3 行商品")
+        expect(self.page.locator("#groupSalesWarning")).to_contain_text("商品资料待核对")
+        expect(self.page.locator("#groupOpenOutputBtn")).to_be_enabled()
+        expect(self.page.locator("#groupYear")).to_be_enabled()
+        self.page.evaluate("""HQYL.state.page.applyResult({
+            output_file: 'D:/full.xlsx', csv_file_count: 12, period_count: 12, warning_count: 0
+        })""")
+        expect(self.page.locator("#groupSalesWarning")).to_be_hidden()
+        expect(self.page.locator("#statusText")).to_contain_text("12 份 CSV")
+        self.page.locator("#groupDateMode").click()
+        self.page.evaluate("HQYL.state.page.setRunning(true)")
+        expect(self.page.locator("#groupStartDate")).to_be_disabled()
+        expect(self.page.locator("#groupEndDate")).to_be_disabled()
+        expect(self.page.locator("#groupAddPeriod")).to_be_disabled()
+        self.assertEqual(self.errors, [])
 
     def test_search_preserves_selection_and_submits_hidden_selected_categories(self) -> None:
         self.open_page()

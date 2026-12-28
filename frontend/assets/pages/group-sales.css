@@ -1,0 +1,87 @@
+#groupPeriods,
+#groupPeriods fieldset {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+#groupPeriods .period-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+#groupPeriods .task-tabs {
+  margin: 0 auto 0 0;
+}
+
+.period-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+  align-items: end;
+  gap: 8px;
+}
+
+.period-row:only-child {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.period-row:only-child button {
+  display: none;
+}
+
+.period-row button {
+  height: 38px;
+  color: var(--red);
+}
+
+#groupYear {
+  width: 96px;
+  height: 32px;
+  margin-right: auto;
+}
+
+#groupMonths {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 6px;
+}
+
+#groupMonths label {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
+  border: 1px solid var(--separator);
+  border-radius: var(--radius-sm);
+  font-size: 0.8125rem;
+  cursor: pointer;
+}
+
+#groupMonths label:has(:checked) {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: var(--purple-border);
+  font-weight: 600;
+}
+
+#groupSalesWarning {
+  margin-bottom: 16px;
+  padding: 12px 16px;
+  border: 1px solid var(--amber-border);
+  border-radius: var(--radius-md);
+  color: var(--amber);
+  background: var(--amber-soft);
+  font-size: 0.8125rem;
+}
+
+@media (max-width: 520px) {
+  #groupMonths { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .period-row, .period-row:only-child { grid-template-columns: minmax(0, 1fr); }
+}
