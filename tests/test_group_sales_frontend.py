@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 try:
@@ -40,9 +41,10 @@ class GroupSalesFrontendTests(unittest.TestCase):
         cls.addClassCleanup(cls.browser.close)
 
     def setUp(self) -> None:
-        self.context = self.browser.new_context(viewport={"width": 1280, "height": 900})
+        self.context = self.browser.new_context(viewport={"width": 1280, "height": 900}, timezone_id="UTC")
         self.addCleanup(self.context.close)
         self.page = self.context.new_page()
+        self.page.clock.set_fixed_time(datetime(2026, 12, 31, tzinfo=timezone.utc))
         self.page.set_default_timeout(5000)
         self.errors = []
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
@@ -125,6 +127,7 @@ class GroupSalesFrontendTests(unittest.TestCase):
         payload = self.page.evaluate("submitted[0]")
         self.assertNotIn("start_date", payload)
         self.assertNotIn("end_date", payload)
+        self.assertEqual(payload["period_mode"], "monthly")
         self.assertEqual(payload["group_ids"], ["1057656", "new"])
         self.assertEqual(payload["periods"], [
             {"start_date": f"2024-{month:02d}-01", "end_date": f"2024-{month:02d}-{days}"}
@@ -140,6 +143,85 @@ class GroupSalesFrontendTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate("submitted[1].periods"), [
             {"start_date": "2026-02-01", "end_date": "2026-02-28"},
             {"start_date": "2026-12-01", "end_date": "2026-12-31"},
+        ])
+        self.assertEqual(self.errors, [])
+
+    def test_full_year_uses_beijing_cutoff_and_refreshes_at_submit(self) -> None:
+        self.page.clock.set_fixed_time(datetime(2026, 12, 27, 16, tzinfo=timezone.utc))
+        self.open_page()
+        self.page.locator("#salesGroupSelect input").first.check()
+        self.page.locator("#groupMonthMode").click()
+        self.page.locator("#groupFullYear").click()
+        note = self.page.locator("#groupMonthNote")
+        expect(note).to_be_visible()
+        expect(note).to_contain_text("2026-12-28")
+        expect(note).to_contain_text("日均销量按 28 天计算")
+        self.page.locator("#groupRunBtn").click()
+        self.page.wait_for_function("submitted.length === 1")
+        periods = self.page.evaluate("submitted[0].periods")
+        self.assertEqual(len(periods), 12)
+        self.assertEqual(periods[-2]["end_date"], "2026-11-30")
+        self.assertEqual(periods[-1], {"start_date": "2026-12-01", "end_date": "2026-12-28"})
+        self.page.clock.set_fixed_time(datetime(2026, 12, 28, 16, tzinfo=timezone.utc))
+        self.page.locator("#groupRunBtn").click()
+        self.page.wait_for_function("submitted.length === 2")
+        self.assertEqual(self.page.evaluate("submitted[1].periods.at(-1).end_date"), "2026-12-29")
+        expect(note).to_contain_text("日均销量按 29 天计算")
+        self.assertEqual(self.errors, [])
+
+    def test_midyear_full_year_follows_year_changes_until_month_is_toggled(self) -> None:
+        self.page.clock.set_fixed_time(datetime(2026, 6, 18, tzinfo=timezone.utc))
+        self.open_page()
+        self.page.locator("#salesGroupSelect input").first.check()
+        self.page.locator("#groupMonthMode").click()
+        self.page.locator("#groupFullYear").click()
+        selected = self.page.locator("#groupMonths input:checked")
+        year = self.page.locator("#groupYear")
+        expect(selected).to_have_count(6)
+        expect(self.page.locator("#groupMonths input:disabled")).to_have_count(6)
+        expect(self.page.locator("#groupPeriodSummary")).to_contain_text("6 份 CSV")
+        year.fill("2025")
+        expect(selected).to_have_count(12)
+        expect(self.page.locator("#groupMonthNote")).to_be_hidden()
+        year.fill("2026")
+        expect(selected).to_have_count(6)
+        self.page.locator("#groupRunBtn").click()
+        self.page.wait_for_function("submitted.length === 1")
+        periods = self.page.evaluate("submitted[0].periods")
+        self.assertEqual(len(periods), 6)
+        self.assertEqual(periods[-1]["end_date"], "2026-06-18")
+        self.page.locator("#groupMonths input").first.uncheck()
+        year.fill("2025")
+        expect(selected).to_have_count(5)
+        year.fill("2027")
+        expect(self.page.locator("#groupFullYear")).to_be_disabled()
+        expect(self.page.locator("#groupMonths input:disabled")).to_have_count(12)
+        self.page.locator("#groupRunBtn").click()
+        expect(self.page.locator("#toast")).to_contain_text("未来年份")
+        self.assertEqual(self.page.evaluate("submitted.length"), 1)
+        self.assertEqual(self.errors, [])
+
+    def test_beijing_new_year_defaults_to_current_year_and_single_day(self) -> None:
+        self.page.clock.set_fixed_time(datetime(2026, 12, 31, 16, tzinfo=timezone.utc))
+        self.open_page()
+        self.page.locator("#salesGroupSelect input").first.check()
+        self.page.locator("#groupMonthMode").click()
+        expect(self.page.locator("#groupYear")).to_have_value("2027")
+        expect(self.page.locator("#groupMonths input:disabled")).to_have_count(11)
+        self.page.locator("#groupMonths input").first.check()
+        expect(self.page.locator("#groupMonthNote")).to_contain_text("日均销量按 1 天计算")
+        self.page.locator("#groupRunBtn").click()
+        self.page.wait_for_function("submitted.length === 1")
+        payload = self.page.evaluate("submitted[0]")
+        self.assertEqual(payload["period_mode"], "monthly")
+        self.assertEqual(payload["periods"], [{"start_date": "2027-01-01", "end_date": "2027-01-01"}])
+        self.page.locator("#groupFullYear").click()
+        self.page.clock.set_fixed_time(datetime(2027, 1, 31, 16, tzinfo=timezone.utc))
+        self.page.locator("#groupRunBtn").click()
+        self.page.wait_for_function("submitted.length === 2")
+        self.assertEqual(self.page.evaluate("submitted[1].periods"), [
+            {"start_date": "2027-01-01", "end_date": "2027-01-31"},
+            {"start_date": "2027-02-01", "end_date": "2027-02-01"},
         ])
         self.assertEqual(self.errors, [])
 
@@ -165,6 +247,7 @@ class GroupSalesFrontendTests(unittest.TestCase):
         self.page.locator("#groupDateMode").click()
         self.page.locator("#groupRunBtn").click()
         self.page.wait_for_function("submitted.length === 1")
+        self.assertNotIn("period_mode", self.page.evaluate("submitted[0]"))
         self.assertEqual(self.page.evaluate("submitted[0].periods"), [
             {"start_date": "2025-12-31", "end_date": "2026-01-01"},
             {"start_date": "2026-09-01", "end_date": "2026-09-20"},
@@ -176,6 +259,7 @@ class GroupSalesFrontendTests(unittest.TestCase):
         self.page.wait_for_function("submitted.length === 2")
         payload = self.page.evaluate("submitted[1]")
         self.assertNotIn("periods", payload)
+        self.assertNotIn("period_mode", payload)
         self.assertEqual(payload["start_date"], "2025-12-31")
         self.assertEqual(payload["end_date"], "2026-01-01")
         self.assertEqual(self.errors, [])

@@ -4,7 +4,7 @@ import copy
 import csv
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, DecimalException, InvalidOperation
 from io import StringIO
 from pathlib import Path
@@ -210,9 +210,18 @@ def get_group_options(username: str | None = None, password: str | None = None) 
     return [{"id": group.id, "name": group.name, "shop_label_id": group.shop_label_id} for group in groups]
 
 
+def _report_today() -> date:
+    return datetime.now(timezone(timedelta(hours=8))).date()
+
+
 def _parse_periods(payload: dict[str, Any]) -> tuple[SalesPeriod, ...]:
     if "periods" in payload and ("start_date" in payload or "end_date" in payload):
         raise ValueError("单个日期范围与多时段不能同时提交")
+    mode = payload.get("period_mode", "custom")
+    if mode not in ("custom", "monthly"):
+        raise ValueError("未知的付款时段选择方式")
+    # Freeze the cutoff once for the entire batch, even if the export runs past midnight.
+    cutoff = _report_today() if mode == "monthly" else None
     items = payload.get("periods", [payload])
     if not isinstance(items, list) or not items:
         raise ValueError("请至少选择一个付款时段")
@@ -232,7 +241,15 @@ def _parse_periods(payload: dict[str, Any]) -> tuple[SalesPeriod, ...]:
         start, end = dates
         if start > end:
             raise ValueError(f"第 {index} 个时段的开始日期不能晚于结束日期")
+        if cutoff is not None:
+            if start.day != 1 or (start.year, start.month) != (end.year, end.month):
+                raise ValueError(f"第 {index} 个按月时段必须从月初开始且不能跨月")
+            if start > cutoff:
+                continue
+            end = min(end, cutoff)
         periods.append(SalesPeriod(start, end))
+    if not periods:
+        raise ValueError("所选月份尚未开始，请选择本月或之前的月份")
     periods.sort(key=lambda period: period.start)
     if any(left.end >= right.start for left, right in zip(periods, periods[1:])):
         raise ValueError("付款时段不能重叠，请检查起止日期")

@@ -10,6 +10,30 @@
   let accountId = "";
   let loadSequence = 0;
   let loadError = "";
+  let wholeYear = false;
+
+  function beijingToday() {
+    return new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  }
+
+  function refreshMonths() {
+    const today = beijingToday();
+    const [currentYear, month, day] = today.split("-");
+    const year = $("groupYear").value;
+    const valid = /^[1-9]\d{3}$/.test(year);
+    const error = !valid ? "请输入四位年份" : year > currentYear ? "未来年份暂无销量，请选择今年或往年" : "";
+    $("groupFullYear").disabled = Boolean(error);
+    for (const input of $("groupMonths").querySelectorAll("input")) {
+      input.disabled = Boolean(error) || (year === currentYear && input.value > month);
+      if (wholeYear) input.checked = !input.disabled;
+      else if (valid && input.disabled) input.checked = false;
+    }
+    const note = $("groupMonthNote");
+    note.hidden = !error && year < currentYear;
+    note.textContent = error || `${Number(month)} 月截至 ${today}（北京时间），日均销量按 ${Number(day)} 天计算。`;
+    updatePeriodSummary();
+    return { year, today, error };
+  }
 
   function updatePeriodSummary() {
     const monthly = !$("groupMonthPicker").hidden;
@@ -29,14 +53,16 @@
       button.classList.toggle("active", active);
       button.setAttribute("aria-pressed", String(active));
     }
-    updatePeriodSummary();
+    if (monthly) refreshMonths();
+    else updatePeriodSummary();
   }
 
   function setupPeriods(dates) {
     const ranges = $("groupDateRanges");
     $("groupStartDate").value = dates.start_date || "";
     $("groupEndDate").value = dates.end_date || "";
-    $("groupYear").value = dates.start_date?.slice(0, 4) || new Date().getFullYear();
+    $("groupYear").value = beijingToday().slice(0, 4);
+    $("groupYear").addEventListener("input", refreshMonths);
     $("groupDateMode").addEventListener("click", () => setMonthly(false));
     $("groupMonthMode").addEventListener("click", () => setMonthly(true));
     $("groupAddPeriod").addEventListener("click", () => {
@@ -66,31 +92,39 @@
       label.append(input, `${month}月`);
       months.append(label);
     }
-    months.addEventListener("change", updatePeriodSummary);
-    for (const [button, checked] of [[$("groupFullYear"), true], [$("groupClearMonths"), false]]) {
-      button.addEventListener("click", () => {
-        months.querySelectorAll("input").forEach((input) => { input.checked = checked; });
-        updatePeriodSummary();
-      });
-    }
+    months.addEventListener("change", () => {
+      wholeYear = false;
+      refreshMonths();
+    });
+    $("groupFullYear").addEventListener("click", () => {
+      wholeYear = true;
+      refreshMonths();
+    });
+    $("groupClearMonths").addEventListener("click", () => {
+      wholeYear = false;
+      months.querySelectorAll("input").forEach((input) => { input.checked = false; });
+      refreshMonths();
+    });
   }
 
   function periodPayload() {
     if (!$("groupMonthPicker").hidden) {
-      const year = $("groupYear").value;
-      if (!/^[1-9]\d{3}$/.test(year)) {
+      // 页面可能跨日或跨月停留，启动时重新计算可选月份和本月截止日。
+      const { year, today, error } = refreshMonths();
+      if (error) {
         $("groupYear").focus();
-        throw new Error("请输入四位年份");
+        throw new Error(error);
       }
       const periods = Array.from($("groupMonths").querySelectorAll(":checked"), ({ value: month }) => ({
         start_date: `${year}-${month}-01`,
-        end_date: new Date(Date.UTC(Number(year), Number(month), 0)).toISOString().slice(0, 10),
+        end_date: today.startsWith(`${year}-${month}-`) ? today
+          : new Date(Date.UTC(Number(year), Number(month), 0)).toISOString().slice(0, 10),
       }));
       if (!periods.length) {
         $("groupFullYear").focus();
         throw new Error("请至少选择一个月份");
       }
-      return { periods };
+      return { period_mode: "monthly", periods };
     }
     const periods = Array.from($("groupDateRanges").children, (row, index) => {
       const [start, end] = row.querySelectorAll("input");

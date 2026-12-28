@@ -2,6 +2,7 @@
 import csv
 from calendar import monthrange
 from contextlib import closing
+from datetime import date
 from unittest.mock import patch
 
 import httpx
@@ -29,10 +30,13 @@ def modern_export(rows):
     return MabangExportFile("sales.csv", "csv", "", sales_csv(rows), {"source": "modern-product-sale-reports"})
 
 
-def run_export(root, periods, download, names=("甲组",), pages=None):
+def run_export(root, periods, download, names=("甲组",), pages=None, *, monthly=False):
     options = [{"id": str(i), "name": name} for i, name in enumerate(names, 1)]
+    data = payload(root, periods, [g["id"] for g in options])
+    if monthly:
+        data["period_mode"] = "monthly"
     with patch.object(group, "get_group_options", return_value=options):
-        job = group.validate_group_sales_payload(payload(root, periods, [g["id"] for g in options]))
+        job = group.validate_group_sales_payload(data)
     with patch.object(group, "MabangClient") as factory:
         client = factory.return_value.__enter__.return_value
         client.download_product_sales_report_csv.side_effect = download
@@ -58,6 +62,39 @@ def test_ambiguous_single_and_multiple_periods_are_rejected(tmp_path):
     with patch.object(group, "get_group_options") as lookup, pytest.raises(ValueError):
         group.validate_group_sales_payload({**payload(tmp_path, [JAN]), **JAN})
     lookup.assert_not_called()
+
+
+def test_monthly_cutoff_controls_request_dates_and_daily_sales_in_both_outputs(tmp_path):
+    months = [period("2026-11-01", "2026-11-30"), period("2026-12-01", "2026-12-31")]
+    ends = []
+
+    def download(*, form_data, **kwargs):
+        ends.append(form_data["timeEnd"])
+        return modern_export([sales_row(quantity="280")])
+
+    with patch.object(group, "_report_today", return_value=date(2026, 12, 28)):
+        result = run_export(tmp_path, months, download, monthly=True)
+    assert ends == ["2026-11-30 23:59:59", "2026-12-28 23:59:59"]
+    assert "20261101_20261228" in result.output_file.name
+    csv_path, = result.output_dir.glob("*_20261201_20261228.csv")
+    with csv_path.open(encoding="utf-8-sig", newline="") as stream:
+        assert float(next(csv.DictReader(stream))["平均单天销量"]) == 10
+    with closing(load_workbook(result.output_file, read_only=True)) as book:
+        header, *rows = book["甲组"].values
+        assert [r[1] for r in rows] == ["2026-11-30", "2026-12-28"]
+        assert [r[header.index("平均单天销量")] for r in rows] == [9.33, 10]
+
+
+def test_monthly_cutoff_skips_future_months_but_leaves_custom_ranges_unchanged():
+    months = [period(f"2024-{m:02}-01", f"2024-{m:02}-{monthrange(2024, m)[1]}") for m in range(1, 13)]
+    with patch.object(group, "_report_today", return_value=date(2024, 3, 1)):
+        parsed = group._parse_periods({"period_mode": "monthly", "periods": months})
+        assert [p.end for p in parsed] == [date(2024, 1, 31), date(2024, 2, 29), date(2024, 3, 1)]
+        assert parsed[-1].start == parsed[-1].end
+        assert group._parse_periods({"periods": months})[-1].end == date(2024, 12, 31)
+        assert group._parse_periods(months[2])[0].end == date(2024, 3, 31)
+        with pytest.raises(ValueError, match="尚未开始"):
+            group._parse_periods({"period_mode": "monthly", "periods": months[3:]})
 
 
 def test_full_leap_year_uses_each_month_once_per_group(tmp_path):

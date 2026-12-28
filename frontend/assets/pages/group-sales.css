@@ -71,6 +71,17 @@
   font-weight: 600;
 }
 
+#groupMonths label:has(input[disabled]) {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+#groupMonthNote {
+  color: var(--accent-text);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
 #groupSalesWarning {
   margin-bottom: 16px;
   padding: 12px 16px;

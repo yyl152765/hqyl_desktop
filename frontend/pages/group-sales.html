@@ -6,7 +6,7 @@
     <title>菲律宾各组销量报表</title>
     <link rel="icon" type="image/png" href="../assets/logo.png" />
     <link rel="stylesheet" href="../assets/app.css?v=20260623-log-panel" />
-    <link rel="stylesheet" href="../assets/pages/group-sales.css?v=20261228-periods" />
+    <link rel="stylesheet" href="../assets/pages/group-sales.css?v=20261228-month-cutoff" />
   </head>
   <body>
     <div class="app-shell">
@@ -54,6 +54,7 @@
                     <button id="groupClearMonths" type="button" class="secondary compact-btn">清空月份</button>
                   </div>
                   <div id="groupMonths" role="group" aria-label="月份"></div>
+                  <small id="groupMonthNote" role="status" hidden></small>
                 </fieldset>
                 <small id="groupPeriodSummary" class="form-note" role="status"></small>
               </fieldset>
@@ -92,6 +93,6 @@
     </div>
     <div id="toast" class="toast hidden"></div>
     <script src="../assets/common.js?v=20261109-group-default-none"></script>
-    <script src="../assets/pages/group-sales.js?v=20261228-periods"></script>
+    <script src="../assets/pages/group-sales.js?v=20261228-month-cutoff"></script>
   </body>
 </html>
