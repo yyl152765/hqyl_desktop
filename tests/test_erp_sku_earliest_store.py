@@ -214,8 +214,18 @@ class RepositoryTests(unittest.TestCase):
         self.assertEqual(normalize_metric(None), "create_time")
         self.assertEqual(normalize_metric(" VIEWS "), "views")
         self.assertEqual(normalize_metric("sales"), "sales")
+        self.assertEqual(normalize_metric(" ONLINE_LINK_COUNT "), "online_link_count")
         with self.assertRaises(ValueError):
             normalize_metric("revenue")
+        online_sql = sql_for_metric("online_link_count", "contains")
+        self.assertIn("item_status IN ('NORMAL', 'SOLD_OUT')", online_sql)
+        self.assertIn("item_archived IS NOT TRUE", online_sql)
+        self.assertIn("model_archived IS NOT TRUE", online_sql)
+        self.assertIn("s.archived IS NOT TRUE", online_sql)
+        self.assertIn("DISTINCT ON (input_sku, shop_id, item_id)", online_sql)
+        self.assertNotIn("shopee_item_extra_info", online_sql)
+        self.assertNotIn("'UNLIST'", online_sql)
+        self.assertNotIn("'BANNED'", online_sql)
         views_sql = sql_for_metric("views")
         sales_sql = sql_for_metric("sales")
         self.assertIn("LEFT JOIN biz_shopee.shopee_item_extra_info x", views_sql)
@@ -522,8 +532,65 @@ class ServiceRunTests(unittest.TestCase):
         self.assertEqual(cp_rows["A"]["item_views"], 0)
         detail = book["ERP浏览量对标明细"]
         self.assertEqual((detail["M1"].value, detail["N1"].value, detail["Y1"].value), ("单商品浏览量", "单商品销量", "指标采集时间"))
-        self.assertEqual((detail["M2"].value, detail["N2"].value), (0, 2))
+        self.assertEqual(detail["M2"].value, 0)
+        self.assertEqual(detail["N2"].value, 2)
         self.assertEqual(detail.auto_filter.ref, "A1:AA3")
+
+    def test_online_link_count_exports_counts_zero_and_blank_on_failure_with_resume(self):
+        job = make_job(self.dir, "SKU-LIVE\nSKU-ZERO\nSKU-FAIL", metric="online_link_count", match_mode="contains")
+        job = service.SkuEarliestJob(**{**job.__dict__, "batch_size": 1})
+
+        def handler(spec):
+            sku = spec.skus[0]
+            if sku == "SKU-FAIL":
+                raise SkuQueryError("timeout", "ERP 数据库查询超时", "57014")
+            if sku == "SKU-ZERO":
+                return [candidate(sku, "NOT_FOUND", region="", matched_shop_count=0,
+                                  normal_link_count=0, sold_out_link_count=0, online_link_count=0)]
+            return [candidate(sku, "MATCHED", candidate_shop_id="", candidate_shop_name="", item_id="",
+                              region="MY,PH", matched_item_count=4, matched_shop_count=3,
+                              normal_link_count=3, sold_out_link_count=1, online_link_count=4)]
+
+        result, _ = self.run_job(job, handler)
+        self.assertFalse(result["is_complete"])
+        self.assertEqual((result["matched_count"], result["not_found_count"], result["failed_count"]), (1, 1, 1))
+        book = load_workbook(result["output_file"])
+        self.assertIn("ERP在线链接数量明细", book.sheetnames)
+        self.assertIn("ERP在线链接数量汇总", book.sheetnames)
+        sheet = book["SKU查询"]
+        self.assertEqual([cell.value for cell in sheet[1]][1:],
+                         ["ERP在线链接数", "ERP正常链接数", "ERP已售完链接数", "ERP查询状态"])
+        self.assertEqual([sheet["B2"].value, sheet["C2"].value, sheet["D2"].value, sheet["E2"].value],
+                         [4, 3, 1, "已查询"])
+        self.assertEqual([sheet["B3"].value, sheet["C3"].value, sheet["D3"].value, sheet["E3"].value],
+                         [0, 0, 0, "无在线链接"])
+        self.assertEqual([sheet["B4"].value, sheet["C4"].value, sheet["D4"].value, sheet["E4"].value],
+                         [None, None, None, "查询失败"])
+        detail = book["ERP在线链接数量明细"]
+        self.assertEqual([cell.value for cell in detail[1]][3:9],
+                         ["查询状态", "在线链接数", "正常链接数", "已售完链接数", "涉及店铺数", "涉及站点"])
+        self.assertEqual([detail["E2"].value, detail["F2"].value, detail["G2"].value, detail["H2"].value, detail["I2"].value],
+                         [4, 3, 1, 3, "MY,PH"])
+        self.assertEqual([detail["E3"].value, detail["F3"].value, detail["G3"].value, detail["H3"].value],
+                         [0, 0, 0, 0])
+
+        checkpoint = Path(result["checkpoint_file"])
+        cp_rows = read_checkpoint(checkpoint, service.checkpoint_identity(job))
+        self.assertEqual(cp_rows["SKU-LIVE"]["online_link_count"], 4)
+        self.assertEqual(cp_rows["SKU-ZERO"]["online_link_count"], 0)
+        with self.assertRaises(CheckpointError):
+            make_job(self.dir, "SKU-LIVE\nSKU-ZERO\nSKU-FAIL", metric="create_time", match_mode="contains",
+                     resume_checkpoint=str(checkpoint))
+        resumed = make_job(self.dir, "SKU-LIVE\nSKU-ZERO\nSKU-FAIL", metric="online_link_count", match_mode="contains",
+                           resume_checkpoint=str(checkpoint))
+        second, repo = self.run_job(resumed, lambda spec: [
+            candidate(sku, "MATCHED", candidate_shop_id="", candidate_shop_name="", item_id="",
+                      region="TH", matched_item_count=2, matched_shop_count=2,
+                      normal_link_count=2, sold_out_link_count=0, online_link_count=2) for sku in spec.skus
+        ])
+        self.assertEqual(repo.calls, [("SKU-FAIL",)])
+        self.assertTrue(second["is_complete"])
+        self.assertEqual((second["resumed_count"], second["matched_count"], second["not_found_count"]), (2, 2, 1))
 
     def test_payload_validation(self):
         with self.assertRaises(ValueError):
@@ -641,6 +708,26 @@ class WorkbookTests(unittest.TestCase):
         self.assertEqual(final["动销总表"]["G2"].value, "SKU-A：0\nSKU-B：12")
         self.assertIn("ERP创建时间对标明细", final.sheetnames)
         self.assertIn("ERP浏览量对标明细", final.sheetnames)
+
+        rows_online = {
+            "SKU-A": {"sku": "SKU-A", **service.build_row(
+                candidate("SKU-A", "MATCHED", candidate_shop_id="", candidate_shop_name="", item_id="",
+                          region="MY", matched_item_count=3, matched_shop_count=3,
+                          normal_link_count=3, sold_out_link_count=0, online_link_count=3),
+                "2026-12-29 12:00:00", NOW, metric="online_link_count")},
+            "SKU-B": {"sku": "SKU-B", **service.build_row(
+                candidate("SKU-B", "NOT_FOUND", region="", matched_shop_count=0,
+                          normal_link_count=0, sold_out_link_count=0, online_link_count=0),
+                "2026-12-29 12:00:00", NOW, metric="online_link_count")},
+        }
+        fourth = export_workbook(load_input(third, "动销总表"), rows_online, self.dir / "out4", {"metric": "online_link_count"})
+        fifth = export_workbook(load_input(fourth, "动销总表"), rows_online, self.dir / "out5", {"metric": "online_link_count"})
+        online_book = load_workbook(fifth)
+        self.assertEqual([cell.value for cell in online_book["动销总表"][1]][-4:],
+                         ["ERP在线链接数", "ERP正常链接数", "ERP已售完链接数", "ERP查询状态"])
+        self.assertEqual(online_book["动销总表"]["J2"].value, "SKU-A：3\nSKU-B：0")
+        self.assertEqual(online_book["动销总表"]["M2"].value, "SKU-A：已查询\nSKU-B：无在线链接")
+        self.assertIn("ERP在线链接数量明细", online_book.sheetnames)
 
 
 class BridgeTests(unittest.TestCase):

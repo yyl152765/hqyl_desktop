@@ -32,6 +32,7 @@ except ImportError:
 from backend.services.erp_sku_earliest_store_checkpoint import empty_row
 from backend.services.erp_sku_earliest_store_repository import (
     DEFAULT_METRIC,
+    ONLINE_LINK_METRIC,
     normalize_metric,
 )
 
@@ -106,11 +107,43 @@ METRIC_WORKBOOK_CONFIG: dict[str, dict[str, Any]] = {
         "value_field": "item_sale",
         "value_kind": "int",
     },
+    ONLINE_LINK_METRIC: {
+        "headers": {
+            "online_total": "ERP在线链接数",
+            "normal_count": "ERP正常链接数",
+            "sold_out_count": "ERP已售完链接数",
+            "status": "ERP查询状态",
+        },
+        "marker_keys": {
+            "online_total": "online_link_count:total",
+            "normal_count": "online_link_count:normal",
+            "sold_out_count": "online_link_count:sold_out",
+            "status": "online_link_count:status",
+        },
+        "widths": {"online_total": 18, "normal_count": 18, "sold_out_count": 18, "status": 20},
+        "detail_title": "ERP在线链接数量明细",
+        "summary_title": "ERP在线链接数量汇总",
+        "detail_kind": "detail:online_link_count",
+        "summary_kind": "summary:online_link_count",
+        "file_tag": "ERP在线链接数量",
+        "value_key": "online_total",
+        "value_field": "online_link_count",
+        "value_kind": "int",
+    },
 }
 OUTPUT_HEADERS = dict(METRIC_WORKBOOK_CONFIG[DEFAULT_METRIC]["headers"])
 COLUMN_WIDTHS = dict(METRIC_WORKBOOK_CONFIG[DEFAULT_METRIC]["widths"])
 STATUS_LABELS = {"matched": "已匹配", "not_found": "ERP留存范围未找到", "incomplete": "数据待核验",
                  "failed": "查询失败", "not_run": "未执行"}
+ONLINE_LINK_STATUS_LABELS = {
+    "matched": "已查询", "not_found": "无在线链接", "incomplete": "数据待核验",
+    "failed": "查询失败", "not_run": "未执行",
+}
+ONLINE_LINK_COUNT_SLOTS = {
+    "online_total": "online_link_count",
+    "normal_count": "normal_link_count",
+    "sold_out_count": "sold_out_link_count",
+}
 DETAIL_TITLE = METRIC_WORKBOOK_CONFIG[DEFAULT_METRIC]["detail_title"]
 SUMMARY_TITLE = METRIC_WORKBOOK_CONFIG[DEFAULT_METRIC]["summary_title"]
 DETAIL_HEADERS = (
@@ -126,6 +159,14 @@ DETAIL_WIDTHS = (
 TEXT_DETAIL_COLUMNS = {3, 5, 7, 8, 10, 11, 21}
 TIME_DETAIL_COLUMNS = {12, 23, 24, 25, 26}
 INT_DETAIL_COLUMNS = {13, 14}
+ONLINE_LINK_DETAIL_HEADERS = (
+    "来源工作表", "来源行号", "输入SKU", "查询状态", "在线链接数", "正常链接数", "已售完链接数",
+    "涉及店铺数", "涉及站点", "基础采集时间", "变体采集时间", "查询时间", "说明",
+)
+ONLINE_LINK_DETAIL_WIDTHS = (20, 10, 28, 16, 14, 14, 14, 14, 18, 22, 22, 22, 60)
+ONLINE_LINK_TEXT_DETAIL_COLUMNS = {3, 9}
+ONLINE_LINK_TIME_DETAIL_COLUMNS = {10, 11, 12}
+ONLINE_LINK_INT_DETAIL_COLUMNS = {5, 6, 7, 8}
 DATE_FORMAT = "yyyy-mm-dd hh:mm:ss"
 INT_FORMAT = "#,##0"
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -340,6 +381,9 @@ def _normalize(sku: str, row: Mapping[str, Any] | None, metric: str = DEFAULT_ME
         data.setdefault("item_views", None)
         data.setdefault("item_sale", None)
         data.setdefault("extra_clean_time", "")
+        data.setdefault("normal_link_count", 0)
+        data.setdefault("sold_out_link_count", 0)
+        data.setdefault("online_link_count", 0)
     if data["status"] not in STATUS_LABELS:
         data = empty_row(sku, "查询结果状态异常，请重新查询", "failed")
     if data["status"] == "matched":
@@ -349,6 +393,10 @@ def _normalize(sku: str, row: Mapping[str, Any] | None, metric: str = DEFAULT_ME
             data = empty_row(sku, "结果缺少有效浏览量，请重新查询", "failed")
         elif metric == "sales" and not _is_nonneg_int(data.get("item_sale")):
             data = empty_row(sku, "结果缺少有效销量，请重新查询", "failed")
+        elif metric == ONLINE_LINK_METRIC and not all(
+            _is_nonneg_int(data.get(key)) for key in ("normal_link_count", "sold_out_link_count", "online_link_count")
+        ):
+            data = empty_row(sku, "结果缺少有效在线链接数量，请重新查询", "failed")
     return data
 
 
@@ -434,11 +482,55 @@ def _detail_values(sheet_name: str, number: int, sku: str, row: Mapping[str, Any
     )
 
 
+def _online_link_detail_values(sheet_name: str, number: int, sku: str, row: Mapping[str, Any]) -> tuple[Any, ...]:
+    confirmed = row["status"] in {"matched", "not_found"}
+    return (
+        sheet_name, number, sku, ONLINE_LINK_STATUS_LABELS[row["status"]],
+        row["online_link_count"] if confirmed else "",
+        row["normal_link_count"] if confirmed else "",
+        row["sold_out_link_count"] if confirmed else "",
+        row["matched_shop_count"] if confirmed else "",
+        row["region"] if confirmed else "",
+        _time(row["base_clean_time"]), _time(row["model_clean_time"]),
+        _time(row["queried_at"]), row["message"],
+    )
+
+
 def _fill_result_cells(
     sheet: Any, number: int, slot: str, column: int, lines_for: Sequence[tuple[str, dict]],
-    skipped: Sequence[Mapping[str, Any]], config: Mapping[str, Any],
+    skipped: Sequence[Mapping[str, Any]], config: Mapping[str, Any], *, metric: str = DEFAULT_METRIC,
 ) -> None:
     cell = sheet.cell(number, column)
+    if metric == ONLINE_LINK_METRIC:
+        multiple = len(lines_for) + len(skipped) > 1
+        count_field = ONLINE_LINK_COUNT_SLOTS.get(slot)
+        if multiple:
+            lines = []
+            for sku, row in lines_for:
+                confirmed = row["status"] in {"matched", "not_found"}
+                if count_field is not None:
+                    shown: Any = row[count_field] if confirmed else None
+                else:
+                    shown = ONLINE_LINK_STATUS_LABELS[row["status"]]
+                display = "—" if shown is None or shown == "" else str(shown)
+                lines.append(f"{sku}：{display}")
+            if slot == "status":
+                lines.extend(f"{item['value']}：未查询" for item in skipped)
+            _write(cell, "\n".join(lines))
+            cell.number_format = "@"
+        elif lines_for:
+            _, row = lines_for[0]
+            confirmed = row["status"] in {"matched", "not_found"}
+            if count_field is not None:
+                val = row[count_field] if confirmed else None
+                _write(cell, val if _is_nonneg_int(val) else None)
+                cell.number_format = INT_FORMAT
+            else:
+                _write(cell, ONLINE_LINK_STATUS_LABELS[row["status"]])
+        elif skipped:
+            _write(cell, "未查询" if slot == "status" else None)
+        cell.alignment = Alignment(vertical="top", wrap_text=True)
+        return
     value_field = config["value_field"]
     value_kind = config["value_kind"]
     is_value_slot = slot == config["value_key"]
@@ -516,9 +608,16 @@ def export_workbook(input_data: SkuInput, rows: Sequence[Mapping[str, Any]] | Ma
         sheet = book[input_data.sheet_name]
         if _find_header(sheet) != (input_data.header_row, input_data.sku_column):
             raise ValueError("来源表头已变化，请重新选择文件")
+        is_online = metric == ONLINE_LINK_METRIC
+        detail_headers = ONLINE_LINK_DETAIL_HEADERS if is_online else DETAIL_HEADERS
+        detail_widths = ONLINE_LINK_DETAIL_WIDTHS if is_online else DETAIL_WIDTHS
+        text_cols = ONLINE_LINK_TEXT_DETAIL_COLUMNS if is_online else TEXT_DETAIL_COLUMNS
+        time_cols = ONLINE_LINK_TIME_DETAIL_COLUMNS if is_online else TIME_DETAIL_COLUMNS
+        int_cols = ONLINE_LINK_INT_DETAIL_COLUMNS if is_online else INT_DETAIL_COLUMNS
+        status_labels = ONLINE_LINK_STATUS_LABELS if is_online else STATUS_LABELS
         columns = _output_columns(sheet, input_data.header_row, config)
-        detail = _generated_sheet(book, config["detail_kind"], config["detail_title"], sheet.title, DETAIL_HEADERS)
-        for index, width in enumerate(DETAIL_WIDTHS, 1):
+        detail = _generated_sheet(book, config["detail_kind"], config["detail_title"], sheet.title, detail_headers)
+        for index, width in enumerate(detail_widths, 1):
             detail.column_dimensions[get_column_letter(index)].width = width
         detail.freeze_panes = "D2"
         skipped_by_row: dict[int, list[dict[str, Any]]] = {}
@@ -533,23 +632,23 @@ def export_workbook(input_data: SkuInput, rows: Sequence[Mapping[str, Any]] | Ma
             skipped = skipped_by_row.get(number, [])
             pairs = [(sku, results[sku]) for sku in skus]
             for slot, column in columns.items():
-                _fill_result_cells(sheet, number, slot, column, pairs, skipped, config)
+                _fill_result_cells(sheet, number, slot, column, pairs, skipped, config, metric=metric)
             for sku, row in pairs:
-                _append(detail, next_row, _detail_values(sheet.title, number, sku, row),
-                        TEXT_DETAIL_COLUMNS, TIME_DETAIL_COLUMNS, INT_DETAIL_COLUMNS)
+                vals = _online_link_detail_values(sheet.title, number, sku, row) if is_online else _detail_values(sheet.title, number, sku, row)
+                _append(detail, next_row, vals, text_cols, time_cols, int_cols)
                 next_row += 1
             for item in skipped:
                 blank = empty_row(item["value"], item["reason"], "not_run")
-                _append(detail, next_row, _detail_values(sheet.title, number, item["value"], blank),
-                        TEXT_DETAIL_COLUMNS, TIME_DETAIL_COLUMNS, INT_DETAIL_COLUMNS)
+                vals = _online_link_detail_values(sheet.title, number, item["value"], blank) if is_online else _detail_values(sheet.title, number, item["value"], blank)
+                _append(detail, next_row, vals, text_cols, time_cols, int_cols)
                 next_row += 1
-        detail.auto_filter.ref = f"A1:{get_column_letter(len(DETAIL_HEADERS))}{max(detail.max_row, 1)}"
+        detail.auto_filter.ref = f"A1:{get_column_letter(len(detail_headers))}{max(detail.max_row, 1)}"
         summary = _generated_sheet(book, config["summary_kind"], config["summary_title"], sheet.title)
         summary.column_dimensions["A"].width = 26
         summary.column_dimensions["B"].width = 100
-        counts = {status: sum(row["status"] == status for row in results.values()) for status in STATUS_LABELS}
+        counts = {status: sum(row["status"] == status for row in results.values()) for status in status_labels}
         items = [("来源工作表", sheet.title), ("不同 SKU 数", len(results)), ("来源 SKU 行数", input_data.total_rows),
-                 *((label, counts[status]) for status, label in STATUS_LABELS.items()),
+                 *((label, counts[status]) for status, label in status_labels.items()),
                  ("未查询内容数", len(input_data.skipped_rows))]
         items.extend(tuple(item) for item in metadata.get("summary_items", ()))
         for index, (label, value) in enumerate(items, 1):

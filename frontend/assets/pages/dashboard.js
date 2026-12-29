@@ -89,7 +89,7 @@
     { key: "bigseller_claim_query", name: "新品认领时间查询", description: "导入 Excel，查询主 SKU 最早创建商品的店铺和两个时间。", vendor: "bigseller" },
     { key: "bigseller_sku_benchmark", name: "滞销SKU爆款对标", description: "导入滞销 SKU 表，按浏览量或销量比较各店最高单商品指标并导出 Excel。", vendor: "bigseller" },
     { key: "bigseller_link_query", name: "BS 抓取链接", description: "批量输入 SKU，在售优先、无匹配再查下架，查询最早上架商品的店铺和链接。", vendor: "bigseller" },
-    { key: "erp_sku_earliest_store", name: "ERP抓取链接", description: "直连 ERP 只读库，优先查正常/已售完商品，无匹配按已下架→卖家删除→审核中→平台删除顺延（不含已封禁），按创建时间、浏览量或销量查询 TOP1 店铺。", vendor: "local" },
+    { key: "erp_sku_earliest_store", name: "ERP抓取链接", description: "直连 ERP 只读库，支持按创建时间、浏览量或销量查询 TOP1 店铺（状态顺延、不含已封禁），也支持统计正常/已售完在线链接数量。", vendor: "local" },
     { key: "erp_sku_promo_price", name: "ERP SKU 促销价查询", description: "直连 ERP 只读库，按店铺组与变体 SKU 模糊匹配，统计促销价众数（并列取最低价）并导出 Excel。", vendor: "local" },
     { key: "echotik_collect", name: "EchoTik 商品达人采集", description: "固定泰国站，按关键词采集商品库和商品达人列表。", vendor: "echotik" },
     { key: "kec_reconciliation", name: "KEC 对账", description: "核对 KEC 账单五项费用，仓租费改以实际体积为核算基数并回查马帮订单。", vendor: "mabang" },

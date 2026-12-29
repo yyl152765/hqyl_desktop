@@ -16,7 +16,10 @@ TEXT_FIELDS = (
     "matched_sku", "create_time", "item_status", "item_archived", "model_archived", "match_source", "tied_shops",
     "base_clean_time", "model_clean_time", "extra_clean_time", "queried_at",
 )
-INT_FIELDS = ("matched_item_count", "matched_shop_count", "data_issue_count", "tied_shop_count")
+INT_FIELDS = (
+    "matched_item_count", "matched_shop_count", "data_issue_count", "tied_shop_count",
+    "normal_link_count", "sold_out_link_count", "online_link_count",
+)
 OPTIONAL_INT_FIELDS = ("item_views", "item_sale")
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 VERSION = "erp-sku-2"
@@ -70,14 +73,25 @@ def validate_row(value: Any, skus: set[str], *, metric: str = "create_time") -> 
     ):
         raise CheckpointError("进度未完成或未找到结果含旧数据，无法恢复")
     if row["status"] == "matched":
-        if not all(row[key] for key in ("candidate_shop_id", "candidate_shop_name", "item_id")):
-            raise CheckpointError("进度已匹配结果缺少店铺或商品编号")
-        if metric == "create_time" and not row["create_time"]:
-            raise CheckpointError("进度已匹配结果缺少创建时间")
-        if metric == "views" and row["item_views"] is None:
-            raise CheckpointError("进度已匹配结果缺少浏览量")
-        if metric == "sales" and row["item_sale"] is None:
-            raise CheckpointError("进度已匹配结果缺少销量")
+        if metric == "online_link_count":
+            if (
+                row["online_link_count"] <= 0
+                or row["online_link_count"] != row["normal_link_count"] + row["sold_out_link_count"]
+            ):
+                raise CheckpointError("进度在线链接数量结果异常，无法恢复")
+        else:
+            if not all(row[key] for key in ("candidate_shop_id", "candidate_shop_name", "item_id")):
+                raise CheckpointError("进度已匹配结果缺少店铺或商品编号")
+            if metric == "create_time" and not row["create_time"]:
+                raise CheckpointError("进度已匹配结果缺少创建时间")
+            if metric == "views" and row["item_views"] is None:
+                raise CheckpointError("进度已匹配结果缺少浏览量")
+            if metric == "sales" and row["item_sale"] is None:
+                raise CheckpointError("进度已匹配结果缺少销量")
+    elif metric == "online_link_count" and row["status"] in {"not_found", "failed", "not_run"} and any(
+        row[key] != 0 for key in ("normal_link_count", "sold_out_link_count", "online_link_count")
+    ):
+        raise CheckpointError("进度无在线链接或未完成结果含旧计数，无法恢复")
     return row
 
 

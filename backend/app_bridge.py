@@ -208,7 +208,7 @@ from backend.update_service import (
 )
 
 
-APP_VERSION = "1.0.55"
+APP_VERSION = "1.0.56"
 APP_NAME = "寰球云联自动化平台"
 
 
@@ -502,7 +502,7 @@ class AppBridge:
                 {
                     "key": "erp_sku_earliest_store",
                     "name": "ERP抓取链接",
-                    "description": "直连 ERP 只读库，优先查正常/已售完商品，无匹配按已下架→卖家删除→审核中→平台删除顺延（不含已封禁），按创建时间、浏览量或销量查询 TOP1 店铺。",
+                    "description": "直连 ERP 只读库，支持按创建时间、浏览量或销量查询 TOP1 店铺（状态顺延、不含已封禁），也支持统计正常/已售完在线链接数量。",
                     "status": "ready",
                     "vendor": "local",
                 },

@@ -26,6 +26,9 @@ from backend.services.erp_sku_earliest_store_repository import (
     DEFAULT_METRIC,
     FALLBACK_ITEM_STATUSES,
     ITEM_STATUS_LABELS,
+    ONLINE_LINK_METRIC,
+    ONLINE_LINK_QUERY_CONTRACT,
+    ONLINE_LINK_STATUS_SCOPE,
     QUERY_CONTRACT,
     STATUS_SCOPE,
     AuthorizedScope,
@@ -87,6 +90,17 @@ METRIC_META: dict[str, dict[str, str]] = {
         "candidate_kind": "销量最高已知候选",
         "missing_value_label": "销量缺失",
     },
+    ONLINE_LINK_METRIC: {
+        "label": "在线链接数量（正常 / 已售完）",
+        "short_label": "在线链接数",
+        "winner_label": "在线链接数",
+        "dir_tag": "ERP在线链接数量",
+        "tie_label": "",
+        "missing_field_label": "链接状态",
+        "scope_suffix": "按 (shop_id, item_id) 去重统计正常（NORMAL）与已售完（SOLD_OUT）链接条数",
+        "candidate_kind": "在线链接统计",
+        "missing_value_label": "统计缺失",
+    },
 }
 MATCH_MODE_META: dict[str, dict[str, str]] = {
     "exact_with_parent": {
@@ -115,7 +129,9 @@ MATCH_MODE_META: dict[str, dict[str, str]] = {
     },
 }
 STATUS_SCOPE_DISPLAY = "Shopee 正常/已售完优先，无匹配按 已下架→卖家删除→审核中→平台删除 顺延（不含已封禁，含归档记录）"
+ONLINE_LINK_STATUS_SCOPE_DISPLAY = "Shopee 仅统计正常（NORMAL）与已售完（SOLD_OUT）链接，不含已下架、删除、审核中、已封禁及归档记录"
 SCOPE_BASE_PREFIX = "Shopee / 正常·已售完优先→已下架→卖家删除→审核中→平台删除（不含已封禁，含归档记录）"
+ONLINE_LINK_SCOPE_PREFIX = "Shopee / 仅正常与已售完（未归档，不顺延下架与删除）"
 SCOPE_PREFIX = f"{SCOPE_BASE_PREFIX} / {MATCH_MODE_META[DEFAULT_MATCH_MODE]['scope_text']}"
 SCOPE_TEXT = f"{SCOPE_PREFIX} / {METRIC_META[DEFAULT_METRIC]['scope_suffix']}"
 TIME_TEXT = "时间为 ERP 存储的 Asia/Shanghai 业务本地时间，未额外换算；不是店铺账号创建时间，也不是商品同步到 ERP 的时间"
@@ -125,7 +141,8 @@ ProgressCallback = Callable[[str], None]
 def scope_text_for_metric(metric: str, match_mode: str = DEFAULT_MATCH_MODE) -> str:
     key = normalize_metric(metric)
     mode = normalize_match_mode(match_mode)
-    return f"{SCOPE_BASE_PREFIX} / {MATCH_MODE_META[mode]['scope_text']} / {METRIC_META[key]['scope_suffix']}"
+    prefix = ONLINE_LINK_SCOPE_PREFIX if key == ONLINE_LINK_METRIC else SCOPE_BASE_PREFIX
+    return f"{prefix} / {MATCH_MODE_META[mode]['scope_text']} / {METRIC_META[key]['scope_suffix']}"
 
 
 @dataclass(frozen=True)
@@ -151,14 +168,16 @@ def _listify(value: Any) -> list[str]:
 
 def checkpoint_identity(job: SkuEarliestJob) -> dict[str, Any]:
     source = job.input
+    metric = normalize_metric(job.metric)
+    is_online = metric == ONLINE_LINK_METRIC
     return {
         "input_kind": source.input_kind, "source_sha256": source.source_sha256, "sheet_name": source.sheet_name,
         "skus": list(source.skus), "platform": "shopee", "match_mode": normalize_match_mode(job.match_mode),
-        "status_scope": STATUS_SCOPE,
-        "archive_scope": "include", "metric": normalize_metric(job.metric),
+        "status_scope": ONLINE_LINK_STATUS_SCOPE if is_online else STATUS_SCOPE,
+        "archive_scope": "exclude" if is_online else "include", "metric": metric,
         "countries": sorted(job.countries), "shop_ids": sorted(job.shop_ids),
         "scope_digest": hashlib.sha256(job.scope.digest_text.encode("utf-8")).hexdigest(),
-        "query_contract": QUERY_CONTRACT,
+        "query_contract": ONLINE_LINK_QUERY_CONTRACT if is_online else QUERY_CONTRACT,
     }
 
 
@@ -243,6 +262,36 @@ def build_row(
     meta = METRIC_META[metric]
     match_meta = MATCH_MODE_META[match_mode]
     sku = candidate.input_sku
+    if metric == ONLINE_LINK_METRIC:
+        normal_count = max(0, int(candidate.normal_link_count or 0))
+        sold_out_count = max(0, int(candidate.sold_out_link_count or 0))
+        online_count = max(0, int(candidate.online_link_count or 0))
+        if online_count != normal_count + sold_out_count:
+            online_count = normal_count + sold_out_count
+        if online_count <= 0:
+            row = empty_row(
+                sku,
+                "授权与筛选范围内无正常或已售完的在线链接（0 条）",
+                "not_found",
+            )
+            row["queried_at"] = queried_at
+            return row
+        row = empty_row(sku, "", "matched")
+        region_note = f"，站点：{candidate.region}" if candidate.region else ""
+        row.update(
+            region=candidate.region,
+            matched_item_count=online_count,
+            matched_shop_count=max(0, int(candidate.matched_shop_count or 0)),
+            normal_link_count=normal_count,
+            sold_out_link_count=sold_out_count,
+            online_link_count=online_count,
+            base_clean_time=_fmt(candidate.base_clean_time),
+            model_clean_time=_fmt(candidate.model_clean_time),
+            queried_at=queried_at,
+            message=f"正常 {normal_count} 条、已售完 {sold_out_count} 条，合计 {online_count} 条在线链接"
+                    f"（覆盖 {max(0, int(candidate.matched_shop_count or 0))} 家店铺{region_note}）",
+        )
+        return row
     if candidate.result_status == "NOT_FOUND":
         row = empty_row(sku, match_meta["not_found_message"], "not_found")
         row["queried_at"] = queried_at
@@ -468,11 +517,14 @@ def run_erp_sku_earliest_store(
     if stop_reason or checkpoint_error:
         message += "；" + (checkpoint_error or stop_reason)
     query_times = sorted({row["queried_at"] for row in rows if row["queried_at"]})
+    is_online = metric == ONLINE_LINK_METRIC
+    query_contract = ONLINE_LINK_QUERY_CONTRACT if is_online else QUERY_CONTRACT
+    status_scope_display = ONLINE_LINK_STATUS_SCOPE_DISPLAY if is_online else STATUS_SCOPE_DISPLAY
     summary_items = [
-        ("排名维度", meta["label"]),
+        ("查询维度", meta["label"]),
         ("匹配方式", match_meta["label"]),
-        ("商品范围", STATUS_SCOPE_DISPLAY),
-        ("查询口径", scope_text), ("时间口径", TIME_TEXT), ("查询逻辑版本", QUERY_CONTRACT),
+        ("商品范围", status_scope_display),
+        ("查询口径", scope_text), ("时间口径", TIME_TEXT), ("查询逻辑版本", query_contract),
         ("授权范围", "公司级全部店铺" if job.scope.company_wide else f"{len(job.scope.shop_ids)} 家授权店铺"),
         ("站点筛选", ",".join(job.countries) or "无"), ("店铺筛选", ",".join(job.shop_ids) or "无"),
         ("输入指纹(SHA-256)", source.source_sha256), ("结果是否完整", "是" if complete else "否"),
@@ -496,7 +548,7 @@ def run_erp_sku_earliest_store(
     summary = {
         "metric": metric, "metric_label": meta["label"],
         "match_mode": match_mode, "match_mode_label": match_meta["label"],
-        "query_scope": scope_text, "time_semantics": TIME_TEXT, "query_contract": QUERY_CONTRACT,
+        "query_scope": scope_text, "time_semantics": TIME_TEXT, "query_contract": query_contract,
         "application_name": APPLICATION_NAME, "input_kind": source.input_kind, "input_sha256": source.source_sha256,
         "sku_count": len(rows), "total_rows": source.total_rows, **counts, "confirmed_count": confirmed,
         "is_complete": complete, "completion_message": message, "batch_query_times": batch_times,

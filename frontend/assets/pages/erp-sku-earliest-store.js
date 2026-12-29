@@ -9,6 +9,13 @@
     failed: { label: "查询失败", className: "failed" },
     not_run: { label: "未执行", className: "failed" },
   };
+  const ONLINE_STATES = {
+    matched: { label: "已查询", className: "success" },
+    not_found: { label: "无在线链接", className: "no_data" },
+    incomplete: { label: "数据待核验", className: "failed" },
+    failed: { label: "查询失败", className: "failed" },
+    not_run: { label: "未执行", className: "failed" },
+  };
   const ITEM_STATUS_LABELS = {
     NORMAL: "正常",
     SOLD_OUT: "已售完",
@@ -45,9 +52,23 @@
       shopCol: "销量TOP1店铺",
       valueCol: "最高单商品销量",
       rule: "单商品销量 TOP1",
+      statusRule: "正常/已售完优先 → 已下架 → 卖家删除 → 审核中 → 平台删除（不含已封禁）",
+      archiveRule: "包含留存归档记录",
       note: "先查“正常/已售完”，无匹配时按“已下架 → 卖家删除 → 审核中 → 平台删除”依次顺延（不查已封禁，含留存归档记录）；在命中的最优先状态内取每家店铺单商品销量最高者再跨店排名，并列时保留并列标记并按 Shop ID、Item ID、Model ID 升序稳定展示一家。",
       logDesc: "按单商品销量 TOP1 排名",
       valueField: "item_sale",
+    },
+    online_link_count: {
+      label: "在线链接数量（正常 / 已售完）",
+      cardHint: "存在在线链接的 SKU 数",
+      shopCol: "在线链接数",
+      valueCol: "涉及站点",
+      rule: "按链接去重统计正常 / 已售完条数",
+      statusRule: "仅统计正常（NORMAL）与已售完（SOLD_OUT）",
+      archiveRule: "排除归档记录 · 按链接去重",
+      note: "仅统计当前未归档且状态为“正常（NORMAL）”或“已售完（SOLD_OUT）”的 Shopee 链接，不顺延已下架、删除、审核中或已封禁记录；同一商品下多个命中变体按 (shop_id, item_id) 去重计为 1 条链接。无在线链接的 SKU 在 Excel 中回填 0，查询失败则留空。",
+      logDesc: "仅统计正常 / 已售完未归档在线链接条数（按链接去重）",
+      valueField: "online_link_count",
     },
   };
   const MATCH_MODE_UI = {
@@ -102,16 +123,26 @@
   }
 
   function syncMetricUi(formMetric, tableMetric, formMatchMode) {
-    const formMeta = metricConfig(formMetric || $("metric").value);
-    const tableMeta = metricConfig(tableMetric || ($("queryResult").hidden ? $("metric").value : resultMetric));
+    const activeFormMetric = formMetric || $("metric").value;
+    const activeTableMetric = tableMetric || ($("queryResult").hidden ? $("metric").value : resultMetric);
+    const formMeta = metricConfig(activeFormMetric);
+    const tableMeta = metricConfig(activeTableMetric);
     const matchMeta = matchModeConfig(formMatchMode || $("matchMode").value);
+    const isOnlineTable = activeTableMetric === "online_link_count";
     $("metricRule").textContent = formMeta.rule;
+    if ($("statusScopeRule")) $("statusScopeRule").textContent = formMeta.statusRule || "正常/已售完优先 → 已下架 → 卖家删除 → 审核中 → 平台删除（不含已封禁）";
+    if ($("archiveScopeRule")) $("archiveScopeRule").textContent = formMeta.archiveRule || "包含留存归档记录";
     $("matchModeRule").textContent = matchMeta.rule;
     $("skuInputHint").textContent = matchMeta.hint;
     $("metricNote").textContent = formMeta.note;
     $("matchedCardHint").textContent = tableMeta.cardHint;
     $("winnerShopCol").textContent = tableMeta.shopCol;
     $("winnerValueCol").textContent = tableMeta.valueCol;
+    if ($("colShopId")) $("colShopId").textContent = isOnlineTable ? "正常链接数" : "Shop ID";
+    if ($("colRegion")) $("colRegion").textContent = isOnlineTable ? "已售完链接数" : "站点";
+    if ($("colItemId")) $("colItemId").textContent = isOnlineTable ? "涉及店铺数" : "Item ID";
+    if ($("colItemStatus")) $("colItemStatus").textContent = isOnlineTable ? "统计口径" : "商品状态";
+    if ($("colResultStatus")) $("colResultStatus").textContent = isOnlineTable ? "查询状态" : "对标状态";
   }
 
   function updateControls() {
@@ -250,7 +281,10 @@
       const meta = metricConfig(request.metric);
       const matchMeta = matchModeConfig(request.match_mode);
       const task = await HQYL.startTask(() => {
-        HQYL.appendLog(`准备查询：${sourcePath ? `${sourcePath} / ${request.sheet_name}` : "手动输入 SKU"}；Shopee 正常/已售完优先→已下架→卖家删除→审核中→平台删除（不含已封禁，含归档记录），${matchMeta.logDesc}，${meta.logDesc}。`);
+        const scopeDesc = request.metric === "online_link_count"
+          ? "Shopee 仅统计正常 / 已售完（未归档）"
+          : "Shopee 正常/已售完优先→已下架→卖家删除→审核中→平台删除（不含已封禁，含归档记录）";
+        HQYL.appendLog(`准备查询：${sourcePath ? `${sourcePath} / ${request.sheet_name}` : "手动输入 SKU"}；${scopeDesc}，${matchMeta.logDesc}，${meta.logDesc}。`);
         return HQYL.api().start_erp_sku_earliest_store(request);
       });
       if (!task) setProgress(progressCompleted, progressTotal, "任务启动失败，请查看运行日志后重试");
@@ -282,13 +316,19 @@
     const meta = metricConfig(resultMetric);
     syncMetricUi($("metric").value, resultMetric);
     const displayText = (value) => (value === null || value === undefined || value === "" ? "—" : String(value));
+    const isOnline = resultMetric === "online_link_count";
+    const statusMap = isOnline ? ONLINE_STATES : STATES;
     $("resultTableBody").innerHTML = resultRows.slice((resultPage - 1) * RESULT_PAGE_SIZE, resultPage * RESULT_PAGE_SIZE).map((row) => {
-      const status = STATES[row.status] || { label: "未知状态", className: "" };
-      const winner = row.status === "matched";
+      const status = statusMap[row.status] || { label: "未知状态", className: "" };
       const cell = (value) => {
         const text = displayText(value);
         return `<td title="${escapeHtml(text === "—" ? "" : text)}">${escapeHtml(text)}</td>`;
       };
+      if (isOnline) {
+        const confirmed = row.status === "matched" || row.status === "not_found";
+        return `<tr>${cell(row.sku)}${cell(confirmed ? (row.online_link_count ?? 0) : "")}${cell(confirmed ? (row.normal_link_count ?? 0) : "")}${cell(confirmed ? (row.sold_out_link_count ?? 0) : "")}${cell(confirmed ? (row.matched_shop_count ?? 0) : "")}${cell(confirmed ? (row.region || "—") : "")}${cell(confirmed ? "正常 / 已售完" : "")}<td><span class="collection-state ${status.className}">${status.label}</span></td>${cell(row.message)}</tr>`;
+      }
+      const winner = row.status === "matched";
       const metricValue = winner ? row[meta.valueField] : "";
       const rawStatus = winner ? String(row.item_status || "").trim() : "";
       const statusLabel = ITEM_STATUS_LABELS[rawStatus.toUpperCase()] || rawStatus;
@@ -424,8 +464,13 @@
       $("failureNotice").hidden = !incomplete;
       const meta = metricConfig(resultMetric);
       const matchMeta = matchModeConfig(resultMatchMode);
-      $("failureNotice").textContent = `已确认 ${confirmed} / ${total} 个 SKU：未找到 ${notFound}，数据待核验 ${incompleteData}，失败/未执行 ${failed}。失败、超时与未执行不等于“未找到”；数据待核验的 SKU 未回填 TOP1 店铺。${resumeRequest ? "点击“继续补查失败/未执行项”可沿用已确认结果。" : ""}`;
-      $("resultSummary").textContent = `维度「${meta.label}」/ 方式「${matchMeta.rule}」，共查询 ${total} 个 SKU：已匹配 ${matched}，ERP留存范围未找到 ${notFound}，数据待核验 ${incompleteData}，失败/未执行 ${failed}。${Number(result.resumed_count) > 0 ? `沿用较早批次已确认 ${Number(result.resumed_count)} 个。` : ""}${outputFile ? "完整结果见 Excel。" : result.is_preview ? "演示模式未生成 Excel。" : "Excel 尚未生成，请查看运行日志。"}`;
+      const isOnline = resultMetric === "online_link_count";
+      $("failureNotice").textContent = isOnline
+        ? `已确认 ${confirmed} / ${total} 个 SKU：有在线链接 ${matched}，无在线链接（0 条） ${notFound}，失败/未执行 ${failed}。失败与未执行在 Excel 中留空，不计为 0。${resumeRequest ? "点击“继续补查失败/未执行项”可沿用已确认结果。" : ""}`
+        : `已确认 ${confirmed} / ${total} 个 SKU：未找到 ${notFound}，数据待核验 ${incompleteData}，失败/未执行 ${failed}。失败、超时与未执行不等于“未找到”；数据待核验的 SKU 未回填 TOP1 店铺。${resumeRequest ? "点击“继续补查失败/未执行项”可沿用已确认结果。" : ""}`;
+      $("resultSummary").textContent = isOnline
+        ? `维度「${meta.label}」/ 方式「${matchMeta.rule}」，共查询 ${total} 个 SKU：有在线链接 ${matched}，无在线链接（0 条） ${notFound}，失败/未执行 ${failed}。${Number(result.resumed_count) > 0 ? `沿用较早批次已确认 ${Number(result.resumed_count)} 个。` : ""}${outputFile ? "完整结果见 Excel。" : result.is_preview ? "演示模式未生成 Excel。" : "Excel 尚未生成，请查看运行日志。"}`
+        : `维度「${meta.label}」/ 方式「${matchMeta.rule}」，共查询 ${total} 个 SKU：已匹配 ${matched}，ERP留存范围未找到 ${notFound}，数据待核验 ${incompleteData}，失败/未执行 ${failed}。${Number(result.resumed_count) > 0 ? `沿用较早批次已确认 ${Number(result.resumed_count)} 个。` : ""}${outputFile ? "完整结果见 Excel。" : result.is_preview ? "演示模式未生成 Excel。" : "Excel 尚未生成，请查看运行日志。"}`;
       $("resultLimitNote").textContent = result.preview_limited || allRows.length > PREVIEW_LIMIT ? `预览前 ${resultRows.length} 个 SKU，完整内容见 Excel` : `共 ${resultRows.length} 条，每页 ${RESULT_PAGE_SIZE} 条`;
       setProgress(confirmed, total, incomplete ? (result.completion_message || "结果不完整") : result.is_preview ? "界面演示已完成，未连接 ERP" : "全部 SKU 已确认，查询完成");
       renderResultPage();

@@ -23,11 +23,14 @@ from pathlib import Path
 from typing import Any
 
 QUERY_CONTRACT = "erp-sku-top1-store-v5"
+ONLINE_LINK_QUERY_CONTRACT = "erp-sku-online-link-count-v1"
 DEFAULT_METRIC = "create_time"
-VALID_METRICS = ("create_time", "views", "sales")
+ONLINE_LINK_METRIC = "online_link_count"
+VALID_METRICS = ("create_time", "views", "sales", ONLINE_LINK_METRIC)
 DEFAULT_MATCH_MODE = "exact_with_parent"
 VALID_MATCH_MODES = ("exact_with_parent", "contains", "exact_model_only")
 STATUS_SCOPE = "fallback:normal_sold_out>unlist>seller_delete>reviewing>shopee_delete"
+ONLINE_LINK_STATUS_SCOPE = "online:normal_sold_out_unarchived"
 ALLOWED_ITEM_STATUSES = (
     "NORMAL",
     "SOLD_OUT",
@@ -279,12 +282,77 @@ ORDER BY q.input_sku
 """
 
 
+_ONLINE_LINK_COUNT_SQL_TEMPLATE = """
+WITH {candidate_cte}, active_candidates AS (
+    SELECT *
+    FROM raw_candidates
+    WHERE base_found
+      AND item_archived IS NOT TRUE
+      AND model_archived IS NOT TRUE
+      AND item_status IN ('NORMAL', 'SOLD_OUT')
+), items AS (
+    SELECT DISTINCT ON (input_sku, shop_id, item_id) *
+    FROM active_candidates
+    ORDER BY input_sku, shop_id, item_id, source_priority, model_id
+), scoped AS (
+    SELECT i.*,
+           upper(btrim(s.region)) AS shop_region
+    FROM items i
+    JOIN biz_shopee.api_shop_info s ON s.shop_id = i.shop_id
+    WHERE (%(all_shops)s OR i.shop_id::text = ANY(%(shop_ids)s::text[]))
+      AND (NOT %(filter_regions)s OR upper(btrim(s.region)) = ANY(%(regions)s::text[]))
+      AND s.archived IS NOT TRUE
+), aggregated AS (
+    SELECT input_sku,
+           count(*) FILTER (WHERE item_status = 'NORMAL')::bigint AS normal_link_count,
+           count(*) FILTER (WHERE item_status = 'SOLD_OUT')::bigint AS sold_out_link_count,
+           count(*)::bigint AS online_link_count,
+           count(DISTINCT shop_id)::bigint AS matched_shop_count,
+           string_agg(DISTINCT NULLIF(shop_region, ''), ',' ORDER BY NULLIF(shop_region, '')) AS regions_text,
+           max(base_clean_time) AS base_clean_time,
+           max(model_clean_time) AS model_clean_time
+    FROM scoped
+    GROUP BY input_sku
+)
+SELECT q.input_sku,
+       CASE WHEN COALESCE(a.online_link_count, 0) > 0 THEN 'MATCHED' ELSE 'NOT_FOUND' END AS result_status,
+       ''::text AS candidate_shop_id,
+       ''::text AS candidate_shop_name,
+       COALESCE(a.regions_text, '') AS region,
+       ''::text AS item_id,
+       ''::text AS model_id,
+       ''::text AS matched_sku,
+       NULL::timestamp AS candidate_create_time,
+       ''::text AS item_status,
+       NULL::boolean AS item_archived,
+       NULL::boolean AS model_archived,
+       ''::text AS match_source,
+       COALESCE(a.online_link_count, 0) AS matched_item_count,
+       COALESCE(a.matched_shop_count, 0) AS matched_shop_count,
+       0::bigint AS data_issue_count,
+       0::bigint AS tied_shop_count,
+       a.base_clean_time,
+       a.model_clean_time,
+       NULL::bigint AS item_views,
+       NULL::bigint AS item_sale,
+       NULL::timestamp AS extra_clean_time,
+       NULL::text[] AS tied_shop_ids,
+       NULL::text[] AS tied_shop_names,
+       COALESCE(a.normal_link_count, 0) AS normal_link_count,
+       COALESCE(a.sold_out_link_count, 0) AS sold_out_link_count,
+       COALESCE(a.online_link_count, 0) AS online_link_count
+FROM requested q
+LEFT JOIN aggregated a ON a.input_sku = q.input_sku
+ORDER BY q.input_sku
+"""
+
+
 def normalize_metric(metric: Any) -> str:
     value = str(metric or "").strip().lower()
     if not value:
         return DEFAULT_METRIC
     if value not in VALID_METRICS:
-        raise ValueError("请选择有效的排名维度（创建时间、浏览量或销量）")
+        raise ValueError("请选择有效的查询维度（创建时间、浏览量、销量或在线链接数量）")
     return value
 
 
@@ -305,6 +373,8 @@ def escape_like_pattern(value: str) -> str:
 def sql_for_metric(metric: str = DEFAULT_METRIC, match_mode: str = DEFAULT_MATCH_MODE) -> str:
     key = normalize_metric(metric)
     mode = normalize_match_mode(match_mode)
+    if key == ONLINE_LINK_METRIC:
+        return _ONLINE_LINK_COUNT_SQL_TEMPLATE.format(candidate_cte=_MATCH_MODE_SQL_PARTS[mode])
     return _SQL_TEMPLATE.format(candidate_cte=_MATCH_MODE_SQL_PARTS[mode], **_METRIC_SQL_PARTS[key])
 
 
@@ -488,6 +558,9 @@ class CandidateRow:
     item_views: int | None = None
     item_sale: int | None = None
     extra_clean_time: datetime | None = None
+    normal_link_count: int = 0
+    sold_out_link_count: int = 0
+    online_link_count: int = 0
 
 
 def _text(value: Any) -> str:
@@ -523,6 +596,9 @@ def _row_from_mapping(raw: Mapping[str, Any]) -> CandidateRow:
         item_views=_optional_int(raw.get("item_views")),
         item_sale=_optional_int(raw.get("item_sale")),
         extra_clean_time=_datetime(raw.get("extra_clean_time")),
+        normal_link_count=int(raw.get("normal_link_count") or 0),
+        sold_out_link_count=int(raw.get("sold_out_link_count") or 0),
+        online_link_count=int(raw.get("online_link_count") or 0),
     )
 
 
