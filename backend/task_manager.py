@@ -1,12 +1,54 @@
 from __future__ import annotations
 
 import threading
+import time
 import traceback
 import uuid
 from dataclasses import dataclass, field
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Callable
+
+
+class TaskCodePrompt:
+    """Pass a one-time code to a waiting worker without exposing it in task snapshots."""
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._deadline = 0.0
+        self._code = ""
+        self._cancelled = False
+
+    @property
+    def waiting(self) -> bool:
+        with self._condition:
+            return not self._cancelled and not self._code and time.monotonic() < self._deadline
+
+    def wait(self, timeout_seconds: float) -> str:
+        with self._condition:
+            self._deadline = time.monotonic() + timeout_seconds
+            try:
+                self._condition.wait_for(lambda: self._code or self._cancelled, timeout_seconds)
+                if self._cancelled or not self._code:
+                    raise TimeoutError("验证码等待已结束")
+                return self._code
+            finally:
+                self._deadline = 0.0
+                self._code = ""
+
+    def submit(self, code: str) -> bool:
+        with self._condition:
+            if not self.waiting:
+                return False
+            self._code = code
+            self._condition.notify()
+            return True
+
+    def cancel(self) -> None:
+        with self._condition:
+            self._cancelled = True
+            self._code = ""
+            self._condition.notify_all()
 
 
 @dataclass
@@ -26,6 +68,7 @@ class TaskRecord:
     cancellable: bool = False
     cancel_requested: bool = False
     cancel_event: threading.Event | None = None
+    code_prompt: TaskCodePrompt | None = field(default=None, repr=False)
 
 
 class TaskManager:
@@ -57,6 +100,7 @@ class TaskManager:
         context: dict[str, Any] | None = None,
         exclusive: bool = False,
         cancel_event: threading.Event | None = None,
+        code_prompt: TaskCodePrompt | None = None,
     ) -> dict[str, Any]:
         task = TaskRecord(
             id=uuid.uuid4().hex,
@@ -66,6 +110,7 @@ class TaskManager:
             exclusive=exclusive,
             cancellable=cancel_event is not None,
             cancel_event=cancel_event,
+            code_prompt=code_prompt,
         )
         with self._lock:
             active = [item for item in self._tasks.values() if item.status in {"pending", "running"}]
@@ -93,11 +138,20 @@ class TaskManager:
             if not task.cancel_requested:
                 task.cancel_requested = True
                 task.cancel_event.set()
-                self._append_log(
-                    task_id,
-                    "已收到停止运行请求，将停止未提交支付的店铺；已提交支付的店铺会完成状态核验后结束。",
-                )
+                if task.code_prompt is not None:
+                    task.code_prompt.cancel()
+                message = "已收到停止运行请求，正在结束任务。"
+                if task.tool == "shopee_ads":
+                    message = "已收到停止运行请求，将停止未提交支付的店铺；已提交支付的店铺会完成状态核验后结束。"
+                self._append_log(task_id, message)
             return self.snapshot(task_id)
+
+    def submit_code(self, task_id: str, tool: str, code: str) -> bool:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if not task or task.tool != tool or task.status != "running" or task.cancel_requested:
+                return False
+            return task.code_prompt is not None and task.code_prompt.submit(code)
 
     def snapshot(self, task_id: str) -> dict[str, Any]:
         with self._lock:
@@ -112,6 +166,7 @@ class TaskManager:
                 "status": task.status,
                 "cancellable": task.cancellable,
                 "stop_requested": task.cancel_requested,
+                **({"waiting_for_code": task.code_prompt.waiting} if task.code_prompt is not None else {}),
                 "logs": list(task.logs),
                 "result": task.result,
                 "error": task.error,

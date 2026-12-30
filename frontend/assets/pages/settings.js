@@ -3,6 +3,7 @@
   let updateTaskId = "";
   let updatePollTimer = 0;
   let latestUpdate = null;
+  let mailTestId = 0;
   const ACCOUNT_MANAGERS = {
     mabang: {
       label: "马帮",
@@ -44,6 +45,26 @@
       username: "selectedEchotikAccountUsername",
       card: "echotikProviderCard",
     },
+    mail: {
+      label: "邮箱",
+      select: "mailAccountSelect",
+      status: "mailAccountStatus",
+      deleteButton: "deleteMailAccountBtn",
+      detail: "mailAccountDetail",
+      name: "selectedMailAccountName",
+      username: "selectedMailAccountUsername",
+      card: "mailProviderCard",
+    },
+    kec: {
+      label: "KEC",
+      select: "kecAccountSelect",
+      status: "kecAccountStatus",
+      deleteButton: "deleteKecAccountBtn",
+      detail: "kecAccountDetail",
+      name: "selectedKecAccountName",
+      username: "selectedKecAccountUsername",
+      card: "kecProviderCard",
+    },
   };
 
   function renderAccountManager(vendor) {
@@ -67,7 +88,7 @@
         const option = document.createElement("option");
         const company = vendor === "ziniao" && account.extra ? account.extra.company : "";
         option.value = account.id;
-        option.textContent = `${company || account.name} · ${account.username}`;
+        option.textContent = !company && account.name === account.username ? account.username : `${company || account.name} · ${account.username}`;
         option.selected = Boolean(active && active.id === account.id);
         select.appendChild(option);
       });
@@ -85,6 +106,41 @@
 
   function renderAccounts() {
     Object.keys(ACCOUNT_MANAGERS).forEach(renderAccountManager);
+    const kec = HQYL.activeAccount("kec");
+    const linked = HQYL.vendorAccounts("mail").find(account => account.id === kec?.extra?.mail_account_id);
+    $("kecLinkedMailbox").textContent = linked ? `接收验证码 · ${linked.username}` : "请编辑账号并关联邮箱";
+    $("kecLinkedMailbox").title = $("kecLinkedMailbox").textContent;
+    mailTestId += 1;
+    $("testMailConnectionBtn").disabled = !HQYL.activeAccount("mail");
+    $("mailConnectionStatus").hidden = true;
+  }
+
+  function openKecAccount(existing = null) {
+    if (!HQYL.vendorAccounts("mail").length) {
+      HQYL.openAccountDialog("mail", () => openKecAccount(existing));
+      return;
+    }
+    HQYL.openAccountDialog("kec", null, existing);
+  }
+
+  async function testMailConnection() {
+    const mailbox = HQYL.activeAccount("mail");
+    if (!mailbox) return;
+    const id = ++mailTestId;
+    const status = $("mailConnectionStatus");
+    const button = $("testMailConnectionBtn");
+    button.disabled = true;
+    status.hidden = false;
+    status.textContent = "正在测试邮箱连接…";
+    try {
+      const result = await HQYL.api().test_mail_connection(mailbox.id);
+      if (id !== mailTestId) return;
+      status.textContent = result.ok ? "邮箱连接成功" : result.error || "连接失败，请检查 IMAP 服务和邮箱授权码";
+    } catch {
+      if (id === mailTestId) status.textContent = "连接失败，请确认客户端支持邮箱连接测试";
+    } finally {
+      if (id === mailTestId) button.disabled = false;
+    }
   }
 
   async function selectAccount(vendor) {
@@ -94,8 +150,9 @@
       const result = await HQYL.api().select_account(vendor, select.value);
       if (!result.ok) throw new Error(result.error || "切换账号失败");
       HQYL.applyAccountState(result.account_state || {});
-      HQYL.showToast("运行账号已切换");
+      HQYL.showToast(vendor === "mail" ? "已切换当前邮箱，KEC 关联保持不变" : "运行账号已切换");
     } catch (error) {
+      renderAccountManager(vendor);
       HQYL.showToast(error.message || String(error));
     }
   }
@@ -378,6 +435,11 @@
       $("addZiniaoAccountBtn").addEventListener("click", () => HQYL.openAccountDialog("ziniao"));
       $("addBigsellerAccountBtn").addEventListener("click", () => HQYL.openAccountDialog("bigseller"));
       $("addEchotikAccountBtn").addEventListener("click", () => HQYL.openAccountDialog("echotik"));
+      $("addMailAccountBtn").addEventListener("click", () => HQYL.openAccountDialog("mail"));
+      $("editMailAccountBtn").addEventListener("click", () => HQYL.openAccountDialog("mail", null, HQYL.activeAccount("mail")));
+      $("testMailConnectionBtn").addEventListener("click", testMailConnection);
+      $("addKecAccountBtn").addEventListener("click", () => openKecAccount());
+      $("editKecAccountBtn").addEventListener("click", () => openKecAccount(HQYL.activeAccount("kec")));
       Object.keys(ACCOUNT_MANAGERS).forEach((vendor) => {
         const meta = ACCOUNT_MANAGERS[vendor];
         $(meta.select).addEventListener("change", () => selectAccount(vendor));

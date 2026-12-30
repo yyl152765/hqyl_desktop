@@ -157,6 +157,15 @@ class LauncherPageTests(unittest.TestCase):
         self.assertIn("lazada-monthly-report.html", source)
         self.assertIn("月度账单", source)
 
+    def test_kec_bill_download_has_its_own_entry_and_menu(self) -> None:
+        page = resolve_entry_html(["--page=kec-bill-download"])
+        self.assertEqual(page.name, "kec-bill-download.html")
+        assets = page.parents[1] / "assets"
+        self.assertIn('id: "kec_bill_download", href: "kec-bill-download.html"',
+                      (assets / "common.js").read_text(encoding="utf-8"))
+        self.assertIn('kec_bill_download: { href: "kec-bill-download.html"',
+                      (assets / "pages/dashboard.js").read_text(encoding="utf-8"))
+
     def test_kec_reconciliation_has_development_entry_and_menu(self) -> None:
         page = resolve_entry_html(["--page=kec-reconciliation"])
         self.assertEqual(page.name, "kec-reconciliation.html")

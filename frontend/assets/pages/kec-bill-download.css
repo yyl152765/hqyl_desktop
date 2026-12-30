@@ -1,0 +1,57 @@
+.kec-layout { align-items: start; }
+.kec-layout .right-stack, .kec-layout .form-grid > *, .kec-layout label { min-width: 0; }
+.kec-layout .flow-account-copy small, #resultPath { overflow-wrap: anywhere; }
+.kec-layout .output-field { display: grid; gap: 6px; }
+.kec-periods {
+  border: 1px solid var(--separator);
+  border-radius: var(--radius-md);
+  padding: 0 14px;
+}
+.kec-period {
+  display: grid;
+  align-items: center;
+  grid-template-columns: auto 1fr auto;
+  gap: 8px;
+  padding: 5px 0;
+}
+.kec-period + .kec-period { border-top: 1px solid var(--separator); }
+.kec-period .checkbox-field span { font-size: 13px; font-weight: 600; }
+.kec-period output { color: var(--accent-text); font-size: 13px; font-variant-numeric: tabular-nums; }
+.kec-period:has(input:not(:checked)) output { color: var(--label-2); }
+.kec-days {
+  padding: 0 0 12px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 14px;
+}
+.kec-days small { grid-column: 1 / -1; }
+.kec-days:has(input:disabled) { opacity: .65; }
+#reuseSection { border-top: 1px solid var(--separator); padding-bottom: 12px; }
+#reuseHint { padding-left: 26px; }
+#formHint, #columnHint { color: var(--amber); }
+#mailCodeForm { border-color: var(--amber-border); }
+#mailCodeForm .input-action { margin: 14px 20px 18px; }
+.kec-counts {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1.25fr;
+  margin: 18px 20px;
+  gap: 8px;
+}
+.kec-counts dt { color: var(--label-2); font-size: 12px; }
+.kec-counts dd { margin: 4px 0 0; font-size: 21px; font-weight: 600; font-variant-numeric: tabular-nums; }
+#resultPath { margin: 0 20px 14px; }
+.kec-layout .log-surface { height: clamp(320px, 46vh, 520px); }
+@media (max-height: 820px) {
+  #downloadForm .section-head { padding-top: 14px; }
+  #downloadForm .flow-account-bar { margin-top: 10px; padding-block: 8px; }
+  #downloadForm .form-grid { row-gap: 10px; padding-block: 12px; }
+  #downloadForm .checkbox-field { min-height: 32px; }
+  .kec-period { padding-block: 2px; }
+  .kec-days, #reuseSection { padding-bottom: 8px; }
+}
+@media (max-width: 540px) {
+  .kec-period { grid-template-columns: auto 1fr; gap: 0 8px; }
+  .kec-period output { grid-column: 1 / -1; padding: 0 0 8px 26px; }
+  .kec-layout .flow-account-bar { grid-template-columns: 32px minmax(0, 1fr); }
+  .kec-layout .account-link-button { grid-column: 2; justify-self: start; }
+}

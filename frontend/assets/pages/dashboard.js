@@ -40,6 +40,7 @@
     mabang_warehouse_permission: { href: "mabang-warehouse-permission.html", icon: "shield", tone: "violet" },
     mabang_developer_permission: { href: "mabang-developer-permission.html", icon: "account", tone: "blue" },
     echotik_collect: { href: "echotik-collect.html", icon: "echotik", tone: "teal" },
+    kec_bill_download: { href: "kec-bill-download.html", icon: "download", tone: "blue" },
     kec_reconciliation: { href: "kec-reconciliation.html", icon: "scale", tone: "teal" },
     tax_declaration: { href: "tax-declaration.html", icon: "invoice", tone: "orange" },
     vietnam_income_reconciliation: { href: "vietnam-income-reconciliation.html", icon: "scale", tone: "violet" },
@@ -51,6 +52,7 @@
     joint: "紫鸟 + 马帮 ERP",
     bigseller: "BigSeller",
     echotik: "EchoTik",
+    kec: "KEC",
   };
   const PREVIEW_TOOLS = [
     { key: "temu_on_sale_export", name: "TEMU 在售商品导出", description: "自定义选店、原文件归档、全部在售 SKU 汇总与失败重试。", vendor: "ziniao" },
@@ -92,6 +94,7 @@
     { key: "erp_sku_earliest_store", name: "ERP抓取链接", description: "直连 ERP 只读库，支持按创建时间、浏览量或销量查询 TOP1 店铺（状态顺延、不含已封禁），也支持统计正常/已售完在线链接数量。", vendor: "local" },
     { key: "erp_sku_promo_price", name: "ERP SKU 促销价查询", description: "直连 ERP 只读库，按店铺组与变体 SKU 模糊匹配，统计促销价众数（并列取最低价）并导出 Excel。", vendor: "local" },
     { key: "echotik_collect", name: "EchoTik 商品达人采集", description: "固定泰国站，按关键词采集商品库和商品达人列表。", vendor: "echotik" },
+    { key: "kec_bill_download", name: "KEC 账单数据下载", description: "下载越南胡志明仓的入库和出库明细，按账单月份生成 Excel。", vendor: "kec" },
     { key: "kec_reconciliation", name: "KEC 对账", description: "核对 KEC 账单五项费用，仓租费改以实际体积为核算基数并回查马帮订单。", vendor: "mabang" },
     { key: "tax_declaration", name: "电子税务局申报", description: "批量导出申报记录，或在确认后执行正式申报并导出。", vendor: "local" },
   ];

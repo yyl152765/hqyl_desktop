@@ -23,7 +23,7 @@ except ImportError:
 
 FRONTEND = Path(__file__).resolve().parents[1] / "frontend"
 STORAGE_KEY = "hqyl.sidebar.v1"
-GROUP_COUNTS = {"finance": 3, "mabang": 16, "ziniao": 14, "tools": 1, "echotik": 1, "bigseller": 5, "erp": 2}
+GROUP_COUNTS = {"finance": 4, "mabang": 16, "ziniao": 14, "tools": 1, "echotik": 1, "bigseller": 5, "erp": 2}
 
 
 class QuietHandler(SimpleHTTPRequestHandler):
@@ -148,6 +148,7 @@ class SidebarNavigationTests(unittest.TestCase):
             "付款日期 美元": ["developer_sales_income_summary"],
             "tIkToK 样品": ["sample_registration"],
             "TEMU 物流": ["temu_shipping_channel"],
+            "KEC 胡志明 下载": ["kec_bill_download"],
         }
         for query, expected_ids in cases.items():
             with self.subTest(query=query):

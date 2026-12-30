@@ -6,11 +6,12 @@ import re
 import sys
 import tempfile
 import threading
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, timedelta
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
+from backend.core.account_secrets import protect_password, unprotect_password
 from backend.update_sources import DEFAULT_UPDATE_MANIFEST_URL, normalize_manifest_url
 from backend.runtime_paths import superbrowser_root
 
@@ -21,6 +22,7 @@ _GROUP_SALES_RUN_DIR = re.compile(r"菲律宾各组商品销量报表_\d{8}_\d{8
 _INCOME_EXPENSE_RUN_DIR = re.compile(r"马帮收支报表_\d{8}_\d{8}_\d{8}_\d{6}_\d{6}")
 DEFAULT_ROWS_PER_PAGE = 500
 _SETTINGS_LOCK = threading.RLock()
+PROTECTED_ACCOUNT_VENDORS = frozenset({"kec", "mail"})
 
 
 @dataclass(frozen=True)
@@ -29,8 +31,15 @@ class BoundAccount:
     vendor: str
     name: str
     username: str
-    password: str
+    password: str = field(repr=False)
     extra: dict[str, Any] = field(default_factory=dict)
+    password_dpapi: str = field(default="", repr=False)
+
+    def login_password(self) -> str:
+        # Decrypt only the account being used, never while reading general settings.
+        if self.password_dpapi and self.vendor in PROTECTED_ACCOUNT_VENDORS:
+            return unprotect_password(self.password_dpapi)
+        return self.password
 
 
 @dataclass(frozen=True)
@@ -283,8 +292,14 @@ class ConfigStore:
         return settings
 
     def _write_settings(self, settings: AppSettings) -> None:
+        payload = asdict(settings)
+        for account in payload["accounts"]:
+            if account["vendor"] in PROTECTED_ACCOUNT_VENDORS:
+                account.pop("password")
+            else:
+                account.pop("password_dpapi")
         self.config_path.write_text(
-            json.dumps(asdict(settings), ensure_ascii=False, indent=2),
+            json.dumps(payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
 
@@ -418,10 +433,21 @@ def _coerce_accounts(value: Any) -> list[BoundAccount]:
                 username=str(item.get("username") or "").strip(),
                 password=str(item.get("password") or ""),
                 extra=extra_raw if isinstance(extra_raw, dict) else {},
+                password_dpapi=str(item.get("password_dpapi") or ""),
             )
         else:
             continue
-        if not account.id or not account.vendor or not account.username or not account.password or account.id in seen:
+        if not account.id or not account.vendor or not account.username or account.id in seen:
+            continue
+        if account.vendor in PROTECTED_ACCOUNT_VENDORS:
+            protected = protect_password(account.password) if account.password else account.password_dpapi
+            if not protected:
+                continue
+            extra = {}
+            if account.vendor == "kec":
+                extra = {"mail_account_id": str(account.extra.get("mail_account_id") or "").strip()}
+            account = replace(account, password="", password_dpapi=protected, extra=extra)
+        elif not account.password:
             continue
         seen.add(account.id)
         result.append(account)

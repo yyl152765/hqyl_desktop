@@ -1054,7 +1054,9 @@ h2 {
 }
 
 .account-provider-logo.echotik-icon,
-.flow-account-icon.echotik-icon {
+.flow-account-icon.echotik-icon,
+.account-provider-logo.kec-icon,
+.flow-account-icon.kec-icon {
   border-color: var(--green-border);
   background: var(--green-soft);
   color: var(--green-strong);
@@ -1443,6 +1445,13 @@ select:focus {
 
 .account-detail.empty { display: none; }
 
+.account-detail-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
 .account-avatar {
   display: grid;
   width: 36px;
@@ -1748,6 +1757,11 @@ select:focus {
   backdrop-filter: blur(28px) saturate(180%);
   color: var(--label);
   box-shadow: var(--shadow-modal);
+}
+
+.account-dialog {
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
 }
 
 .account-dialog-header {

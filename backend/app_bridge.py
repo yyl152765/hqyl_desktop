@@ -13,7 +13,10 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from backend.config_store import AppSettings, BoundAccount, ConfigStore, default_date_range, ensure_output_directory
+from backend.config_store import (
+    PROTECTED_ACCOUNT_VENDORS, AppSettings, BoundAccount, ConfigStore, default_date_range, ensure_output_directory,
+)
+from backend.core import kec_mail
 from backend.output_paths import directory_scope_key, resolve_output_directories
 from backend.sidebar_preferences import SidebarPreferencesStore
 from backend.services import mabang_order_logistics_query, mabang_order_weight_export, ph_cancel_refund_sync
@@ -185,7 +188,7 @@ from backend.services.vietnam_final_reconciliation import (
     validate_vietnam_final_reconciliation_payload,
 )
 from backend.build_profile import annotate_app_info, requires_internal_runtime
-from backend.task_manager import TaskManager
+from backend.task_manager import TaskCodePrompt, TaskManager
 from backend.core.ziniao_browser import ZiniaoBrowser, account_profile as ziniao_account_profile, runtime_paths as ziniao_runtime_paths
 from backend.services import temu_on_sale_export as temu_export
 from backend.services import temu_fee_refund_export as temu_fee_refund
@@ -208,8 +211,11 @@ from backend.update_service import (
 )
 
 
-APP_VERSION = "1.0.56"
+APP_VERSION = "1.0.57"
 APP_NAME = "寰球云联自动化平台"
+_KEC_DOWNLOAD_TOOL = "kec_bill_download"
+_KEC_DOWNLOAD_TITLE = "KEC 账单数据下载"
+_KEC_DOWNLOAD_OPTIONS = ("month", "inbound", "outbound", "before_days", "after_days", "full_columns", "reuse_reports")
 
 
 class AppBridge:
@@ -241,6 +247,7 @@ class AppBridge:
         self._shopee_id_invoice_previews: dict[str, dict[str, Any]] = {}
         self._campaign_operation_lock = threading.Lock()
         self._campaign_download_start_lock = threading.Lock()
+        self._kec_download_start_lock = threading.Lock()
 
     def get_sidebar_preferences(self) -> dict[str, Any]:
         try:
@@ -269,6 +276,7 @@ class AppBridge:
             "date_range": default_date_range(),
             "settings": _settings_payload(settings),
             "account_state": _account_state_payload(settings),
+            _KEC_DOWNLOAD_TOOL: resolve_output_directories(settings, _KEC_DOWNLOAD_TOOL),
             "ph_cancel_refund_sync": resolve_output_directories(settings, ph_cancel_refund_sync.TOOL),
             "mabang_order_weight_export": {
                 **mabang_order_weight_export.default_period(),
@@ -556,6 +564,13 @@ class AppBridge:
                     "vendor": "mabang",
                 },
                 {
+                    "key": _KEC_DOWNLOAD_TOOL,
+                    "name": _KEC_DOWNLOAD_TITLE,
+                    "description": "下载越南胡志明仓的入库和出库明细，按账单月份生成 Excel。",
+                    "status": "ready",
+                    "vendor": "kec",
+                },
+                {
                     "key": "kec_reconciliation",
                     "name": "KEC 对账",
                     "description": "核对 KEC 账单的仓储费、卸货费、出库耗材、退件上架费与杂费，回查马帮订单并导出结果。",
@@ -582,6 +597,8 @@ class AppBridge:
     def save_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
         try:
             updates = dict(payload or {})
+            if "accounts" in updates or "active_account_ids" in updates:
+                return {"ok": False, "error": "请通过账号管理修改账号"}
             if "output_dir" in updates:
                 updates["output_dir"] = str(ensure_output_directory(updates["output_dir"]))
             settings = self.config_store.save(updates)
@@ -601,6 +618,12 @@ class AppBridge:
             return {"ok": False, "error": str(exc)}
 
     def add_account(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._save_account(payload, editing=False)
+
+    def update_account(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._save_account(payload, editing=True)
+
+    def _save_account(self, payload: dict[str, Any], *, editing: bool) -> dict[str, Any]:
         vendor = str((payload or {}).get("vendor") or "").strip().lower()
         name = str((payload or {}).get("name") or "").strip()
         username = str((payload or {}).get("username") or "").strip()
@@ -608,43 +631,91 @@ class AppBridge:
         extra_raw = (payload or {}).get("extra")
         extra = extra_raw if isinstance(extra_raw, dict) else {}
 
-        allowed_vendors = {"mabang", "ziniao", "bigseller", "echotik"}
+        allowed_vendors = {"mabang", "ziniao", "bigseller", "echotik"} | PROTECTED_ACCOUNT_VENDORS
         if vendor not in allowed_vendors:
             return {"ok": False, "error": f"不支持的账号类型：{vendor}"}
+        if editing and vendor not in PROTECTED_ACCOUNT_VENDORS:
+            return {"ok": False, "error": "该平台暂不支持编辑账号"}
         if not username:
             label = _vendor_label(vendor) + "账号"
             return {"ok": False, "error": f"请输入{label}"}
-        if not password:
+        if not password and not editing:
+            if vendor == "mail":
+                return {"ok": False, "error": "请输入 163 邮箱客户端授权码"}
             label = _vendor_label(vendor) + "密码"
             return {"ok": False, "error": f"请输入{label}"}
+        settings = self.config_store.load()
+        previous = None
+        if editing:
+            account_id = str(payload.get("id") or "").strip()
+            previous = next((a for a in settings.accounts if a.id == account_id and a.vendor == vendor), None)
+            if previous is None:
+                return {"ok": False, "error": "账号不存在或已被删除"}
+            if previous.username != username:
+                return {"ok": False, "error": "登录账号无法修改，请添加新账号"}
         if vendor == "ziniao":
             company = str(extra.get("company") or "").strip()
             if not company:
                 return {"ok": False, "error": "请输入紫鸟公司名"}
             extra = {"company": company}
+        elif vendor == "kec":
+            mail_id = str(extra.get("mail_account_id") or "").strip()
+            if not any(a.vendor == "mail" and a.id == mail_id for a in settings.accounts):
+                return {"ok": False, "error": "请先添加并选择关联的 163 邮箱"}
+            if password and not password.strip():
+                return {"ok": False, "error": "请输入 KEC 登录密码"}
+            extra = {"mail_account_id": mail_id}
         else:
             extra = {}
-
-        settings = self.config_store.load()
+        if vendor == "mail" and password:
+            try:
+                username, password = kec_mail.validate_mail_credentials(username, password)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
         if any(
-            account.vendor == vendor and account.username.casefold() == username.casefold()
+            account is not previous and account.vendor == vendor and account.username.casefold() == username.casefold()
             for account in settings.accounts
         ):
             label = _vendor_label(vendor)
             return {"ok": False, "error": f"该{label}账号已经绑定，请直接选择使用"}
 
         account = BoundAccount(
-            id=uuid4().hex,
+            id=previous.id if previous else uuid4().hex,
             vendor=vendor,
             name=name or str(extra.get("company") or "").strip() or username,
             username=username,
             password=password,
             extra=extra,
+            password_dpapi=previous.password_dpapi if previous and not password else "",
         )
-        settings.accounts.append(account)
-        settings.active_account_ids[vendor] = account.id
-        saved = self.config_store.save(settings)
+        if previous:
+            settings.accounts[settings.accounts.index(previous)] = account
+        else:
+            settings.accounts.append(account)
+            settings.active_account_ids[vendor] = account.id
+        try:
+            saved = self.config_store.save(settings)
+        except (ValueError, OSError):
+            return {"ok": False, "error": "账号保存失败，请检查 Windows 用户及本机配置目录权限"}
         return {"ok": True, "account_state": _account_state_payload(saved)}
+
+    def test_mail_connection(self, account_id: str) -> dict[str, Any]:
+        target_id = str(account_id or "").strip()
+        settings = self.config_store.load()
+        mail = next((a for a in settings.accounts if a.vendor == "mail" and a.id == target_id), None)
+        if mail is None:
+            return {"ok": False, "error": "请选择已保存的邮箱账号"}
+        try:
+            credentials = mail.login_password()
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        try:
+            kec_mail.test_mail_connection(mail.username, credentials)
+        except TimeoutError:
+            return {"ok": False, "error": "连接 163 邮箱超时，请检查网络后重试"}
+        except Exception:
+            return {"ok": False, "error": "连接失败，请检查邮箱地址、授权码、IMAP 服务和网络"}
+        return {"ok": True}
 
     def delete_account(self, account_id: str) -> dict[str, Any]:
         target_id = str(account_id or "").strip()
@@ -652,6 +723,10 @@ class AppBridge:
         target = next((account for account in settings.accounts if account.id == target_id), None)
         if target is None:
             return {"ok": False, "error": "账号不存在或已被删除"}
+        if target.vendor == "mail" and any(
+            a.vendor == "kec" and a.extra.get("mail_account_id") == target_id for a in settings.accounts
+        ):
+            return {"ok": False, "error": "此邮箱已关联 KEC 账号，请先在 KEC 账号中更换邮箱或删除关联账号"}
         settings.accounts = [account for account in settings.accounts if account.id != target_id]
         if settings.active_account_ids.get(target.vendor) == target_id:
             settings.active_account_ids.pop(target.vendor, None)
@@ -1708,6 +1783,75 @@ class AppBridge:
                 "end_date": job.end_date,
             },
         )
+
+    def start_kec_bill_download(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            return {"ok": False, "error": "请检查 KEC 下载参数"}
+        # Serialize only KEC launches. Other tools retain their normal concurrency rules.
+        with self._kec_download_start_lock:
+            latest = self.tasks.latest_snapshot(_KEC_DOWNLOAD_TOOL)
+            if latest.get("status") in {"pending", "running"}:
+                return {"ok": False, "error": "已有 KEC 账单下载任务正在运行"}
+            try:
+                from backend.services.kec_bill_download import run_kec_download, validate_kec_download
+
+                options = {key: payload[key] for key in (*_KEC_DOWNLOAD_OPTIONS, "output_dir") if key in payload}
+                options.setdefault("reuse_reports", False)
+                request = self._payload_with_account(options, "kec")
+                if not str(request.get("output_dir") or "").strip():
+                    request["output_dir"] = resolve_output_directories(
+                        self.config_store.load(), _KEC_DOWNLOAD_TOOL
+                    )["output_dir"]
+                job = validate_kec_download(request)
+                context = {key: getattr(job, key) for key in _KEC_DOWNLOAD_OPTIONS}
+                context.update(account_id=request["account_id"], output_dir=str(job.output_dir))
+                self.config_store.save({"tool_output_dirs": {
+                    directory_scope_key(_KEC_DOWNLOAD_TOOL): context["output_dir"]
+                }})
+            except AccountRequiredError as exc:
+                return {"ok": False, "requires_account": True, "vendor": exc.vendor, "error": str(exc)}
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            except Exception:
+                return {"ok": False, "error": "准备下载失败，请检查 KEC 账号、关联邮箱和输出目录"}
+
+            cancel_event = threading.Event()
+            prompt = TaskCodePrompt()
+
+            def runner(progress):
+                try:
+                    result = run_kec_download(job, progress, cancel_event=cancel_event, manual_code=prompt.wait)
+                    fields = ("output_file", "inbound_count", "outbound_count", "excluded_count",
+                              "stopped", "message", "is_complete", "completion_message")
+                    return {key: result[key] for key in fields if key in result}
+                except TimeoutError:
+                    if cancel_event.is_set():
+                        return {"stopped": True, "message": "KEC 账单下载已停止"}
+                    return {"is_complete": False, "completion_message": "KEC 账单下载超时，请重新开始"}
+                except Exception:
+                    # Never pass a service traceback containing session details to the UI.
+                    return {"is_complete": False, "completion_message": "KEC 账单下载失败，请检查运行日志后重试"}
+
+            try:
+                return self.tasks.start(
+                    _KEC_DOWNLOAD_TITLE, runner, tool=_KEC_DOWNLOAD_TOOL, context=context,
+                    cancel_event=cancel_event, code_prompt=prompt,
+                )
+            except (OSError, RuntimeError):
+                return {"ok": False, "error": "无法启动 KEC 账单下载任务，请稍后重试"}
+
+    def submit_kec_mail_code(self, task_id: str, code: str) -> dict[str, Any]:
+        if not isinstance(code, str) or len(code) != 6 or not code.isascii() or not code.isdigit():
+            return {"ok": False, "error": "请输入 6 位数字验证码"}
+        if not self.tasks.submit_code(str(task_id or ""), _KEC_DOWNLOAD_TOOL, code):
+            return {"ok": False, "error": "当前任务未在等待验证码，请查看运行进度"}
+        return {"ok": True}
+
+    def stop_kec_bill_download(self, task_id: str) -> dict[str, Any]:
+        task_id = str(task_id or "")
+        if self.tasks.snapshot(task_id).get("tool") != _KEC_DOWNLOAD_TOOL:
+            return {"ok": False, "error": "未找到对应的 KEC 账单下载任务"}
+        return self.tasks.request_stop(task_id)
 
     def get_kec_reconciliation_info(self) -> dict[str, Any]:
         from backend.services.kec_reconciliation import DEFAULT_MABANG_BASE_URL
@@ -4355,7 +4499,15 @@ class AppBridge:
             raise AccountRequiredError(vendor, f"请先绑定并选择{_vendor_label(vendor)}账号")
         request_payload["account_id"] = account.id
         request_payload["username"] = account.username
-        request_payload["password"] = account.password
+        request_payload["password"] = account.login_password() if vendor in PROTECTED_ACCOUNT_VENDORS else account.password
+        if vendor == "kec":
+            mail_id = account.extra.get("mail_account_id")
+            mail = next((a for a in settings.accounts if a.vendor == "mail" and a.id == mail_id), None)
+            if mail is None:
+                raise AccountRequiredError("mail", "请在设置中为 KEC 账号关联有效的 163 邮箱")
+            request_payload["mail_account_id"] = mail.id
+            request_payload["mail_address"] = mail.username
+            request_payload["mail_password"] = mail.login_password()
         if vendor == "ziniao":
             request_payload["company"] = str(
                 account.extra.get("company") or account.name or ""
@@ -4530,6 +4682,8 @@ class AccountRequiredError(ValueError):
 
 def _vendor_label(vendor: str) -> str:
     return {
+        "kec": "KEC",
+        "mail": "163 邮箱",
         "mabang": "马帮",
         "ziniao": "紫鸟",
         "bigseller": "BigSeller",

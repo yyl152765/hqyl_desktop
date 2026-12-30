@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>设置</title>
     <link rel="icon" type="image/png" href="../assets/logo.png" />
-    <link rel="stylesheet" href="../assets/app.css?v=20261225" />
+    <link rel="stylesheet" href="../assets/app.css?v=20261229" />
   </head>
   <body>
     <div class="app-shell">
@@ -22,7 +22,7 @@
         </header>
         <section class="settings-grid standalone-settings">
           <section id="accountSettingsCard" class="account-settings-surface">
-            <p class="account-intro">选择每个平台运行流程时使用的账号。密码仅在添加时输入，保存后不再显示。</p>
+            <p class="account-intro">选择每个平台运行流程时使用的账号。保存后，密码和邮箱授权码不会再显示。</p>
             <div id="mabangProviderCard" class="surface account-provider-card">
               <div class="account-provider-summary"><span class="account-provider-logo">M</span><div class="account-provider-copy"><div class="account-provider-title-row"><strong>马帮 ERP</strong><span id="mabangAccountStatus" class="account-status empty">未绑定</span></div><p>菲律宾销量报表、SKU 采购日志等马帮流程共用当前选择的账号。</p></div></div>
               <button id="addMabangAccountBtn" class="secondary account-add-button" type="button">＋ 添加马帮账号</button>
@@ -46,6 +46,51 @@
               <button id="addEchotikAccountBtn" class="secondary account-add-button" type="button">＋ 添加 EchoTik 账号</button>
               <div class="account-control-grid"><label class="account-select-field"><span>当前使用账号</span><select id="echotikAccountSelect"></select></label><button id="deleteEchotikAccountBtn" class="danger-secondary" type="button" disabled>删除账号</button></div>
               <div id="echotikAccountDetail" class="account-detail empty"><div class="account-avatar">?</div><div class="account-detail-copy"><small>账号信息</small><strong id="selectedEchotikAccountName">尚未绑定账号</strong><span id="selectedEchotikAccountUsername">点击“添加 EchoTik 账号”开始绑定</span></div><div class="credential-privacy">密码不在页面显示</div></div>
+            </div>
+            <div id="mailProviderCard" class="surface account-provider-card">
+              <div class="account-provider-summary">
+                <span class="account-provider-logo">@</span>
+                <div class="account-provider-copy">
+                  <div class="account-provider-title-row"><strong>网易 163 邮箱</strong><span id="mailAccountStatus" class="account-status empty">未绑定</span></div>
+                  <p>先添加接收验证码的邮箱，再到 KEC 账号中关联。切换此处的邮箱不会更改已有的关联。</p>
+                </div>
+              </div>
+              <button id="addMailAccountBtn" class="secondary account-add-button" type="button">＋ 添加邮箱</button>
+              <div class="account-control-grid">
+                <label class="account-select-field"><span>当前邮箱</span><select id="mailAccountSelect"></select></label>
+                <button id="deleteMailAccountBtn" class="danger-secondary" type="button" disabled>删除邮箱</button>
+              </div>
+              <div id="mailAccountDetail" class="account-detail empty">
+                <div class="account-avatar">?</div>
+                <div class="account-detail-copy"><small>邮箱信息</small><strong id="selectedMailAccountName">尚未添加邮箱</strong><span id="selectedMailAccountUsername"></span></div>
+                <div class="account-detail-buttons">
+                  <button id="editMailAccountBtn" class="account-link-button" type="button">编辑邮箱</button>
+                  <button id="testMailConnectionBtn" class="secondary compact-btn" type="button">测试连接</button>
+                </div>
+              </div>
+              <p id="mailConnectionStatus" class="account-intro" role="status" hidden></p>
+            </div>
+            <div id="kecProviderCard" class="surface account-provider-card">
+              <div class="account-provider-summary">
+                <span class="account-provider-logo kec-icon">K</span>
+                <div class="account-provider-copy">
+                  <div class="account-provider-title-row"><strong>KEC</strong><span id="kecAccountStatus" class="account-status empty">未绑定</span></div>
+                  <p>下载胡志明仓账单时，使用选中账号和关联邮箱。KEC 登录入口使用 HTTP，请仅在受信任的网络中使用。</p>
+                </div>
+              </div>
+              <button id="addKecAccountBtn" class="secondary account-add-button" type="button">＋ 添加 KEC 账号</button>
+              <div class="account-control-grid">
+                <label class="account-select-field"><span>当前使用账号</span><select id="kecAccountSelect"></select></label>
+                <button id="deleteKecAccountBtn" class="danger-secondary" type="button" disabled>删除账号</button>
+              </div>
+              <div id="kecAccountDetail" class="account-detail empty">
+                <div class="account-avatar">?</div>
+                <div class="account-detail-copy">
+                  <small>账号信息</small><strong id="selectedKecAccountName">尚未绑定账号</strong><span id="selectedKecAccountUsername"></span>
+                  <span id="kecLinkedMailbox"></span>
+                </div>
+                <button id="editKecAccountBtn" class="account-link-button" type="button">编辑账号</button>
+              </div>
             </div>
           </section>
           <section id="dingtalkPanel" class="surface dingtalk-settings-surface" hidden>
@@ -96,7 +141,7 @@
       </main>
     </div>
     <div id="toast" class="toast hidden"></div>
-    <script src="../assets/common.js?v=20261225"></script>
-    <script src="../assets/pages/settings.js?v=20261225"></script>
+    <script src="../assets/common.js?v=20261229"></script>
+    <script src="../assets/pages/settings.js?v=20261229"></script>
   </body>
 </html>

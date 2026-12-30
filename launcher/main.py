@@ -58,6 +58,7 @@ PAGE_ENTRIES = {
     "lazada-campaign-download": "lazada-campaign-download.html",
     "lazada-campaign-workbook": "lazada-campaign-workbook.html",
     "vietnam-income-reconciliation": "vietnam-income-reconciliation.html",
+    "kec-bill-download": "kec-bill-download.html",
     "kec-reconciliation": "kec-reconciliation.html",
     "shopee-id-monthly-invoice": "shopee-id-monthly-invoice.html",
     "tax-declaration": "tax-declaration.html",

@@ -19,6 +19,8 @@ const HQYL = (() => {
     ziniao: { label: "紫鸟", title: "紫鸟账号", eyebrow: "ZINIAO BROWSER", logo: "Z", empty: "尚未绑定紫鸟账号", color: "var(--accent-purple,#7c3aed)" },
     bigseller: { label: "BigSeller", title: "BigSeller 账号", eyebrow: "BIGSELLER", logo: "B", empty: "尚未绑定 BigSeller 账号", color: "var(--accent-orange,#f97316)" },
     echotik: { label: "EchoTik", title: "EchoTik 账号", eyebrow: "ECHOTIK", logo: "E", empty: "尚未绑定 EchoTik 账号", color: "var(--green,#138a72)" },
+    mail: { label: "网易 163 邮箱", title: "网易 163 邮箱", eyebrow: "163 MAIL", logo: "@", empty: "尚未添加邮箱", color: "" },
+    kec: { label: "KEC", title: "KEC 账号", eyebrow: "KEC", logo: "K", empty: "尚未绑定 KEC 账号", color: "" },
   };
 
   function vendorMeta(vendor) {
@@ -40,6 +42,7 @@ const HQYL = (() => {
   const SIDEBAR_GROUPS = [
     { id: "finance", name: "财务流程", icon: "¥", keywords: "财务 对账 Reconciliation", items: [
       { id: "vietnam_income_reconciliation", href: "vietnam-income-reconciliation.html", name: "越南收支报表", icon: "账", tag: "越南", category: "越南 Shopee", description: "紫鸟+马帮数据核对", keywords: "ziniao mabang 收入 支出 对账" },
+      { id: "kec_bill_download", href: "kec-bill-download.html", name: "KEC 账单数据下载", icon: "K", tag: "KEC", category: "海外仓账单", description: "胡志明仓出入库明细", keywords: "kec 越南 胡志明仓 KECVN-04 入库 出库 账单 下载" },
       { id: "kec_reconciliation", href: "kec-reconciliation.html", name: "KEC 对账", icon: "K", tag: "KEC", category: "海外仓对账", description: "仓租费按实际体积核对", keywords: "kec 仓储 仓租 对账 实际体积 卸货 耗材 退件 杂费" },
       { id: "tax_declaration", href: "tax-declaration.html", name: "电子税务局申报", icon: "税", tag: "个税", category: "财务流程", description: "单位申报记录导出与批量申报", keywords: "税务 税局 申报 记录 扣缴 个税" },
     ] },
@@ -603,7 +606,7 @@ const HQYL = (() => {
   function applyAccountState(accountState) {
     state.accounts = Array.isArray(accountState.accounts) ? accountState.accounts : [];
     state.activeAccountIds = accountState.active_account_ids || {};
-    ["mabang", "ziniao", "bigseller", "echotik"].forEach((vendor) => {
+    Object.keys(VENDOR_META).forEach((vendor) => {
       const account = activeAccount(vendor);
       const meta = vendorMeta(vendor);
       document.querySelectorAll(`[data-active-account-name][data-vendor="${vendor}"]`).forEach((element) => {
@@ -762,7 +765,8 @@ const HQYL = (() => {
     if (task.status === "running" || task.status === "pending") {
       if (task.stop_requested) {
         setBadge("pending", "停止中");
-        if ($("statusText")) $("statusText").textContent = "正在停止任务，未提交支付的店铺将立即跳过";
+        if ($("statusText")) $("statusText").textContent = task.tool === "shopee_ads"
+          ? "正在停止任务，未提交支付的店铺将立即跳过" : "正在停止任务";
       } else {
         setBadge("running", "运行中");
         if ($("statusText")) $("statusText").textContent = "任务运行中";
@@ -911,18 +915,20 @@ const HQYL = (() => {
   function ensureQuickAccountModal() {
     if ($("quickAccountModal")) return;
     document.body.insertAdjacentHTML("beforeend", `
-      <div id="quickAccountModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div id="quickAccountModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="quickAccountTitle">
         <form id="quickAccountForm" class="account-dialog">
           <div class="account-dialog-header">
             <div class="account-dialog-brand"><span id="quickAccountLogo" class="account-provider-logo large">M</span><div><div id="quickAccountEyebrow" class="section-eyebrow">ACCOUNT</div><h2 id="quickAccountTitle">绑定账号</h2></div></div>
-            <button id="closeQuickAccountBtn" class="modal-close" type="button">×</button>
+            <button id="closeQuickAccountBtn" class="modal-close" type="button" aria-label="关闭账号窗口">×</button>
           </div>
-          <div class="account-required-notice"><strong>运行前需要绑定账号</strong><span>添加成功后会自动继续当前操作。</span></div>
+          <div id="quickAccountNotice" class="account-required-notice"><strong></strong><span></span></div>
           <div class="account-dialog-body">
             <label id="quickCompanyField" hidden><span>紫鸟公司名</span><input id="quickCompany" /></label>
             <label><span>账号名称 <small>选填</small></span><input id="quickAccountName" maxlength="40" /></label>
             <label><span id="quickUsernameLabel">登录账号</span><input id="quickUsername" autocomplete="username" required /></label>
             <label><span id="quickPasswordLabel">登录密码</span><input id="quickPassword" type="password" autocomplete="new-password" required /></label>
+            <label id="quickMailField" hidden><span>接收 KEC 验证码的邮箱</span><select id="quickMailAccount"></select></label>
+            <div id="quickMailHint" class="credential-tip" hidden>请先在网易 163 邮箱开启 IMAP 服务，填写客户端授权码。登录 KEC 时会自动读取验证码。</div>
           </div>
           <div class="account-dialog-actions"><button id="cancelQuickAccountBtn" class="secondary" type="button">取消</button><button id="submitQuickAccountBtn" class="primary" type="submit">确认绑定</button></div>
         </form>
@@ -936,57 +942,92 @@ const HQYL = (() => {
   }
 
   let quickAccountVendor = "mabang";
+  let editingAccountId = "";
 
-  function openAccountDialog(vendor, continuation = null) {
+  function openAccountDialog(vendor, continuation = null, existing = null) {
     ensureQuickAccountModal();
     quickAccountVendor = vendor;
     state.accountContinuation = continuation;
     const ziniao = vendor === "ziniao";
+    const mail = vendor === "mail";
+    const kec = vendor === "kec";
+    editingAccountId = (mail || kec) && existing?.vendor === vendor ? existing.id : "";
     const meta = vendorMeta(vendor);
     $("quickAccountForm").reset();
+    const notice = $("quickAccountNotice");
+    notice.hidden = typeof continuation !== "function";
+    notice.querySelector("strong").textContent = mail ? "请先添加接收验证码的邮箱" : "运行前需要绑定账号";
+    notice.querySelector("span").textContent = mail ? "保存邮箱后会继续绑定 KEC 账号。" : "添加成功后会自动继续当前操作。";
     $("quickCompanyField").hidden = !ziniao;
     $("quickCompany").required = ziniao;
     $("quickAccountLogo").textContent = meta.logo;
     $("quickAccountLogo").style.background = meta.color || "";
     $("quickAccountEyebrow").textContent = meta.eyebrow;
-    $("quickAccountTitle").textContent = `绑定${meta.label}账号`;
-    $("quickUsernameLabel").textContent = `${meta.label}账号`;
-    $("quickPasswordLabel").textContent = `${meta.label}密码`;
+    $("quickAccountTitle").textContent = (editingAccountId ? "编辑" : "绑定") + (mail ? meta.title : `${meta.label}账号`);
+    $("quickAccountName").value = editingAccountId ? existing.name : "";
+    $("quickUsernameLabel").textContent = mail ? "邮箱地址" : `${meta.label}账号`;
+    $("quickUsername").type = mail ? "email" : "text";
+    $("quickUsername").placeholder = mail ? "用户名@163.com" : "";
+    $("quickUsername").value = editingAccountId ? existing.username : "";
+    $("quickUsername").readOnly = Boolean(editingAccountId);
+    $("quickPasswordLabel").textContent = mail ? "邮箱授权码" : `${meta.label}密码`;
+    $("quickPassword").required = !editingAccountId;
+    $("quickPassword").placeholder = editingAccountId ? "留空保留原值" : "";
+    $("quickMailHint").hidden = !mail;
+    $("quickMailField").hidden = !kec;
+    const selector = $("quickMailAccount");
+    selector.required = kec;
+    selector.replaceChildren();
+    if (kec) {
+      const mailboxes = vendorAccounts("mail");
+      selector.add(new Option("请选择已添加的邮箱", ""));
+      for (const mailbox of mailboxes) selector.add(new Option(mailbox.username, mailbox.id));
+      const linked = editingAccountId ? existing.extra?.mail_account_id : "";
+      selector.value = linked || (mailboxes.length === 1 ? mailboxes[0].id : "");
+    }
+    $("submitQuickAccountBtn").textContent = editingAccountId ? "保存修改" : "确认绑定";
     $("quickAccountModal").classList.remove("hidden");
-    window.setTimeout(() => (ziniao ? $("quickCompany") : $("quickUsername")).focus(), 0);
+    window.setTimeout(() => $(editingAccountId ? "quickAccountName" : ziniao ? "quickCompany" : "quickUsername").focus(), 0);
   }
 
   function closeQuickAccountModal() {
+    if ($("submitQuickAccountBtn").disabled) return;
     if ($("quickAccountModal")) $("quickAccountModal").classList.add("hidden");
+    $("quickPassword").value = "";
+    editingAccountId = "";
     state.accountContinuation = null;
   }
 
   async function submitQuickAccount(event) {
     event.preventDefault();
     const button = $("submitQuickAccountBtn");
+    if (button.disabled) return;
     button.disabled = true;
-    button.textContent = "正在绑定...";
+    button.textContent = "正在保存...";
     try {
       const isZiniao = quickAccountVendor === "ziniao";
       const company = isZiniao ? $("quickCompany").value.trim() : "";
-      const result = await api().add_account({
+      const payload = {
         vendor: quickAccountVendor,
         name: $("quickAccountName").value.trim() || company,
         username: $("quickUsername").value.trim(),
         password: $("quickPassword").value,
-        extra: isZiniao ? { company } : {},
-      });
-      if (!result.ok) throw new Error(result.error || "账号绑定失败");
+        extra: isZiniao ? { company } : quickAccountVendor === "kec" ? { mail_account_id: $("quickMailAccount").value } : {},
+      };
+      const editing = Boolean(editingAccountId);
+      const result = editing ? await api().update_account({ ...payload, id: editingAccountId }) : await api().add_account(payload);
+      if (!result.ok) return showToast(result.error || "账号保存失败");
       const continuation = state.accountContinuation;
       applyAccountState(result.account_state || {});
+      button.disabled = false;
       closeQuickAccountModal();
-      showToast("账号绑定成功");
+      showToast(editing ? "账号已更新" : "账号绑定成功");
       if (typeof continuation === "function") await continuation();
     } catch (error) {
-      showToast(error.message || String(error));
+      showToast(["kec", "mail"].includes(quickAccountVendor) ? "账号保存失败，请检查客户端连接" : error.message || String(error));
     } finally {
       button.disabled = false;
-      button.textContent = "确认绑定";
+      button.textContent = editingAccountId ? "保存修改" : "确认绑定";
     }
   }
 
@@ -1085,6 +1126,12 @@ const HQYL = (() => {
     if (previewParams.get("account") === "echotik") {
       accounts = [{ id: "preview-echotik", vendor: "echotik", name: "EchoTik 预览账号", username: "preview@example.com", extra: {} }];
       activeAccountIds = { echotik: "preview-echotik" };
+    } else if (previewParams.get("account") === "kec") {
+      accounts = [
+        { id: "preview-mail", vendor: "mail", name: "账单邮箱", username: "demo@example.com", extra: {} },
+        { id: "preview-kec", vendor: "kec", name: "KEC 演示账号", username: "demo", extra: { mail_account_id: "preview-mail" } },
+      ];
+      activeAccountIds = { kec: "preview-kec", mail: "preview-mail" };
     } else if (previewParams.get("account") === "mabang") {
       accounts = [{ id: "preview-mabang", vendor: "mabang", name: "马帮预览账号", username: "13800000000", extra: {} }];
       activeAccountIds = { mabang: "preview-mabang" };
@@ -1124,7 +1171,7 @@ const HQYL = (() => {
       const code = country || (tool === "lazada_ads_data" || tool === "lazada_bill_detail" ? "TH" : "");
       const name = { TH: "泰国", PH: "菲律宾", MY: "马来西亚", ID: "印尼", VN: "越南" }[code] || "泰国";
       const root = "C:\\Users\\Demo\\Desktop\\log";
-      const folder = { mabang_order_weight_export: "马帮出库订单重量核查", mabang_order_sku_export: "马帮订单SKU汇总", ph_cancel_refund_sync: "菲律宾取消订单同步退款", lazada_ads_data: "lz泰国广告数据", temu_fee_refund_export: "TEMU面单费与退货退款", temu_activity_export: "TEMU活动报名导出", temu_financial_export: "TEMU财务报表导出", lz_warehouse_inventory: "lz各仓库存", warehouse_sales_export: "商品仓库报表导出", shopee_id_monthly_invoice: "Shopee印尼月度税票" }[tool] || "lz各仓库存";
+      const folder = { kec_bill_download: "KEC账单数据下载", mabang_order_weight_export: "马帮出库订单重量核查", mabang_order_sku_export: "马帮订单SKU汇总", ph_cancel_refund_sync: "菲律宾取消订单同步退款", lazada_ads_data: "lz泰国广告数据", temu_fee_refund_export: "TEMU面单费与退货退款", temu_activity_export: "TEMU活动报名导出", temu_financial_export: "TEMU财务报表导出", lz_warehouse_inventory: "lz各仓库存", warehouse_sales_export: "商品仓库报表导出", shopee_id_monthly_invoice: "Shopee印尼月度税票" }[tool] || "lz各仓库存";
       const defaults = tool === "lazada_bill_detail"
         ? { output_dir: `${root}\\Lazada${name}账单明细`, screenshot_root: `${root}\\Lazada${name}账单明细截图` }
         : { output_dir: `${root}\\${folder}` };
@@ -1133,7 +1180,7 @@ const HQYL = (() => {
       return { ...defaults, ...saved };
     };
     return {
-      async get_app_info() { return { ok: true, app: { name: "寰球云联自动化平台", version: "1.0.56" }, date_range: { start_date: "2026-06-01", end_date: "2026-06-23" }, settings: { output_dir: "C:\\Users\\Demo\\Desktop", vietnam_last_manifest_path: previewVietnamManifest ? previewManifestPath : "", rows_per_page: 500, update_manifest_url: "", captcha_username: "preview-user", captcha_password_configured: true, dingtalk: { app_key_configured: true, app_key_masked: "din****key", app_secret_configured: true, user_count: 1, operator_names: ["王小妹"] }, sales_group_ids: ["preview-group"], income_expense_category_ids: [], income_expense_warehouse_keys: [] }, account_state: accountState(), mabang_order_weight_export: { start_time: previousMonthEnd.slice(0, 7) + "-01 00:00:00", end_time: previousMonthEnd + " 23:59:59", output_dir: previewScopedDirs("mabang_order_weight_export").output_dir }, group_sales_report: { groups: [{ id: "preview-group", name: "示例小组" }] }, warehouse_sales_export: { month_range: { start_month: "2026-06", end_month: "2026-11" }, categories: [], warehouses: [], output_dir: previewScopedDirs("warehouse_sales_export").output_dir }, mabang_income_expense_report: { date_range: { start_date: "2026-07-01", end_date: "2026-07-31" }, categories: [{ id: "1038955", name: "lazada菲律宾", mabang_name: "lazada菲律宾" }], warehouses: [{ key: "1091307", name: "实速通", warehouse_ids: ["1091307"], mabang_names: ["莫斯科五号仓-实速通"], note: "" }, { key: "1100204", name: "印尼雅仓海外仓", warehouse_ids: ["1100204"], mabang_names: ["ID8803-雅仓海外仓"], note: "" }, { key: "1100500", name: "菲律宾雅仓海外仓", warehouse_ids: ["1100500"], mabang_names: ["PH8807-雅仓海外仓"], note: "" }, { key: "1096191", name: "马来雅仓海外仓", warehouse_ids: ["1096191"], mabang_names: ["MY8805-雅仓海外仓"], note: "" }] } }; },
+      async get_app_info() { return { ok: true, app: { name: "寰球云联自动化平台", version: "1.0.57" }, date_range: { start_date: "2026-06-01", end_date: "2026-06-23" }, settings: { output_dir: "C:\\Users\\Demo\\Desktop", vietnam_last_manifest_path: previewVietnamManifest ? previewManifestPath : "", rows_per_page: 500, update_manifest_url: "", captcha_username: "preview-user", captcha_password_configured: true, dingtalk: { app_key_configured: true, app_key_masked: "din****key", app_secret_configured: true, user_count: 1, operator_names: ["王小妹"] }, sales_group_ids: ["preview-group"], income_expense_category_ids: [], income_expense_warehouse_keys: [] }, account_state: accountState(), kec_bill_download: previewScopedDirs("kec_bill_download"), mabang_order_weight_export: { start_time: previousMonthEnd.slice(0, 7) + "-01 00:00:00", end_time: previousMonthEnd + " 23:59:59", output_dir: previewScopedDirs("mabang_order_weight_export").output_dir }, group_sales_report: { groups: [{ id: "preview-group", name: "示例小组" }] }, warehouse_sales_export: { month_range: { start_month: "2026-06", end_month: "2026-11" }, categories: [], warehouses: [], output_dir: previewScopedDirs("warehouse_sales_export").output_dir }, mabang_income_expense_report: { date_range: { start_date: "2026-07-01", end_date: "2026-07-31" }, categories: [{ id: "1038955", name: "lazada菲律宾", mabang_name: "lazada菲律宾" }], warehouses: [{ key: "1091307", name: "实速通", warehouse_ids: ["1091307"], mabang_names: ["莫斯科五号仓-实速通"], note: "" }, { key: "1100204", name: "印尼雅仓海外仓", warehouse_ids: ["1100204"], mabang_names: ["ID8803-雅仓海外仓"], note: "" }, { key: "1100500", name: "菲律宾雅仓海外仓", warehouse_ids: ["1100500"], mabang_names: ["PH8807-雅仓海外仓"], note: "" }, { key: "1096191", name: "马来雅仓海外仓", warehouse_ids: ["1096191"], mabang_names: ["MY8805-雅仓海外仓"], note: "" }] } }; },
       async get_latest_task_status(tool) { return tasks[tool] || { ok: false, empty: true }; },
       async get_task_status(id) { return Object.values(tasks).find((task) => task.id === id) || { ok: false, error: "任务不存在" }; },
       async get_lazada_campaign_download_info() {
@@ -1846,8 +1893,34 @@ const HQYL = (() => {
       async start_echotik_collection() { return startPreviewTask("echotik_collect", { product_candidate_count: 58, product_count: 21, creator_source_count: 1680, creator_count: 1280, creator_filtered_count: 400, creator_missing_metric_count: 12, failed_product_count: 0, output_file: "C:\\Preview\\EchoTik商品达人采集.xlsx", output_dir: "C:\\Preview", products_preview: [{ product_id: "1734400948172129805", product_title: "OUKEYA HOT KISS LIP MATTE", shop_name: "Oukeya Thailand Shop", creator_count: "2661" }], creators_preview: [{ creator_id: "pimrypie__tiktok", creator_name: "Pimrypie", creator_categories: "口红与唇彩 / 散粉", creator_sales: "20.35万", fans_count: "1657.05万", video_play_count: "14.76亿", product_gmv: "฿6810.53", video_count: "18" }] }); },
       async get_echotik_filter_options() { return { ok: true, categories: [{ id: "beauty", name: "美妆个护", children: [{ id: "beauty-lips", name: "唇部彩妆", children: [] }, { id: "beauty-face", name: "面部彩妆", children: [] }, { id: "beauty-skincare", name: "面部护理", children: [] }] }, { id: "home", name: "家居、家具和电器", children: [{ id: "home-kitchen", name: "厨房用品", children: [] }, { id: "home-storage", name: "家居收纳", children: [] }] }, { id: "fashion", name: "女装与女士内衣", children: [{ id: "fashion-dresses", name: "连衣裙", children: [] }, { id: "fashion-tops", name: "女士上衣", children: [] }] }, { id: "food", name: "食品饮料", children: [] }, { id: "health", name: "保健", children: [] }, { id: "sports", name: "运动与户外", children: [] }], presets: {}, cached: true }; },
       async add_account(payload) { const account = { id: `preview-${Date.now()}`, vendor: payload.vendor, name: payload.name || payload.username, username: payload.username, extra: payload.extra || {} }; accounts = [...accounts, account]; activeAccountIds = { ...activeAccountIds, [payload.vendor]: account.id }; return { ok: true, account_state: accountState() }; },
+      async update_account({ id, name, extra }) {
+        accounts = accounts.map(account => account.id === id ? { ...account, name: name || account.username, extra } : account);
+        return { ok: true, account_state: accountState() };
+      },
+      async test_mail_connection() { return { ok: false, error: "界面预览不连接邮箱，请在桌面客户端测试" }; },
+      async start_kec_bill_download(payload) {
+        const task = startPreviewTask("kec_bill_download", {
+          preview: true, message: "界面演示，未连接 KEC、读取邮件或生成文件。",
+          inbound_count: payload.inbound ? 23 : 0, outbound_count: payload.outbound ? 156 : 0, excluded_count: 0,
+        });
+        task.context = { ...payload, account_id: activeAccountIds.kec };
+        task.logs = [task.result.message];
+        return task;
+      },
       async select_account(vendor, id) { activeAccountIds = { ...activeAccountIds, [vendor]: id }; return { ok: true, account_state: accountState() }; },
-      async delete_account(id) { const deleted = accounts.find((item) => item.id === id); accounts = accounts.filter((item) => item.id !== id); if (deleted) delete activeAccountIds[deleted.vendor]; return { ok: true, account_state: accountState() }; },
+      async delete_account(id) {
+        const deleted = accounts.find(item => item.id === id);
+        if (deleted?.vendor === "mail" && accounts.some(item => item.vendor === "kec" && item.extra?.mail_account_id === id)) {
+          return { ok: false, error: "请先在 KEC 账号中更换邮箱或删除关联账号" };
+        }
+        accounts = accounts.filter(item => item.id !== id);
+        if (deleted && activeAccountIds[deleted.vendor] === id) {
+          const next = accounts.find(item => item.vendor === deleted.vendor);
+          if (next) activeAccountIds[deleted.vendor] = next.id;
+          else delete activeAccountIds[deleted.vendor];
+        }
+        return { ok: true, account_state: accountState() };
+      },
       async save_settings(payload) { return { ok: true, settings: payload }; },
       async query_captcha_balance() { return { ok: true, data: { balance: "88.50" } }; },
       async choose_output_dir() { return { ok: true, path: "C:\\Users\\Demo\\Desktop" }; },

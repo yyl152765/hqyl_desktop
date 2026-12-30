@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>KEC 账单数据下载</title>
+    <link rel="icon" href="../assets/logo.png" />
+    <link rel="stylesheet" href="../assets/app.css?v=20260623-log-panel-20261229" />
+    <link rel="stylesheet" href="../assets/pages/kec-bill-download.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside id="appSidebar" class="sidebar"></aside>
+      <main class="main">
+        <header class="page-header">
+          <div><div class="page-kicker">财务流程 / 海外仓账单</div><h1>KEC 账单数据下载</h1></div>
+          <div id="taskBadge" class="status-pill idle">待运行</div>
+        </header>
+        <div class="layout-grid kec-layout">
+          <form id="downloadForm" class="surface">
+            <div class="section-head">
+              <div><h2>下载范围</h2><p>将所选明细保存到一份 Excel 中。</p></div>
+              <span class="section-badge neutral">KECVN-04 · 胡志明仓</span>
+            </div>
+            <div class="flow-account-bar">
+              <span class="flow-account-icon kec-icon">K</span>
+              <div class="flow-account-copy">
+                <strong id="kecAccount">尚未绑定 KEC 账号</strong>
+                <small id="linkedMail">请先添加收件邮箱，再关联 KEC 账号</small>
+              </div>
+              <a class="account-link-button" id="manageAccount" href="settings.html?focus=kec">管理账号</a>
+            </div>
+            <div class="form-grid">
+              <label><span>账单月份</span><input id="month" type="month" required /></label>
+              <label><span>导出字段</span>
+                <select id="columns" aria-describedby="columnHint">
+                  <option value="compact">精简字段</option>
+                  <option value="full">全部字段</option>
+                </select>
+              </label>
+              <p class="group-field form-note" id="columnHint" hidden>全部出库字段包含收发件人姓名、电话和地址。仅核对账单时建议选择精简字段。</p>
+              <div class="group-field kec-periods">
+                <div class="kec-period">
+                  <label class="checkbox-field"><input id="inbound" type="checkbox" checked /><span>入库明细</span></label>
+                  <span class="form-note">按入库单完成时间</span>
+                  <output id="inboundRange" for="month inbound"></output>
+                </div>
+                <div class="kec-period">
+                  <label class="checkbox-field"><input id="outbound" type="checkbox" checked /><span>出库明细</span></label>
+                  <span class="form-note">按订单创建日期</span>
+                  <output id="outboundRange" for="month outbound beforeDays afterDays"></output>
+                </div>
+                <div class="kec-days">
+                  <label><span>月初往前（天）</span><input id="beforeDays" type="number" value="3" min="0" max="31" step="1" required /></label>
+                  <label><span>月末往后（天）</span><input id="afterDays" type="number" value="3" min="0" max="31" step="1" required /></label>
+                  <small class="form-note">仅扩展出库查询范围，前后各可增加 0 至 31 天。</small>
+                </div>
+                <div id="reuseSection">
+                  <label class="checkbox-field"><input type="checkbox" id="reuseReports" aria-describedby="reuseHint" /><span>复用近 48 小时的同条件出库报表</span></label>
+                  <p class="form-note" id="reuseHint">仅限已结束的日期和同一账号，缺少的日期仍会新建报表。</p>
+                </div>
+              </div>
+              <div class="output-field">
+                <label for="outputDir"><span>输出目录</span></label>
+                <div class="input-action"><input id="outputDir" required spellcheck="false" /><button id="chooseDirBtn" type="button" class="secondary">选择</button></div>
+              </div>
+              <p class="group-field form-note" id="formHint" role="status" hidden></p>
+            </div>
+            <div class="actions">
+              <button id="downloadBtn" class="primary" type="submit" disabled>开始下载</button>
+              <button id="stopBtn" class="danger-secondary" type="button" disabled hidden>停止下载</button>
+            </div>
+          </form>
+          <div class="right-stack">
+            <form class="surface" id="mailCodeForm" hidden autocomplete="off">
+              <div class="section-head">
+                <div><h2>输入邮箱验证码</h2><p>未能自动获取验证码。请查看关联邮箱中本次 KEC 登录邮件。</p></div>
+              </div>
+              <div class="input-action">
+                <input id="mailCode" type="password" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required aria-label="6 位邮箱验证码" placeholder="6 位验证码" />
+                <button id="submitCodeBtn" type="submit" class="primary">继续下载</button>
+              </div>
+            </form>
+            <section class="surface">
+              <div class="section-head">
+                <div><h2>下载结果</h2><p id="resultMessage" role="status">下载完成后可在此打开文件。</p></div>
+              </div>
+              <dl class="kec-counts">
+                <div><dt>入库行数</dt><dd id="inboundCount">—</dd></div>
+                <div><dt>出库行数</dt><dd id="outboundCount">—</dd></div>
+                <div><dt>已排除外仓行数</dt><dd id="excludedCount">—</dd></div>
+              </dl>
+              <p id="resultPath" class="form-note" hidden></p>
+              <div class="actions">
+                <button id="openFileBtn" class="secondary compact-btn" type="button" disabled>打开 Excel</button>
+                <button id="openDirBtn" class="secondary compact-btn" type="button" disabled>打开文件夹</button>
+              </div>
+            </section>
+            <section class="surface log-surface">
+              <div class="section-head tight">
+                <div><h2>运行日志</h2><p id="statusText" role="status">等待下载</p></div>
+                <button id="copyLogBtn" class="secondary compact-btn" type="button">复制日志</button>
+              </div>
+              <pre id="logBox" class="log-box" tabindex="0"></pre>
+            </section>
+          </div>
+        </div>
+      </main>
+    </div>
+    <div id="toast" class="toast hidden" role="status"></div>
+    <script src="../assets/common.js?v=20261229"></script>
+    <script src="../assets/pages/kec-bill-download.js"></script>
+  </body>
+</html>
