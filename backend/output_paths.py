@@ -9,7 +9,7 @@ from backend import config_store
 
 COUNTRY_NAMES = {"TH": "泰国", "PH": "菲律宾", "MY": "马来西亚", "ID": "印尼", "VN": "越南"}
 _SINGLE_SCOPE_TOOLS = frozenset({
-    "lz_warehouse_inventory", "temu_fee_refund_export", "temu_activity_export", "temu_financial_export",
+    "lz_warehouse_inventory", "mabang_stock_label_sku_export", "temu_fee_refund_export", "temu_activity_export", "temu_financial_export",
     "mabang_order_sku_export", "mabang_order_weight_export", "mabang_order_logistics_query",
     "warehouse_sales_export", "ph_cancel_refund_sync", "shopee_id_monthly_invoice", "kec_bill_download",
 })
@@ -47,6 +47,8 @@ def default_output_directories(tool: str, country: str = "TH") -> dict[str, str]
         return {"output_dir": str(root / "lz泰国广告数据")}
     if tool == "lz_warehouse_inventory":
         return {"output_dir": str(root / "lz各仓库存")}
+    if tool == "mabang_stock_label_sku_export":
+        return {"output_dir": str(root / "马帮自定义分类SKU导出")}
     if tool == "temu_fee_refund_export":
         return {"output_dir": str(root / "TEMU面单费与退货退款")}
     if tool == "temu_activity_export":

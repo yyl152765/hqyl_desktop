@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>自定义分类SKU导出</title>
+    <link rel="icon" type="image/png" href="../assets/logo.png" />
+    <link rel="stylesheet" href="../assets/app.css?v=20260623-log-panel-20261231-stock-label-export" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside id="appSidebar" class="sidebar"></aside>
+      <main class="main">
+        <header class="page-header">
+          <div><div class="page-kicker">马帮流程 / 商品管理 / 自定义分类</div><h1>自定义分类SKU导出</h1></div>
+          <div id="taskBadge" class="status-pill idle">待运行</div>
+        </header>
+        <section class="overview-grid">
+          <article class="overview-card accent-green"><span>已选分类</span><strong id="selectedLabelCount">0</strong><small id="loadedLabelSummary">加载分类后可多选</small></article>
+          <article class="overview-card"><span>总 SKU 行数</span><strong id="recordCount">0</strong><small id="uniqueSkuSummary">跨分类去重 0</small></article>
+          <article class="overview-card"><span>导出配置</span><strong id="exportModeSummary">按分类分表</strong><small id="columnModeSummary">仅库存SKU</small></article>
+          <article class="overview-card file-card"><span>输出文件</span><strong id="outputFile">未生成</strong><small id="statusText">等待任务启动</small></article>
+        </section>
+        <section class="layout-grid">
+          <form id="stockLabelExportForm" class="surface form-surface">
+            <div class="section-head"><div><h2>商品自定义分类 SKU 批量导出</h2><p>从马帮库存列表实时读取全部自定义分类，多选后按「一分类一个 Sheet」或「合并单表」导出 Excel。</p></div><span class="section-badge">马帮 ERP</span></div>
+            <div class="flow-account-bar">
+              <span class="flow-account-icon">M</span><span class="flow-account-copy"><small>本次运行账号</small><strong data-active-account-name data-vendor="mabang">尚未绑定马帮账号</strong></span>
+              <a class="account-link-button" href="settings.html?focus=mabang">管理账号</a>
+            </div>
+            <section class="developer-panel" aria-labelledby="labelPanelTitle">
+              <div class="developer-panel-head">
+                <div><strong id="labelPanelTitle">商品自定义分类多选</strong><small id="labelSummary" role="status" aria-live="polite">准备加载分类</small></div>
+                <button id="reloadLabelsBtn" class="secondary compact-btn" type="button">重新加载</button>
+              </div>
+              <label class="developer-search-field"><span>搜索自定义分类</span><input id="labelSearch" type="search" placeholder="按国家、运费或分类名搜索，如：菲律宾、kg" autocomplete="off" aria-controls="labelChecklist" /></label>
+              <div class="developer-selection-actions">
+                <button id="selectAllLabelsBtn" class="secondary compact-btn" type="button" disabled>全选全部分类</button>
+                <button id="clearLabelsBtn" class="secondary compact-btn" type="button" disabled>清空选择</button>
+              </div>
+              <div id="labelChecklist" class="developer-checklist" role="group" aria-label="商品自定义分类列表"></div>
+            </section>
+            <div class="form-grid">
+              <label>
+                <span>商品状态</span>
+                <select id="labelStatus">
+                  <option value="">全部状态</option>
+                  <option value="3">正常销售</option>
+                  <option value="1">自动创建</option>
+                  <option value="2">等待开发</option>
+                  <option value="4">商品清仓</option>
+                  <option value="5">停止销售</option>
+                </select>
+              </label>
+              <label>
+                <span>分表方式</span>
+                <select id="labelExportMode">
+                  <option value="per_label_sheet">一分类一个 Sheet</option>
+                  <option value="single_sheet">合并到单个 Sheet（含自定义分类列）</option>
+                </select>
+              </label>
+              <label>
+                <span>导出字段</span>
+                <select id="labelColumnMode">
+                  <option value="sku_only">仅库存SKU</option>
+                  <option value="with_details">含商品基础信息（中文名/主SKU/开发员等）</option>
+                </select>
+              </label>
+              <label class="checkbox-field" style="display:flex;align-items:center;gap:8px;padding-top:22px">
+                <input id="labelIncludeSummary" type="checkbox" />
+                <span>附加「汇总统计」Sheet</span>
+              </label>
+              <label class="output-field">
+                <span>输出目录 <small>本功能独立保存</small></span>
+                <div class="input-action">
+                  <input id="labelOutputDir" required />
+                  <button id="labelChooseDirBtn" class="secondary" type="button">选择</button>
+                </div>
+              </label>
+            </div>
+            <div class="query-rule-note">
+              <strong>导出与校验规则</strong>
+              <span>接口单页固定 100 条，严格分页并核对总数，总数波动自动整轮重读</span>
+              <span>Sheet 名中的 / 等非法字符自动转为全角（如 ／）</span>
+              <span>SKU 以纯文本（@）写入，完整保留前导零并做回读校验</span>
+            </div>
+            <div class="actions">
+              <button id="labelRunBtn" class="primary" type="submit" disabled>开始导出</button>
+              <button id="labelOpenFileBtn" class="secondary" type="button" disabled>打开 Excel</button>
+              <button id="labelOpenOutputBtn" class="secondary" type="button" disabled>打开输出目录</button>
+            </div>
+          </form>
+          <div class="right-stack">
+            <section class="surface log-surface">
+              <div class="section-head tight">
+                <div><h2>运行日志</h2><p>登录、逐分类分页采集与文件校验进度</p></div>
+                <button id="copyLogBtn" class="secondary compact-btn" type="button" aria-label="复制全部运行日志">复制日志</button>
+              </div>
+              <pre id="logBox" class="log-box" tabindex="0"></pre>
+            </section>
+          </div>
+        </section>
+        <section id="labelResultSection" class="surface sku-inventory-result" hidden>
+          <div class="section-head tight">
+            <div><h2>各分类导出统计</h2><p id="labelResultSummary">暂无结果</p></div>
+            <span id="labelResultBadge" class="section-badge">已校验</span>
+          </div>
+          <div id="labelFailureNote" class="query-rule-note" hidden></div>
+          <div class="collection-table-wrap" style="margin-top:12px">
+            <table>
+              <thead><tr><th>序号</th><th>马帮自定义分类</th><th>工作表名称</th><th>SKU 数量</th></tr></thead>
+              <tbody id="labelResultBody"></tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+    </div>
+    <div id="toast" class="toast hidden"></div>
+    <script src="../assets/common.js?v=20261231-stock-label-export"></script>
+    <script src="../assets/pages/mabang-stock-label-sku-export.js?v=20261231-stock-label-export"></script>
+  </body>
+</html>

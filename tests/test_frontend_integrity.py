@@ -35,6 +35,7 @@ PAGE_SCRIPTS = {
     FRONTEND / "pages" / "purchase-log.html": FRONTEND / "assets" / "pages" / "purchase-log.js",
     FRONTEND / "pages" / "sku-inventory-query.html": FRONTEND / "assets" / "pages" / "sku-inventory-query.js",
     FRONTEND / "pages" / "lz-warehouse-realtime-inventory.html": FRONTEND / "assets" / "pages" / "lz-warehouse-realtime-inventory.js",
+    FRONTEND / "pages" / "mabang-stock-label-sku-export.html": FRONTEND / "assets" / "pages" / "mabang-stock-label-sku-export.js",
     FRONTEND / "pages" / "developer-sales-income-summary.html": FRONTEND / "assets" / "pages" / "developer-sales-income-summary.js",
     FRONTEND / "pages" / "mabang-warehouse-permission.html": FRONTEND / "assets" / "pages" / "mabang-warehouse-permission.js",
     FRONTEND / "pages" / "mabang-developer-permission.html": FRONTEND / "assets" / "pages" / "mabang-developer-permission.js",
@@ -667,6 +668,44 @@ class LazadaMonthlyReportBridgeContractTests(unittest.TestCase):
             "store_count": 2,
             "output_root": "C:/Chosen",
         })
+
+
+    def test_mabang_stock_label_sku_export_frontend_and_bridge_contract(self) -> None:
+        html = (FRONTEND / "pages" / "mabang-stock-label-sku-export.html").read_text(encoding="utf-8")
+        javascript = (FRONTEND / "assets" / "pages" / "mabang-stock-label-sku-export.js").read_text(encoding="utf-8")
+        dashboard = (FRONTEND / "assets" / "pages" / "dashboard.js").read_text(encoding="utf-8")
+        common_javascript = (FRONTEND / "assets" / "common.js").read_text(encoding="utf-8")
+        bridge = (ROOT / "backend" / "app_bridge.py").read_text(encoding="utf-8")
+
+        self.assertIn('key: "mabang_stock_label_sku_export"', javascript)
+        self.assertIn("get_stock_label_export_options", javascript)
+        self.assertIn("start_stock_label_sku_export", javascript)
+        self.assertIn('id="labelChecklist"', html)
+        self.assertIn('id="labelExportMode"', html)
+        self.assertIn('id="labelColumnMode"', html)
+        self.assertIn('id="labelIncludeSummary"', html)
+        self.assertIn('href: "mabang-stock-label-sku-export.html"', dashboard)
+        self.assertIn('id: "mabang_stock_label_sku_export", href: "mabang-stock-label-sku-export.html"', common_javascript)
+        self.assertIn("def get_stock_label_export_options", bridge)
+        self.assertIn("def start_stock_label_sku_export", bridge)
+
+    def test_warehouse_sales_export_extended_frontend_contract(self) -> None:
+        html = (FRONTEND / "pages" / "warehouse-sales-export.html").read_text(encoding="utf-8")
+        javascript = (FRONTEND / "assets" / "pages" / "warehouse-sales-export.js").read_text(encoding="utf-8")
+
+        for dom_id in (
+            "warehousePeriodMode",
+            "warehouseTimeKey",
+            "warehouseMoneyType",
+            "warehouseSplitMode",
+            "warehouseIncludeTotal",
+            "warehouseFastMode",
+            "developerSelect",
+            "salespersonSelect",
+            "warehouseOutputDir",
+        ):
+            self.assertIn(f'id="{dom_id}"', html)
+            self.assertIn(f'"{dom_id}"', javascript)
 
 
 if __name__ == "__main__":

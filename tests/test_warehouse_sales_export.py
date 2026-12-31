@@ -15,6 +15,7 @@ from backend.app_bridge import AccountRequiredError, AppBridge
 from backend.core.mabang_client import MabangApiError, MabangExportFile
 from backend.services.group_sales_report import TARGET_SALES_HEADERS
 from backend.services.warehouse_sales_export import (
+    ExportSlice,
     MonthExport,
     WarehouseSalesExportJob,
     build_report_form,
@@ -23,11 +24,14 @@ from backend.services.warehouse_sales_export import (
     default_month_range,
     export_intersection_csv,
     export_month,
+    export_period,
     month_bounds,
     month_sequence,
+    parse_all_report_options,
     parse_report_options,
     require_full_sales_columns,
     validate_export_payload,
+    verify_total_row_day_span,
 )
 from tests.sales_report_fixtures import (
     ClassicClient,
@@ -386,6 +390,209 @@ class BridgeTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("至少选择一个", result["error"])
         bridge.tasks.start.assert_not_called()
+
+
+class ExtendedWarehouseExportTests(unittest.TestCase):
+    def test_parses_developers_and_salespeople_with_unassigned_zero(self) -> None:
+        html = OPTIONS_HTML + """
+        <label><input type="checkbox" name="developid[]" value="0"><span>未分配</span></label>
+        <label><input type="checkbox" name="developid[]" value="501"><span>A0501-开发甲</span></label>
+        <label><input type="checkbox" name="saleid[]" value="0"><span>无销售员</span></label>
+        <label><input type="checkbox" name="saleid[]" value="601"><span>A0601-销售乙</span></label>
+        """
+        options = parse_all_report_options(html)
+        self.assertEqual([(o.id, o.name) for o in options.developers], [("0", "未分配开发员"), ("501", "A0501-开发甲")])
+        self.assertEqual([(o.id, o.name) for o in options.salespeople], [("0", "未分配销售员"), ("601", "A0601-销售乙")])
+
+    def test_validates_extended_filters_range_mode_and_split_by_category(self) -> None:
+        job = validate_export_payload({
+            "username": "u",
+            "password": "p",
+            "category_ids": [],
+            "warehouse_ids": [],
+            "developer_ids": ["501"],
+            "salesperson_ids": ["601"],
+            "time_key": "expressTime",
+            "money_type": "USD",
+            "period_mode": "range",
+            "start_date": "2026-01-01",
+            "end_date": "2026-03-31",
+            "include_total_row": True,
+            "enrich_product_metadata": False,
+            "output_dir": "C:/out",
+        })
+        self.assertEqual(job.developer_ids, ("501",))
+        self.assertEqual(job.salesperson_ids, ("601",))
+        self.assertEqual(job.time_key, "expressTime")
+        self.assertEqual(job.money_type, "USD")
+        self.assertEqual(job.period_mode, "range")
+        self.assertTrue(job.include_total_row)
+        self.assertFalse(job.enrich_product_metadata)
+        self.assertEqual(len(job.export_slices), 1)
+        self.assertEqual(job.export_slices[0].expected_days, 90)
+
+        with self.assertRaisesRegex(ValueError, "按自定义分类分表"):
+            validate_export_payload({
+                "username": "u",
+                "password": "p",
+                "category_ids": [],
+                "warehouse_ids": ["330978"],
+                "start_month": "2026-01",
+                "end_month": "2026-01",
+                "split_mode": "by_category",
+                "output_dir": "C:/out",
+            })
+
+    def test_build_report_form_includes_people_time_key_and_usd_code(self) -> None:
+        form = build_report_form(
+            ["1052174"],
+            [],
+            date(2026, 1, 1),
+            date(2026, 1, 31),
+            developer_ids=["501"],
+            salesperson_ids=["601"],
+            time_key="expressTime",
+            money_type="USD",
+        )
+        mapping = dict((k, v) for k, v in form if not k.endswith("[]"))
+        self.assertEqual(mapping["timeKey"], "expressTime")
+        self.assertEqual(mapping["moneyType"], "US")
+        self.assertEqual([v for k, v in form if k == "developid[]"], ["501"])
+        self.assertEqual([v for k, v in form if k == "saleid[]"], ["601"])
+
+    def test_verify_total_row_day_span_detects_cross_month_mismatch(self) -> None:
+        native_csv = (
+            "\ufeffSKU,销售数量,平均单天销量\n"
+            "SKU1,3100,100.00\n"
+            "合计,3100,100.00\n"
+        ).encode("utf-8")
+        verify_total_row_day_span(native_csv, 31, "2026-01")
+        with self.assertRaisesRegex(MabangApiError, "串月"):
+            verify_total_row_day_span(native_csv, 30, "2026-09")
+        with self.assertRaisesRegex(MabangApiError, "串月"):
+            verify_total_row_day_span(native_csv, 28, "2026-02")
+        one_day_csv = (
+            "\ufeffSKU,销售数量,平均单天销量\n"
+            "SKU1,9804,4902.00\n"
+            "合计,9804,4902.00\n"
+        ).encode("utf-8")
+        verify_total_row_day_span(one_day_csv, 1, "2026-12-29")
+
+    def test_fast_mode_skips_metadata_enrichment_and_writes_native_total_row(self) -> None:
+        native_csv = (
+            "\ufeffSKU,商品中文名,销售数量,平均单天销量,收入-订单金额\n"
+            "000123,测试商品,310,10.00,1234.50\n"
+            "合计,,310,10.00,1234.50\n"
+        ).encode("utf-8")
+
+        class FastNativeClient:
+            def uses_modern_sales_report(self) -> bool:
+                return False
+
+            def download_product_sales_report_csv(self, **_kwargs) -> MabangExportFile:
+                return MabangExportFile(
+                    file_name="stockSale.csv",
+                    file_type="csv",
+                    file_url="https://example.invalid/stockSale.csv",
+                    content=native_csv,
+                    metadata={
+                        "searchTotal": 1,
+                        "searchPostdata": {
+                            "shopLabelIds": ["1052174"],
+                            "moneyType": "RMB",
+                            "timeKey": "payTime",
+                            "timeStart": "2026-01-01 00:00:00 00:00:00",
+                            "timeEnd": "2026-01-31 23:59:59 23:59:59",
+                        },
+                        "updateDateStr": "2026-12-30",
+                    },
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            job = WarehouseSalesExportJob(
+                username="u",
+                password="p",
+                category_ids=("1052174",),
+                warehouse_ids=(),
+                start_month="2026-01",
+                end_month="2026-01",
+                output_dir=run_dir,
+                include_total_row=True,
+                enrich_product_metadata=False,
+            )
+            exported = export_period(
+                FastNativeClient(),
+                run_dir,
+                job,
+                ExportSlice(date(2026, 1, 1), date(2026, 1, 31), "2026-01", "202601"),
+            )
+            self.assertEqual(exported.record_count, 1)
+            self.assertEqual(exported.update_date, "2026-12-30")
+            output = run_dir / "fast.xlsx"
+            total = build_workbook(
+                run_dir=run_dir,
+                output_path=output,
+                job=job,
+                months=(exported,),
+                category_names=("泰S-刘晓禹团队",),
+                warehouse_names=(),
+            )
+            self.assertEqual(total, 1)
+            wb = openpyxl.load_workbook(output, read_only=True)
+            try:
+                rows = list(wb["2026-01"].iter_rows(values_only=True))
+                self.assertEqual(rows[0], ("SKU", "商品中文名", "销售数量", "平均单天销量", "收入-订单金额"))
+                self.assertEqual(rows[1][0], "000123")
+                self.assertEqual(rows[1][2], 310)
+                self.assertEqual(rows[2][0], "合计")
+                self.assertEqual(rows[2][2], 310)
+            finally:
+                wb.close()
+
+    def test_standard_workbook_computes_total_row_when_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            csv_path = run_dir / "202606.csv"
+            # Normalized CSV without native total row
+            stream = io.StringIO(newline="")
+            writer = csv.writer(stream, lineterminator="\n")
+            writer.writerow(TARGET_SALES_HEADERS)
+            writer.writerow(_sales_row("SKU-A", quantity="120", income="500.00"))
+            writer.writerow(_sales_row("SKU-B", quantity="180", income="700.50"))
+            csv_path.write_bytes(("\ufeff" + stream.getvalue()).encode("utf-8"))
+
+            job = WarehouseSalesExportJob(
+                username="u",
+                password="p",
+                category_ids=("1042621",),
+                warehouse_ids=(),
+                start_month="2026-06",
+                end_month="2026-06",
+                output_dir=run_dir,
+                include_total_row=True,
+                enrich_product_metadata=True,
+            )
+            output = run_dir / "with_total.xlsx"
+            total = build_workbook(
+                run_dir=run_dir,
+                output_path=output,
+                job=job,
+                months=(MonthExport(label="2026-06", record_count=2, csv_path=csv_path, expected_days=30),),
+                category_names=("泰国TK",),
+                warehouse_names=(),
+            )
+            self.assertEqual(total, 2)
+            wb = openpyxl.load_workbook(output, read_only=True)
+            try:
+                rows = list(wb["2026-06"].iter_rows(values_only=True))
+                self.assertEqual(len(rows), 4)  # header + 2 detail + 1 computed 合计
+                self.assertEqual(rows[-1][0], "合计")
+                self.assertEqual(rows[-1][QUANTITY_INDEX], 300)
+                self.assertEqual(rows[-1][ORDER_INCOME_INDEX], 1200.5)
+                self.assertEqual(rows[-1][TARGET_SALES_HEADERS.index("平均单天销量")], 10.0)
+            finally:
+                wb.close()
 
 
 if __name__ == "__main__":

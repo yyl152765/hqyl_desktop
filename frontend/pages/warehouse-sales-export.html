@@ -5,39 +5,86 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>商品仓库报表按月导出</title>
     <link rel="icon" type="image/png" href="../assets/logo.png" />
-    <link rel="stylesheet" href="../assets/app.css?v=20260623-log-panel-20261110-warehouse-export" />
+    <link rel="stylesheet" href="../assets/app.css?v=20260623-log-panel-20261231-warehouse-export-v2" />
   </head>
   <body>
     <div class="app-shell">
       <aside id="appSidebar" class="sidebar"></aside>
       <main class="main warehouse-export-main">
         <header class="page-header">
-          <div><div class="page-kicker">马帮流程 / 商品仓库报表 / 按月导出</div><h1>商品仓库报表按月导出</h1></div>
+          <div><div class="page-kicker">马帮流程 / 商品仓库报表 / 多维按月导出</div><h1>商品仓库报表按月导出</h1></div>
           <div id="taskBadge" class="status-pill idle">待运行</div>
         </header>
         <section class="overview-grid">
-          <article class="overview-card accent-green"><span>当前流程</span><strong>按月分表导出</strong><small>马帮 ERP · 商品仓库报表</small></article>
-          <article class="overview-card"><span>已选分类 / 仓库</span><strong id="categoryCount">0 / 0</strong><small>自定义分类 / 仓库</small></article>
+          <article class="overview-card accent-green"><span>当前口径</span><strong id="exportModeLabel">按月分表 · 付款日期</strong><small id="exportCurrencyLabel">RMB · 完整资料</small></article>
+          <article class="overview-card"><span>已选分类 / 仓库</span><strong id="categoryCount">0 / 0</strong><small id="personCount">开发员 0 · 销售员 0</small></article>
           <article class="overview-card"><span>数据行数</span><strong id="recordCount">0</strong><small>任务完成后更新</small></article>
           <article class="overview-card file-card"><span>输出文件</span><strong id="outputFile">未生成</strong><small id="statusText">等待任务启动</small></article>
         </section>
         <section class="layout-grid warehouse-export-layout">
           <form id="warehouseExportForm" class="surface form-surface warehouse-export-surface">
-            <div class="section-head"><div><h2>商品仓库报表按月导出</h2><p>多选分类与仓库后按月导出，每月一个工作表合并成一张表；两个维度至少选一项，同维取并集、跨维取交集。</p></div><span class="section-badge">马帮 ERP</span></div>
+            <div class="section-head"><div><h2>商品仓库报表多维导出</h2><p>支持多选店铺自定义分类、仓库、开发员与销售员，按月分 Sheet、按分类分 Sheet 或整段日期合并导出；同维取并集、跨维取交集。</p></div><span class="section-badge">马帮 ERP</span></div>
             <div class="flow-account-bar">
               <span class="flow-account-icon">M</span><span class="flow-account-copy"><small>本次运行账号</small><strong data-active-account-name data-vendor="mabang">尚未绑定马帮账号</strong></span>
               <a class="account-link-button" href="settings.html?focus=mabang">管理账号</a>
             </div>
             <div class="form-grid">
-              <label><span>开始月份</span><input id="warehouseStartMonth" type="month" /></label>
-              <label><span>结束月份</span><input id="warehouseEndMonth" type="month" /></label>
+              <div class="warehouse-controls-row">
+                <label>
+                  <span>时间粒度</span>
+                  <select id="warehousePeriodMode">
+                    <option value="monthly">按月分表（YYYY-MM）</option>
+                    <option value="range">自定义日期区间（整段）</option>
+                  </select>
+                </label>
+                <label id="warehouseStartMonthField"><span>开始月份</span><input id="warehouseStartMonth" type="month" /></label>
+                <label id="warehouseEndMonthField"><span>结束月份</span><input id="warehouseEndMonth" type="month" /></label>
+                <label id="warehouseStartDateField" hidden><span>开始日期</span><input id="warehouseStartDate" type="date" /></label>
+                <label id="warehouseEndDateField" hidden><span>结束日期</span><input id="warehouseEndDate" type="date" /></label>
+                <label>
+                  <span>时间口径</span>
+                  <select id="warehouseTimeKey">
+                    <option value="payTime">付款日期</option>
+                    <option value="expressTime">发货时间</option>
+                  </select>
+                </label>
+                <label>
+                  <span>金额币种</span>
+                  <select id="warehouseMoneyType">
+                    <option value="RMB">RMB</option>
+                    <option value="USD">USD</option>
+                  </select>
+                </label>
+                <label>
+                  <span>分表方式</span>
+                  <select id="warehouseSplitMode">
+                    <option value="by_period">按时段分 Sheet（默认）</option>
+                    <option value="by_category">按自定义分类分 Sheet</option>
+                  </select>
+                </label>
+              </div>
+              <div class="warehouse-options-strip">
+                <label class="warehouse-toggle-option">
+                  <input id="warehouseIncludeTotal" type="checkbox" />
+                  <span>末尾保留「合计」行</span>
+                </label>
+                <label class="warehouse-toggle-option" title="直接保留马帮原表字段，跳过 item_id/NCM 逐批补齐，多月大表导出更快">
+                  <input id="warehouseFastMode" type="checkbox" />
+                  <span>快速原表导出（不补齐 item_id/NCM，大表提速）</span>
+                </label>
+                <div class="warehouse-output-inline">
+                  <span>输出目录</span>
+                  <input id="warehouseOutputDir" placeholder="默认桌面 log/商品仓库报表导出" />
+                  <button id="warehouseChooseDirBtn" class="secondary compact-btn" type="button">选择</button>
+                </div>
+              </div>
               <div class="group-field warehouse-filter-grid">
                 <div class="developer-panel">
                   <div class="developer-panel-head">
-                    <div><strong>自定义分类</strong><small id="categorySummary" role="status" aria-live="polite">准备加载分类</small></div>
+                    <div><strong>店铺自定义分类</strong><small id="categorySummary" role="status" aria-live="polite">准备加载分类</small></div>
                     <button id="reloadCategoriesBtn" class="secondary compact-btn" type="button">重新加载</button>
                   </div>
-                  <label class="developer-search-field"><span>搜索分类</span><input id="categorySearch" type="search" placeholder="分类名称或 ID" autocomplete="off" aria-controls="categorySelect" /></label>
+                  <label class="developer-search-field"><span>搜索分类</span><input id="categorySearch" type="search" placeholder="分类名称或 ID，如：刘晓禹、泰国TK" autocomplete="off" aria-controls="categorySelect" /></label>
                   <div class="developer-selection-actions">
                     <button id="selectAllCategoriesBtn" class="secondary compact-btn" type="button">全选全部分类</button>
                     <button id="clearCategoriesBtn" class="secondary compact-btn" type="button">清空选择</button>
@@ -57,9 +104,37 @@
                   <div id="warehouseSelect" class="developer-checklist" role="group" aria-label="仓库列表"></div>
                 </div>
               </div>
+              <details id="warehousePersonDetails" class="warehouse-person-details">
+                <summary id="personSelectionSummary">更多筛选：开发员 / 销售员（已选 0 / 0）</summary>
+                <div class="warehouse-filter-grid">
+                  <div class="developer-panel">
+                    <div class="developer-panel-head">
+                      <div><strong>开发员</strong><small id="developerSummary" role="status" aria-live="polite">准备加载开发员</small></div>
+                    </div>
+                    <label class="developer-search-field"><span>搜索开发员</span><input id="developerSearch" type="search" placeholder="开发员姓名或 ID" autocomplete="off" aria-controls="developerSelect" /></label>
+                    <div class="developer-selection-actions">
+                      <button id="selectAllDevelopersBtn" class="secondary compact-btn" type="button">全选全部开发员</button>
+                      <button id="clearDevelopersBtn" class="secondary compact-btn" type="button">清空选择</button>
+                    </div>
+                    <div id="developerSelect" class="developer-checklist" role="group" aria-label="开发员列表"></div>
+                  </div>
+                  <div class="developer-panel">
+                    <div class="developer-panel-head">
+                      <div><strong>销售员</strong><small id="salespersonSummary" role="status" aria-live="polite">准备加载销售员</small></div>
+                    </div>
+                    <label class="developer-search-field"><span>搜索销售员</span><input id="salespersonSearch" type="search" placeholder="销售员姓名或 ID" autocomplete="off" aria-controls="salespersonSelect" /></label>
+                    <div class="developer-selection-actions">
+                      <button id="selectAllSalespeopleBtn" class="secondary compact-btn" type="button">全选全部销售员</button>
+                      <button id="clearSalespeopleBtn" class="secondary compact-btn" type="button">清空选择</button>
+                    </div>
+                    <div id="salespersonSelect" class="developer-checklist" role="group" aria-label="销售员列表"></div>
+                  </div>
+                </div>
+              </details>
             </div>
             <div class="actions">
-              <button id="warehouseRunBtn" class="primary" type="submit">按月导出</button>
+              <button id="warehouseRunBtn" class="primary" type="submit">开始导出</button>
+              <button id="warehouseOpenFileBtn" class="secondary" type="button" disabled>打开 Excel</button>
               <button id="warehouseOpenOutputBtn" class="secondary" type="button" disabled>打开输出目录</button>
             </div>
           </form>
@@ -76,7 +151,7 @@
       </main>
     </div>
     <div id="toast" class="toast hidden"></div>
-    <script src="../assets/common.js?v=20261110-warehouse-export"></script>
-    <script src="../assets/pages/warehouse-sales-export.js?v=20261110-warehouse-export"></script>
+    <script src="../assets/common.js?v=20261231-warehouse-export-v2"></script>
+    <script src="../assets/pages/warehouse-sales-export.js?v=20261231-warehouse-export-v2"></script>
   </body>
 </html>

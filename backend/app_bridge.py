@@ -19,7 +19,7 @@ from backend.config_store import (
 from backend.core import kec_mail
 from backend.output_paths import directory_scope_key, resolve_output_directories
 from backend.sidebar_preferences import SidebarPreferencesStore
-from backend.services import mabang_order_logistics_query, mabang_order_weight_export, ph_cancel_refund_sync
+from backend.services import mabang_order_logistics_query, mabang_order_weight_export, mabang_stock_label_sku_export, ph_cancel_refund_sync
 from backend.services.kec_reconciliation import (
     inspect_kec_source_workbook,
     run_kec_reconciliation,
@@ -32,6 +32,7 @@ from backend.services.group_sales_report import (
 )
 from backend.services.warehouse_sales_export import (
     default_month_range as warehouse_export_default_months,
+    fetch_all_report_options as fetch_warehouse_all_report_options,
     fetch_report_options as fetch_warehouse_report_options,
     run_warehouse_sales_export,
     validate_export_payload as validate_warehouse_export_payload,
@@ -211,7 +212,7 @@ from backend.update_service import (
 )
 
 
-APP_VERSION = "1.0.57"
+APP_VERSION = "1.0.58"
 APP_NAME = "寰球云联自动化平台"
 _KEC_DOWNLOAD_TOOL = "kec_bill_download"
 _KEC_DOWNLOAD_TITLE = "KEC 账单数据下载"
@@ -294,7 +295,13 @@ class AppBridge:
                 "month_range": warehouse_export_default_months(),
                 "categories": [],
                 "warehouses": [],
+                "developers": [],
+                "salespeople": [],
                 "output_dir": resolve_output_directories(settings, "warehouse_sales_export")["output_dir"],
+            },
+            "mabang_stock_label_sku_export": {
+                **resolve_output_directories(settings, mabang_stock_label_sku_export.TOOL),
+                "labels": [],
             },
             "tools": [
                 {
@@ -343,6 +350,13 @@ class AppBridge:
                     "key": "lz_warehouse_inventory",
                     "name": "lz各仓实时库存",
                     "description": "多选账号有权限的仓库，每仓独立导出 Excel，仓内全部分页自动合并。",
+                    "status": "ready",
+                    "vendor": "mabang",
+                },
+                {
+                    "key": mabang_stock_label_sku_export.TOOL,
+                    "name": mabang_stock_label_sku_export.TITLE,
+                    "description": "多选马帮商品自定义分类，按一分类一个 Sheet 或合并单表导出全部 SKU。",
                     "status": "ready",
                     "vendor": "mabang",
                 },
@@ -1627,15 +1641,17 @@ class AppBridge:
     def get_warehouse_export_options(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         try:
             request_payload = self._payload_with_account(payload, "mabang")
-            categories, warehouses = fetch_warehouse_report_options(
+            options = fetch_warehouse_all_report_options(
                 request_payload["username"],
                 request_payload["password"],
             )
             settings = self.config_store.load()
             return {
                 "ok": True,
-                "categories": [{"id": item.id, "name": item.name} for item in categories],
-                "warehouses": [{"id": item.id, "name": item.name} for item in warehouses],
+                "categories": [{"id": item.id, "name": item.name} for item in options.categories],
+                "warehouses": [{"id": item.id, "name": item.name} for item in options.warehouses],
+                "developers": [{"id": item.id, "name": item.name} for item in options.developers],
+                "salespeople": [{"id": item.id, "name": item.name} for item in options.salespeople],
                 "output_dir": resolve_output_directories(settings, "warehouse_sales_export")["output_dir"],
                 "month_range": warehouse_export_default_months(),
             }
@@ -1652,6 +1668,10 @@ class AppBridge:
                     self.config_store.load(), "warehouse_sales_export"
                 )["output_dir"]
             job = validate_warehouse_export_payload(request_payload)
+            if str(payload.get("output_dir") or "").strip():
+                self.config_store.save(
+                    {"tool_output_dirs": {directory_scope_key("warehouse_sales_export"): str(job.output_dir)}}
+                )
         except AccountRequiredError as exc:
             return {"ok": False, "requires_account": True, "vendor": exc.vendor, "error": str(exc)}
         except Exception as exc:
@@ -1666,9 +1686,15 @@ class AppBridge:
                 "output_dir": str(result.output_dir),
                 "failed_months": list(result.failed_months),
                 "is_complete": not result.failed_months,
-                "completion_message": "部分月份导出失败，请查看导出说明并重试失败月份" if result.failed_months else "",
+                "completion_message": "部分时段或分类导出失败，请查看导出说明并重试失败项" if result.failed_months else "",
                 "category_count": len(job.category_ids),
                 "warehouse_count": len(job.warehouse_ids),
+                "developer_count": len(job.developer_ids),
+                "salesperson_count": len(job.salesperson_ids),
+                "period_mode": job.period_mode,
+                "split_mode": job.split_mode,
+                "time_key": job.time_key,
+                "money_type": job.money_type,
                 "months": [
                     {"label": item.label, "record_count": item.record_count}
                     for item in result.months
@@ -1676,6 +1702,71 @@ class AppBridge:
             }
 
         return self.tasks.start("商品仓库报表按月导出", runner, tool="warehouse_sales_export")
+
+    def get_stock_label_export_options(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        try:
+            request_payload = self._payload_with_account(payload, "mabang")
+            labels = mabang_stock_label_sku_export.fetch_stock_label_options(
+                str(request_payload.get("username") or ""),
+                str(request_payload.get("password") or ""),
+            )
+            settings = self.config_store.load()
+            return {
+                "ok": True,
+                "label_count": len(labels),
+                "labels": [item.to_dict() for item in labels],
+                **resolve_output_directories(settings, mabang_stock_label_sku_export.TOOL),
+            }
+        except AccountRequiredError as exc:
+            return {"ok": False, "requires_account": True, "vendor": exc.vendor, "error": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def start_stock_label_sku_export(self, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            request_payload = self._payload_with_account(payload, "mabang")
+            directories = resolve_output_directories(
+                self.config_store.load(), mabang_stock_label_sku_export.TOOL
+            )
+            if not str(request_payload.get("output_dir") or "").strip():
+                request_payload["output_dir"] = directories["output_dir"]
+            job = mabang_stock_label_sku_export.validate_export_payload(request_payload)
+            self.config_store.save(
+                {
+                    "tool_output_dirs": {
+                        directory_scope_key(mabang_stock_label_sku_export.TOOL): str(job.output_dir)
+                    }
+                }
+            )
+        except AccountRequiredError as exc:
+            return {"ok": False, "requires_account": True, "vendor": exc.vendor, "error": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+        def runner(progress):
+            result = mabang_stock_label_sku_export.run_stock_label_sku_export(job, progress)
+            return {
+                "label_count": result.label_count,
+                "record_count": result.total_row_count,
+                "unique_sku_count": result.unique_sku_count,
+                "output_file": str(result.output_file),
+                "output_dir": str(result.output_dir),
+                "labels": [item.to_dict() for item in result.labels],
+                "failed_labels": [dict(item) for item in result.failed_labels],
+                "is_complete": result.is_complete,
+                "completion_message": (
+                    f"部分分类导出失败（{len(result.failed_labels)} 个），请查看统计与日志"
+                    if result.failed_labels
+                    else ""
+                ),
+            }
+
+        return self.tasks.start(
+            mabang_stock_label_sku_export.TITLE,
+            runner,
+            tool=mabang_stock_label_sku_export.TOOL,
+            context={"output_root": str(job.output_dir)},
+        )
 
     def start_ph_cancel_refund_preview(self, payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, dict):

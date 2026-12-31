@@ -254,6 +254,7 @@ def modern_download_product_sales_report_csv(
     platform_or_shop: str | None = None,
     fields: Sequence[str] | None = None,
     allow_deleted_ncm_gap: bool = False,
+    skip_ncm_enrichment: bool = False,
 ) -> MabangExportFile:
     session = _session(client)
     filters = modern_filters_from_legacy_form(form_data, report_type=report_type, platform_or_shop=platform_or_shop)
@@ -262,7 +263,7 @@ def modern_download_product_sales_report_csv(
         session, filters, context="新版商品销量报表导出", sort_by_quantity=not income_only,
     )
     ncm_gaps = []
-    if rows and not income_only:
+    if rows and not income_only and not skip_ncm_enrichment:
         from backend.core.mabang_sales_metadata import enrich_ncm
 
         ncm_gaps = enrich_ncm(client, rows, allow_deleted=allow_deleted_ncm_gap and filters["reportType"] == "countryReports")

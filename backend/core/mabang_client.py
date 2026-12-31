@@ -242,6 +242,7 @@ class MabangClient:
         fields: Sequence[str] | None = None,
         init_rows_per_page: int = DEFAULT_SALES_REPORT_EXPORT_INIT_ROWS_PER_PAGE,
         allow_deleted_ncm_gap: bool = False,
+        skip_ncm_enrichment: bool = False,
     ) -> MabangExportFile:
         """Download Mabang sales report CSV.
 
@@ -262,6 +263,7 @@ class MabangClient:
                     platform_or_shop=platform_or_shop,
                     fields=fields,
                     allow_deleted_ncm_gap=allow_deleted_ncm_gap,
+                    skip_ncm_enrichment=skip_ncm_enrichment,
                 )
             except MabangApiError:
                 raise
@@ -311,6 +313,13 @@ class MabangClient:
         response.raise_for_status()
         file_name = _guess_download_filename(response.headers.get("Content-Disposition"), str(response.url))
         file_type = _safe_text(Path(file_name).suffix).lower().lstrip(".") or "csv"
+        search_total: int | None = None
+        page_html = search_payload.get("pageHtml")
+        if isinstance(page_html, str):
+            total_match = re.search(r"共\s*([\d,]+)\s*条", page_html)
+            if total_match:
+                search_total = int(total_match.group(1).replace(",", ""))
+        search_postdata = search_payload.get("postdata") if isinstance(search_payload.get("postdata"), dict) else None
         return MabangExportFile(
             file_name=file_name,
             file_type=file_type,
@@ -322,6 +331,8 @@ class MabangClient:
                 "fieldCodes": selected_fields,
                 "firstPageHasRows": bool(_safe_text(search_payload.get("tableContent"))),
                 "updateDateStr": _safe_text(search_payload.get("updateDateStr")),
+                "searchTotal": search_total,
+                "searchPostdata": search_postdata,
             },
         )
 
